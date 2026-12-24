@@ -15,8 +15,10 @@ ABSOLUTE, HIGH, LOW, HIGH_LOW, DIR64 = 0, 1, 2, 3, 10  # Kinds of relocations. T
 PAGE = 0x1000
 MAX_SIZE = 0x8000000  # No module comes near to it, and a damaged header can ask for all memory
 
-# content is what lies in memory from the address base on. entry is an address too
-Module = collections.namedtuple('Module', 'content base entry bits is_te')
+# content is what lies in memory from the address base on. file is the address of the file's first byte, which is behind
+# the base for a TE file, and entry is one too. is_fixed says that it can't be anywhere else, and is_flat that the file
+# lies in memory as it is, so it can run in flash
+Module = collections.namedtuple('Module', 'content base file entry bits is_te is_fixed is_flat')
 
 
 class DamagedModule(ValueError):
@@ -80,7 +82,8 @@ def bits_of(machine):
 
 
 def _content(data, headers):
-    """The bytes as they lie in memory. A TE file starts where its header would be, had nothing been left out"""
+    """The bytes as they lie in memory, and whether each section is where it is in the file. A TE file starts where its
+    header would be, had nothing been left out"""
     sections = []
     for i in range(headers.section_count):
         fields = SECTION_HEADER.unpack_from(data, headers.sections + i * SECTION_HEADER.size)
@@ -100,7 +103,7 @@ def _content(data, headers):
         if place < 0 or place + file_size > len(data):
             raise DamagedModule('a section lies outside of the file')
         content[address:address + file_size] = data[place:place + file_size]
-    return content
+    return content, all(address == place + headers.moved for address, _, size, place in sections if size)
 
 
 def _relocate(content, directory, distance):
@@ -138,7 +141,7 @@ def load(data, address=None):
     """The module of a file at an address, None for its own one. Raises DamagedModule if that can't be done"""
     try:
         headers = _Headers(data)
-        content = _content(data, headers)
+        content, is_flat = _content(data, headers)
         base = headers.base if address is None else address
         if base + len(content) > 1 << headers.bits:
             raise DamagedModule('it does not fit behind its address %Xh' % base)
@@ -150,4 +153,5 @@ def load(data, address=None):
             _relocate(content, headers.relocations, base - headers.base)
     except struct.error:
         raise DamagedModule('it ends in the middle of its headers') from None
-    return Module(bytes(content), base, base + headers.entry, headers.bits, headers.is_te)
+    return Module(bytes(content), base, base + headers.moved, base + headers.entry, headers.bits, headers.is_te,
+                  headers.is_fixed, is_flat)

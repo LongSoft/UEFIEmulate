@@ -59,6 +59,22 @@ class Loader(unittest.TestCase):
             with self.assertRaises(loader.DamagedModule):
                 loader.load(data, 0x600000)
 
+    def test_flat(self):
+        """Whether the file lies in memory as it is, and where its first byte is"""
+        for bits, file in self.files.items():
+            stripped = modules.terse(file)
+            moved = len(file) - len(stripped)
+            for data, address in ((file, 0x400000), (stripped, 0x400000 + moved)):
+                module = loader.load(data)
+                self.assertEqual((module.file, module.is_flat), (address, True))
+            header = struct.unpack_from('<I', file, 0x3C)[0]
+            sections = header + 24 + struct.unpack_from('<H', file, header + 20)[0]
+            last = struct.unpack_from('<H', file, header + 6)[0] - 1
+            other = bytearray(file + bytes(0x200))
+            place = sections + 40 * last + 20
+            struct.pack_into('<I', other, place, struct.unpack_from('<I', file, place)[0] + 0x200)
+            self.assertFalse(loader.load(bytes(other)).is_flat)
+
     def test_nothing_to_relocate(self):
         """The file has no relocations either, but nobody has removed them"""
         file = modules.build('size entry(void) { return 7; }', 32, 0x500000)

@@ -18,6 +18,7 @@ FILE_HEADER, LARGE_FILE_HEADER, FILE_ALIGNMENT = 24, 32, 8
 HEADER_SUM, DATA_SUM, FILE_TYPE, FILE_ATTRIBUTES, FILE_SIZE, FILE_STATE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x17
 LARGE_FILE = 1
 PAD = 0xF0
+VOLUME_TOP = '1BA0062E-C779-4582-8566-336AE8F78F09'  # The file at the end of the flash
 # Bits of the state. The highest one that is set counts
 HEADER_CONSTRUCTION, HEADER_VALID, DATA_VALID, MARKED_FOR_UPDATE, DELETED, HEADER_INVALID = 1, 2, 4, 8, 16, 32
 
@@ -33,7 +34,7 @@ def _aligned(offset, alignment):
     return -(-offset // alignment) * alignment
 
 
-def _volume_size(image, start):
+def volume_size(image, start):
     """0 if no volume starts here"""
     if start < 0 or start + MIN_VOLUME_HEADER > len(image):
         return 0
@@ -49,7 +50,7 @@ def volumes(image):
     at = image.find(SIGNATURE)
     while at >= 0:
         start = at - SIGNATURE_OFFSET
-        size = _volume_size(image, start)
+        size = volume_size(image, start)
         if size:
             found.append(start)
         at = image.find(SIGNATURE, start + size if size else at + 1)
@@ -78,7 +79,7 @@ def content(image, file):
 def files(image, volume):
     """[(offset, GUID, type)] of the files in a volume, without pad files and deleted ones. The list ends in front of
     a file with a damaged header"""
-    end = volume + _volume_size(image, volume)
+    end = volume + volume_size(image, volume)
     system = _guid(image, volume + FILE_SYSTEM)
     if end == volume or system not in (FFS1, FFS2, FFS3):
         return []
