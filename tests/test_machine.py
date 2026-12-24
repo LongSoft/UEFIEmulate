@@ -78,9 +78,10 @@ class MachineTest(unittest.TestCase):
         machine.watch(module.base, len(module.content))
         return machine, module.entry
 
-    def run_code(self, body, *arguments, bits=32, more='', seconds=60):
+    def run_code(self, body, *arguments, bits=32, more='', seconds=60, prepare=lambda machine: None):
         machine, entry = self.machine(body, bits, more)
         machine.seconds = seconds
+        prepare(machine)
         return machine.call(entry, *arguments)
 
 
@@ -97,6 +98,24 @@ class Endings(MachineTest):
             for bits in (32, 64):
                 with self.subTest(body=body, bits=bits):
                     self.assertEqual(self.run_code(body, bits=bits, seconds=0.3).kind, 'loop')
+
+    def test_engine_that_misses_a_stop(self):
+        """It does so now and then, and would then go on forever"""
+        requests = []
+
+        def prepare(machine):
+            start, stop = machine.uc.emu_start, machine.uc.emu_stop
+
+            def miss_the_first():
+                requests.append(time.monotonic())
+                if len(requests) > 1:
+                    stop()
+            machine.uc.emu_stop = miss_the_first
+            machine.uc.emu_start = lambda begin, until, timeout=0, count=0: start(begin, until, 8000000, count)
+        begin = time.monotonic()
+        self.assertEqual(self.run_code('for (;;) {}', seconds=0.3, prepare=prepare).kind, 'loop')
+        self.assertLess(time.monotonic() - begin, 4)
+        self.assertGreater(len(requests), 1)
 
     def test_long_work_is_no_loop(self):
         """Its counter lies in memory, so all registers come back again and again"""

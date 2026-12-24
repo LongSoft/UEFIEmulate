@@ -3,6 +3,7 @@
 doesn't is made up, and each such place is named in `made_up`"""
 import collections
 import gc
+import threading
 import time
 
 import unicorn
@@ -19,7 +20,7 @@ END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to,
 RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
 FIRST_TRY, MORE = 1, 3  # Seconds that a call gets at first, and how much more the next time
 LOOK_STEPS = 256  # How many instructions the body of an endless loop can have
-MICROSECONDS = 1000000
+ASK_AGAIN = 0.05  # Seconds
 VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(8))
 
 Registers = collections.namedtuple('Registers', 'mode size result stack place arguments shadow others')
@@ -53,6 +54,30 @@ def with_patience(limit, run):
             return result
         seconds *= MORE
     return run(limit)
+
+
+class _Alarm:
+    """Stops the engine after some seconds if the work inside isn't done. It asks until the engine has stopped, which
+    misses a request now and then, also one from its own clock, and would go on forever"""
+    def __init__(self, seconds, stop):
+        self.is_over = False
+        self._seconds, self._stop, self._done = seconds, stop, threading.Event()
+        self._thread = threading.Thread(target=self._wait, daemon=True)
+
+    def _wait(self):
+        if not self._done.wait(self._seconds):
+            self.is_over = True
+            self._stop()
+            while not self._done.wait(ASK_AGAIN):
+                self._stop()
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._done.set()
+        self._thread.join()
 
 
 class BadPointer(Exception):
@@ -326,7 +351,8 @@ class Machine:
         if seconds <= 0:
             return True
         try:
-            self.uc.emu_start(self.place, END, timeout=max(1, int(seconds * MICROSECONDS)))
+            with _Alarm(seconds, self.uc.emu_stop) as alarm:
+                self.uc.emu_start(self.place, END)
         except unicorn.UcError as error:
             if error.errno == unicorn.UC_ERR_WRITE_PROT:
                 self._ignore_write()
@@ -335,7 +361,7 @@ class Machine:
                 self._ending = Ending('fault', 0, self.place, reason)
             self._fault = None
             return None
-        return bool(self.uc.query(unicorn.UC_QUERY_TIMEOUT))
+        return alarm.is_over
 
     def _steps(self, count):
         """Runs so many instructions. The engine only counts those that it translates anew"""
