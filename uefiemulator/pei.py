@@ -47,6 +47,7 @@ class Options:
     memory: dict = dataclasses.field(default_factory=dict)
     stand_ins: dict = dataclasses.field(default_factory=dict)  # {GUID of a PPI: status that its functions give}
     seconds: float = 60  # For the entry, and for each notification
+    address: int = None  # Where the module is, if not where the emulator puts it
 
 
 class Pei:
@@ -106,9 +107,12 @@ class Pei:
         machine = self.machine
         self.flash.map(machine)
         taken = [(self.flash.base, FOUR_GB)]
-        if module.is_flat and self.flash.holds(module.file, data):
+        wanted = self.options.address
+        if wanted is not None:
+            module = loader.load(data, wanted)
+        if wanted is None and module.is_flat and self.flash.holds(module.file, data):
             self.lines.append('the module runs in the flash, at %Xh' % module.file)
-        elif module.is_fixed:
+        elif module.is_fixed or wanted is not None:
             first = module.base // PAGE * PAGE
             content = bytes(module.base - first) + module.content
             machine.map('module', first, content)
