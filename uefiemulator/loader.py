@@ -10,6 +10,7 @@ TE_HEADER = struct.Struct('<2sHBBHIIQ4I')
 FILE_HEADER = struct.Struct('<2H3I2H')
 SECTION_HEADER = struct.Struct('<8s6I2HI')
 RELOCATION_DIRECTORY = 5
+RELOCATIONS_REMOVED = 1  # A mark in the file header
 ABSOLUTE, HIGH, LOW, HIGH_LOW, DIR64 = 0, 1, 2, 3, 10  # Kinds of relocations. The first one is for alignment
 PAGE = 0x1000
 MAX_SIZE = 0x8000000  # No module comes near to it, and a damaged header can ask for all memory
@@ -40,6 +41,7 @@ class _Headers:
         self.bits = bits_of(fields[1])
         self.section_count, stripped, self.entry, self.base = fields[2], fields[4], fields[5], fields[7]
         self.relocations = fields[8:10]
+        self.is_fixed = self.relocations == (0, 0)
         self.sections = TE_HEADER.size
         if stripped < TE_HEADER.size:
             raise DamagedModule('it says that %Xh bytes were left out, which is less than its header' % stripped)
@@ -51,7 +53,8 @@ class _Headers:
         start = struct.unpack_from('<I', data, 0x3C)[0]
         if data[start:start + 4] != PE_SIGNATURE:
             raise DamagedModule('it has no PE header')
-        machine, self.section_count, _, _, _, optional_size, _ = FILE_HEADER.unpack_from(data, start + 4)
+        machine, self.section_count, _, _, _, optional_size, marks = FILE_HEADER.unpack_from(data, start + 4)
+        self.is_fixed = bool(marks & RELOCATIONS_REMOVED)
         self.bits = bits_of(machine)
         optional = start + 4 + FILE_HEADER.size
         self.sections = optional + optional_size
@@ -104,8 +107,8 @@ def _relocate(content, directory, distance):
     """Adds the distance to each address that the module has of itself"""
     at, size = directory
     end = at + size
-    if size == 0 or end > len(content):
-        raise DamagedModule('it can only be at its own address, as it has no relocations')
+    if end > len(content):
+        raise DamagedModule('its relocations lie outside of it')
     while at + 8 <= end:
         page, block_size = struct.unpack_from('<2I', content, at)
         if block_size < 8 or at + block_size > end:
@@ -141,6 +144,8 @@ def load(data, address=None):
             raise DamagedModule('it does not fit behind its address %Xh' % base)
         if headers.entry >= len(content):
             raise DamagedModule('its entry point lies outside of it')
+        if base != headers.base and headers.is_fixed:
+            raise DamagedModule('it can only be at its own address, as its relocations were removed')
         if base != headers.base:
             _relocate(content, headers.relocations, base - headers.base)
     except struct.error:

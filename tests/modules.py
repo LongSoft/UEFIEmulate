@@ -28,6 +28,12 @@ def can_build():
     return bool(shutil.which('clang') and linker())
 
 
+def run(command):
+    """Starts a program without a copy of this process, which takes long while it has emulated machines. Python does
+    that only for a full path and with open files left to the program"""
+    subprocess.run([shutil.which(command[0]), *command[1:]], check=True, close_fds=False, stdout=subprocess.DEVNULL)
+
+
 def build(source, bits=32, base=0x400000, has_relocations=True, options=()):
     """A PE file with this C code, whose function `entry` comes first"""
     target, machine = TARGETS[bits]
@@ -35,14 +41,12 @@ def build(source, bits=32, base=0x400000, has_relocations=True, options=()):
         paths = [os.path.join(folder, 'module.' + kind) for kind in ('c', 'obj', 'efi')]
         with open(paths[0], 'w') as f:
             f.write(TYPES + source)
-        subprocess.run(['clang', '-target', target, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-ffreestanding',
-                        '-fno-builtin', '-fno-stack-protector', '-mno-stack-arg-probe', *options, '-c', paths[0], '-o',
-                        paths[1]], check=True)
+        run(['clang', '-target', target, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-ffreestanding',
+             '-fno-builtin', '-fno-stack-protector', '-mno-stack-arg-probe', *options, '-c', paths[0], '-o', paths[1]])
         # Sections aligned alike in the file and in memory can run where the file lies, as in flash
-        subprocess.run([linker(), '/subsystem:efi_boot_service_driver', '/driver', '/entry:entry', '/nodefaultlib',
-                        '/safeseh:no', '/machine:' + machine, '/base:%#x' % base, '/align:4096', '/filealign:4096',
-                        '/dynamicbase' if has_relocations else '/fixed', '/out:' + paths[2], paths[1]],
-                       check=True, stdout=subprocess.DEVNULL)
+        run([linker(), '/subsystem:efi_boot_service_driver', '/driver', '/entry:entry', '/nodefaultlib',
+             '/safeseh:no', '/machine:' + machine, '/base:%#x' % base, '/align:4096', '/filealign:4096',
+             '/dynamicbase' if has_relocations else '/fixed', '/out:' + paths[2], paths[1]])
         with open(paths[2], 'rb') as f:
             return f.read()
 

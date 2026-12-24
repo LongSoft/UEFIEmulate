@@ -59,6 +59,11 @@ class Loader(unittest.TestCase):
             with self.assertRaises(loader.DamagedModule):
                 loader.load(data, 0x600000)
 
+    def test_nothing_to_relocate(self):
+        """The file has no relocations either, but nobody has removed them"""
+        file = modules.build('size entry(void) { return 7; }', 32, 0x500000)
+        self.assertEqual(loader.load(file, 0x600000).base, 0x600000)
+
     def test_unknown_files(self):
         for data in (b'', b'MZ', b'VZ', b'\x7fELF' + bytes(100), bytes(0x1000)):
             with self.assertRaises(loader.DamagedModule):
@@ -73,8 +78,8 @@ class Loader(unittest.TestCase):
                 for place in range(0x400):
                     for value in (0, 0x7F, 0xFF):
                         damaged.append(data[:place] + bytes([value]) + data[place + 1:])
-                relocations = max(0, len(data) - 0x1000)
-                damaged += [data[:place] + b'\xff' + data[place + 1:] for place in range(relocations, relocations + 0x40)]
+                last_page = range(len(data) - 0x1000, len(data) - 0x1000 + 0x40)  # The relocations
+                damaged += [data[:place] + b'\xff' + data[place + 1:] for place in last_page]
                 for one in damaged:
                     for address in (None, 0x20000):
                         try:
