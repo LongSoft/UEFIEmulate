@@ -96,7 +96,7 @@ class Endings(MachineTest):
                      'for (;;) __asm__ volatile("hlt");', '__asm__ volatile("cli; hlt"); return 1;'):
             for bits in (32, 64):
                 with self.subTest(body=body, bits=bits):
-                    self.assertEqual(self.run_code(body, bits=bits).kind, 'loop')
+                    self.assertEqual(self.run_code(body, bits=bits, seconds=0.3).kind, 'loop')
 
     def test_long_work_is_no_loop(self):
         """Its counter lies in memory, so all registers come back again and again"""
@@ -104,23 +104,27 @@ class Endings(MachineTest):
         for bits in (32, 64):
             ending = self.run_code(body, bits=bits)
             self.assertEqual((ending.kind, ending.value), ('returned', 40000000))
+            self.assertEqual(self.run_code(body, bits=bits, seconds=0.01).kind, 'limit')
 
     def test_waiting_for_hardware_is_no_loop(self):
-        ending = self.run_code('while (!(in(0x64) & 1)) {} return 1;', seconds=1)
-        self.assertEqual(ending.kind, 'limit')
+        ending = self.run_code('while (!(in(0x64) & 1)) {} return 1;', seconds=0.3)
+        self.assertEqual(ending.kind, 'waits')
         self.assertIn('port 64h', ending.reason)
         machine, entry = self.machine('while (!*(volatile u32*)a) {} return 1;')
-        machine.seconds = 1
+        machine.seconds = 0.3
         machine.device('registers', DEVICES, DEVICES + 0x10000)
         ending = machine.call(entry, DEVICES + 0x328)
-        self.assertEqual(ending.kind, 'limit')
+        self.assertEqual(ending.kind, 'waits')
         self.assertIn('E0000328h', ending.reason)
 
     def test_hardware_that_gets_ready(self):
         """A value that a function gives can change, so nobody may give up early"""
         machine, entry = self.machine('while (!(in(0x64) & 1)) {} return 1;')
-        ready = time.monotonic() + 1.2
+        ready = time.monotonic() + 0.6
         machine.ports[0x64] = lambda value: time.monotonic() > ready
+        machine.seconds = 0.2
+        self.assertEqual(machine.call(entry).kind, 'limit')
+        machine.seconds = 60
         self.assertEqual(machine.call(entry).kind, 'returned')
 
     def test_waiting_with_a_limit(self):
@@ -248,6 +252,35 @@ class Functions(MachineTest):
         where = machine.function('Where', lambda machine, _: machine.stack)
         for count in range(8):
             self.assertEqual(machine.call(entry, where, *range(count)).value % 16, 8)
+
+    def test_arguments_of_a_size(self):
+        """Smaller ones can have anything above them, and a 64-bit one takes two places in 32-bit code"""
+        seen = []
+        for bits in (32, 64):
+            machine, entry = self.machine('((void (*)(u32, u64, u32, size))a)(0x12345678, 0x123456789ABCDEFull, '
+                                          '0xFFFFFF42, 7); return 0;', bits)
+            where = machine.function('Take', lambda machine, a: seen.append(a.take('281n')) or 0)
+            machine.call(entry, where)
+        self.assertEqual(seen, [[0x5678, 0x123456789ABCDEF, 0x42, 7]] * 2)
+
+    def test_handler_writes_to_flash(self):
+        machine, entry = self.machine('((void (*)(void))a)(); return *(volatile u32*)b;')
+        machine.map('flash', 0xFFFFF000, b'\x11' * 0x1000, is_flash=True)
+        where = machine.function('Write', lambda machine, a: machine.put(0xFFFFF010, 5))
+        self.assertEqual(machine.call(entry, where, 0xFFFFF010).value, 0x11111111)
+        self.assertEqual(machine.ignored_writes, 1)
+
+    def test_too_much(self):
+        machine, entry = self.machine('((void (*)(void))a)(); return 0;')
+        where = machine.function('Read', lambda machine, a: len(machine.read(0x4000000, 1 << 62)))
+        self.assertEqual(machine.call(entry, where).kind, 'fault')
+
+    def test_writes_without_end(self):
+        """What a module tells the hardware changes nothing for the module itself"""
+        machine, entry = self.machine('for (;;) out(0x80, 5); return 0;')
+        machine.ports[0x80] = lambda value: None
+        machine.seconds = 0.3
+        self.assertEqual(machine.call(entry).kind, 'loop')
 
     def test_handler_that_ends_the_run(self):
         machine, entry = self.machine(self.CALL)

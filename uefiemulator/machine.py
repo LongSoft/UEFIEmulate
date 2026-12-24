@@ -14,9 +14,10 @@ MB = 0x100000
 FUNCTIONS, FUNCTIONS_SIZE, FUNCTION_SIZE = 0x10000, 0x10000, 16
 STACK, STACK_SIZE = 0x100000, MB
 HEAP, HEAP_SIZE = 0x4000000, 0x10000000
+LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
 END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
 RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
-SLICE = 0.5  # Seconds until somebody looks whether a module still gets on
+FIRST_TRY, MORE = 1, 3  # Seconds that a call gets at first, and how much more the next time
 LOOK_STEPS = 256  # How many instructions the body of an endless loop can have
 MICROSECONDS = 1000000
 VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(8))
@@ -36,9 +37,22 @@ ACCESSES = {unicorn.UC_MEM_READ_UNMAPPED: 'read from', unicorn.UC_MEM_WRITE_UNMA
             unicorn.UC_MEM_FETCH_UNMAPPED: 'jump to'}
 PENDING = object()  # What a handler returns when the module has to run before it has a status
 
-# How a call ended. kind is 'returned', with the value; 'loop' if nothing can ever change any more; 'fault'; 'limit'
-# if the time was over; or what a handler gave to stop()
+# How a call ended. kind is 'returned', with the value; 'loop' if nothing can ever change any more; 'waits' if only
+# hardware could change it that gives the same value for ever; 'fault'; 'limit' if the time was over; or what a handler
+# gave to stop()
 Ending = collections.namedtuple('Ending', 'kind value address reason')
+
+
+def with_patience(limit, run):
+    """What run(seconds) gives, called with more and more time until its ending is no 'limit'. The engine can be
+    interrupted in the middle of an instruction, so a call can't go on after that, and everything has to start again"""
+    seconds = FIRST_TRY
+    while seconds < limit:
+        result = run(seconds)
+        if result.ending.kind != 'limit':
+            return result
+        seconds *= MORE
+    return run(limit)
 
 
 class BadPointer(Exception):
@@ -52,6 +66,19 @@ class Arguments:
     def __init__(self, machine):
         self._machine = machine
         self._stack = machine.stack
+
+    def take(self, kinds):
+        """The first ones as a list. Each kind is n for a number as large as a pointer, or how many bytes count"""
+        size, values, number = self._machine.registers.size, [], 0
+        for kind in kinds:
+            wanted = size if kind == 'n' else int(kind)
+            value = self[number]
+            number += 1
+            if wanted > size:
+                value |= self[number] << 8 * size
+                number += 1
+            values.append(value & (1 << 8 * wanted) - 1)
+        return values
 
     def __getitem__(self, number):
         registers = self._machine.registers
@@ -68,7 +95,7 @@ class Machine:
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
         self.made_up = collections.OrderedDict()  # {place: how often it was used}
         self.ignored_writes = 0  # Those to flash
-        self._flash = []
+        self._flash, self._devices = [], []
         self._handlers = {}
         self._frames = []
         self._ending = self._fault = None
@@ -103,6 +130,7 @@ class Machine:
         except unicorn.UcError:
             raise ValueError('%s would lie over something else at %Xh' % (name, address)) from None
         self.uc.mem_write(address, bytes(content))
+        self._devices = [d for d in self._devices if d[1] <= address or address + size <= d[0]]
         if is_flash:
             self._flash.append((address, size))
             self.uc.mem_protect(address, size, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
@@ -110,6 +138,7 @@ class Machine:
 
     def device(self, name, start, end):
         """Says that registers are in this part of the memory. Their values are in `memory`"""
+        self._devices.append((start, end))
         self.uc.mmio_map(start, end - start, lambda uc, offset, size, _: self._get(
             self.memory, start + offset, 'memory at %Xh' % (start + offset), size), None,
                          lambda uc, offset, size, value, _: self._set(
@@ -126,12 +155,17 @@ class Machine:
         return address
 
     def read(self, address, size):
+        if size > LARGEST:
+            raise BadPointer(address, size)
         try:
             return bytes(self.uc.mem_read(address, size))
         except unicorn.UcError:
             raise BadPointer(address, size) from None
 
     def write(self, address, data):
+        if any(start < address + len(data) and address < start + size for start, size in self._flash):
+            self._count_ignored()
+            return
         try:
             self.uc.mem_write(address, bytes(data))
         except unicorn.UcError:
@@ -147,6 +181,24 @@ class Machine:
 
     # Hardware
 
+    def get(self, address, size):
+        """What a module would read there: a register, or memory"""
+        if any(start <= address < end for start, end in self._devices):
+            return self._get(self.memory, address, 'memory at %Xh' % address, size)
+        return self.number(address, size)
+
+    def set(self, address, value, size):
+        if any(start <= address < end for start, end in self._devices):
+            self._set(self.memory, address, 'memory at %Xh' % address, value)
+        else:
+            self.put(address, value, size)
+
+    def get_port(self, port, size):
+        return self._get(self.ports, port, 'port %Xh' % port, size)
+
+    def set_port(self, port, value):
+        self._set(self.ports, port, 'port %Xh' % port, value)
+
     def watch(self, address, size):
         """Finds the instructions for MSRs in this code. The engine has no other way to know what they are used for"""
         content = self.read(address, size)
@@ -161,29 +213,29 @@ class Machine:
         value = values.get(number)
         self._touched[name] = not callable(value)
         if value is None:
-            self._make_up(name)
+            self.make_up(name)
         elif callable(value):
             value = value(None)
         return (value or 0) & (1 << 8 * size) - 1
 
     def _set(self, values, number, name, value):
-        self._changes += 1
-        self._touched[name] = not callable(values.get(number))
+        """This is no change by itself. Only what the module reads afterwards can be one"""
         if number not in values:
-            self._make_up(name)
+            self.make_up(name)
         elif callable(values[number]):
             values[number](value)
 
-    def _make_up(self, name):
+    def make_up(self, name):
+        """Notes that a module used something that nobody described"""
         if name not in self.made_up:
             self.log('%s is made up, first used at %Xh' % (name, self.place))
         self.made_up[name] = self.made_up.get(name, 0) + 1
 
     def _on_in(self, _uc, port, size, _):
-        return self._get(self.ports, port, 'port %Xh' % port, size)
+        return self.get_port(port, size)
 
     def _on_out(self, _uc, port, _size, value, _):
-        self._set(self.ports, port, 'port %Xh' % port, value)
+        self.set_port(port, value)
 
     def _on_rdmsr(self, uc, address, _size, _):
         number = uc.reg_read(x86.UC_X86_REG_ECX)
@@ -197,6 +249,10 @@ class Machine:
         value = uc.reg_read(x86.UC_X86_REG_EDX) << 32 | uc.reg_read(x86.UC_X86_REG_EAX)
         self._set(self.msrs, number, 'MSR %Xh' % number, value)
         self.place = address + len(WRMSR)
+
+    def interrupt_table(self, address, size):
+        """Says where it is. Nothing interrupts a module, but modules ask for the place"""
+        self.uc.reg_write(x86.UC_X86_REG_IDTR, (0, address, size - 1, 0))
 
     # Functions and calls
 
@@ -214,7 +270,7 @@ class Machine:
         return self.uc.reg_read(self.registers.stack)
 
     def function(self, name, handler):
-        """An address whose call runs handler(machine, arguments) and returns what that returns"""
+        """An address whose call runs handler(machine, arguments) and returns what that returns, or 0 for None"""
         address = CONTINUE + (1 + len(self._handlers)) * FUNCTION_SIZE
         if address >= FUNCTIONS + FUNCTIONS_SIZE:
             raise ValueError('there is no room for the function %s' % name)
@@ -235,26 +291,21 @@ class Machine:
         return PENDING
 
     def call(self, address, *arguments):
-        """Runs a function until it returns, or until nothing more can come of it"""
+        """Runs a function until it returns, or until its time is over"""
         self._frames.clear()
         self._ending = None
         self._enter(STACK + STACK_SIZE - PAGE, END, address, arguments)
         end = time.monotonic() + self.seconds
         while True:
-            is_over = self._run()
+            is_over = self._run(end - time.monotonic())
             if self._ending:
                 return self._ending
             if self.place == END:
                 return Ending('returned', self.uc.reg_read(self.registers.result), END, '')
-            if is_over is None:
-                continue
-            if not is_over:
+            if is_over:
+                return self._look() or Ending('limit', 0, self.place, 'it was still running after %g s' % self.seconds)
+            if is_over is False:
                 return Ending('loop', 0, self.place, 'it halted the processor')
-            ending = self._look()
-            if ending:
-                return ending
-            if time.monotonic() > end:
-                return Ending('limit', 0, self.place, 'it was still running after %d s' % self.seconds)
 
     def _enter(self, stack, return_address, address, arguments):
         """Sets the registers and the stack as a caller would"""
@@ -270,10 +321,12 @@ class Machine:
         self.uc.reg_write(self.registers.stack, stack - size)
         self.place = address
 
-    def _run(self):
-        """Runs for a while. Returns whether the time was over, or None if there is nothing to look at"""
+    def _run(self, seconds):
+        """Runs until something happens. Returns whether that was the end of the time, or None if it has to go on"""
+        if seconds <= 0:
+            return True
         try:
-            self.uc.emu_start(self.place, END, timeout=int(SLICE * MICROSECONDS))
+            self.uc.emu_start(self.place, END, timeout=max(1, int(seconds * MICROSECONDS)))
         except unicorn.UcError as error:
             if error.errno == unicorn.UC_ERR_WRITE_PROT:
                 self._ignore_write()
@@ -292,14 +345,17 @@ class Machine:
         finally:
             self.uc.ctl_flush_tb()
 
+    def _count_ignored(self):
+        self.ignored_writes += 1
+        if self.ignored_writes == 1:
+            self.log('writes to flash change nothing, the first one from %Xh' % self.place)
+
     def _ignore_write(self):
         """Lets one instruction write to flash and puts the old bytes back"""
         old = {}
         def remember(_uc, _access, address, size, _value, _):
             old.setdefault(address, self.read(address, size))
-        self.ignored_writes += 1
-        if self.ignored_writes == 1:
-            self.log('writes to flash change nothing, the first one from %Xh' % self.place)
+        self._count_ignored()
         hook = self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, remember)
         for address, size in self._flash:
             self.uc.mem_protect(address, size, unicorn.UC_PROT_ALL)
@@ -309,12 +365,13 @@ class Machine:
             self.uc.hook_del(hook)
             for address, data in old.items():
                 if any(start <= address < start + size for start, size in self._flash):
-                    self.write(address, data)
+                    self.uc.mem_write(address, data)
             for address, size in self._flash:
                 self.uc.mem_protect(address, size, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
 
     def _look(self):
-        """Goes on for some steps. If a state comes back and nothing changed in between, it will come back for ever"""
+        """Goes on for some steps. If a state comes back and nothing changed in between, it will come back for ever. It
+        doesn't matter for that whether the first step was done twice"""
         seen, found = {}, []
         registers = (self.registers.place, self.registers.stack, self.registers.result, *self.registers.others,
                      *VECTORS)
@@ -334,7 +391,7 @@ class Machine:
         try:
             self._steps(LOOK_STEPS)
         except unicorn.UcError:
-            return None  # The next run ends in the same way, and is asked for the reason
+            return None
         finally:
             for hook in hooks:
                 self.uc.hook_del(hook)
@@ -343,7 +400,7 @@ class Machine:
         if found[0] == 0:
             return Ending('loop', 0, self.place, 'it is in an endless loop')
         if self._touched and all(self._touched.values()):
-            return Ending('limit', 0, self.place, 'it waits for ' + ', '.join(self._touched))
+            return Ending('waits', 0, self.place, 'it waits for ' + ', '.join(self._touched))
         return None
 
     # What the engine calls
@@ -369,7 +426,7 @@ class Machine:
         if self._ending:
             uc.emu_stop()
         elif status is not PENDING:
-            uc.reg_write(self.registers.result, status)
+            uc.reg_write(self.registers.result, status or 0)
 
     def _on_nothing(self, _uc, access, address, _size, _value, _):
         self._fault = '%s nothing at %Xh, from %Xh' % (ACCESSES.get(access, 'access to'), address, self.place)
