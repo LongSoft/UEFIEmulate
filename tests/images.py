@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""Builds firmware volumes with the files the tests need"""
+import struct
+import uuid
+
+from uefiemulator import volumes
+
+RAW, FREEFORM, SEC_CORE, PEIM, PAD = 0x01, 0x02, 0x03, 0x06, 0xF0
+PE32, TE, RAW_SECTION = 0x10, 0x12, 0x19
+LARGE = 0x01  # The attribute of a file with a long size
+FFS2, FFS3 = volumes.FFS2, volumes.FFS3
+
+
+def section(kind, content, is_large=False):
+    if is_large:
+        return b'\xff\xff\xff' + struct.pack('<BI', kind, 8 + len(content)) + content
+    return (4 + len(content)).to_bytes(3, 'little') + bytes([kind]) + content
+
+
+def sections(*parts):
+    """One behind another, each at a multiple of 4 bytes"""
+    result = b''
+    for part in parts:
+        result += bytes(-len(result) % 4) + part
+    return result
+
+
+def file(guid, kind, content, is_large=False):
+    header_size = 32 if is_large else 24
+    size = header_size + len(content)
+    header = bytearray(uuid.UUID(guid).bytes_le + struct.pack('<2B2B', 0, 0, kind, LARGE if is_large else 0))
+    header += (0 if is_large else size).to_bytes(3, 'little') + b'\0'
+    if is_large:
+        header += struct.pack('<Q', size)
+    header[16] = -sum(header) & 0xFF
+    header[17], header[23] = 0xAA, 0xF8
+    return bytes(header) + content
+
+
+def volume(files, size, system=FFS2, name=None):
+    """With a name it has the extended header that holds it, and the files start behind that"""
+    extended = 0x48 if name else 0
+    header = bytearray(bytes(16) + uuid.UUID(system).bytes_le)
+    header += struct.pack('<Q4sI3HBB', size, b'_FVH', 0x4FEFF, 0x48, 0, extended, 0, 2)
+    header += struct.pack('<4I', size // 0x1000, 0x1000, 0, 0)
+    struct.pack_into('<H', header, 0x32, -sum(struct.unpack('<36H', header)) & 0xFFFF)
+    content = bytes(header)
+    if name:
+        content += uuid.UUID(name).bytes_le + struct.pack('<I', 20)
+    for one in files:
+        content += b'\xff' * (-len(content) % 8) + one
+    if len(content) > size:
+        raise ValueError('the files need %Xh bytes' % len(content))
+    return content.ljust(size, b'\xff')

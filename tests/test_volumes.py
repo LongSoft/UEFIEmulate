@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import random
+import struct
+import unittest
+
+import images
+from uefiemulator import volumes
+
+ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
+
+
+class Volumes(unittest.TestCase):
+    def files(self, volume, image=None, start=0):
+        return [(guid, kind) for _, guid, kind in volumes.files(image or volume, start)]
+
+    def test_volumes(self):
+        """In the order of the image, and none that lies in another one"""
+        first = images.volume([images.file(ONE, images.RAW, images.volume([], 0x800))], 0x2000)
+        image = bytes(0x1000) + first + b'\xff' * 0x1000 + images.volume([], 0x3000) + b'\x55' * 0x123
+        self.assertEqual(volumes.volumes(image), [0x1000, 0x4000])
+
+    def test_damaged_volumes(self):
+        good = images.volume([], 0x1000)
+        wrong_sum = good[:0x10] + b'\x01' + good[0x11:]
+        self.assertEqual(volumes.volumes(wrong_sum + good), [0x1000])
+        self.assertEqual(volumes.volumes(good[:0xFFF]), [])
+        self.assertEqual(volumes.volumes(b'_FVH' + good), [4])
+        for size in range(0x60):
+            self.assertEqual(volumes.volumes(good[:size]), [])
+
+    def test_files(self):
+        """In both versions of the file system, without pad files"""
+        content = [images.file(ONE, images.PEIM, b'1' * 0x35), images.file(TWO, images.PAD, bytes(0x123)),
+                   images.file(THREE, images.FREEFORM, b'')]
+        expected = [(ONE, images.PEIM), (THREE, images.FREEFORM)]
+        for system in (images.FFS2, images.FFS3):
+            for name in (None, FOUR):
+                with self.subTest(system=system, name=name):
+                    volume = images.volume(content, 0x1000, system, name)
+                    self.assertEqual(self.files(volume), expected)
+                    self.assertEqual(self.files(volume, bytes(0x2000) + volume, 0x2000), expected)
+
+    def test_large_file(self):
+        """Its size is a longer number behind the header, but only in version 3 of the file system"""
+        content = [images.file(ONE, images.RAW, b'1' * 0x200, is_large=True), images.file(TWO, images.RAW, b'2')]
+        volume = images.volume(content, 0x1000, images.FFS3)
+        self.assertEqual(self.files(volume), [(ONE, images.RAW), (TWO, images.RAW)])
+        self.assertEqual(volumes.content(volume, 0x48), (0x48 + 32, 0x200))
+        self.assertEqual(self.files(images.volume(content, 0x1000, images.FFS2)), [])
+
+    def test_first_version(self):
+        """Its files are never large. The attribute that says so later has another meaning here"""
+        one = bytearray(images.file(ONE, images.RAW, b'1' * 0x20))
+        one[0x13] |= 1
+        one[0x10] = (one[0x10] - 1) & 0xFF
+        volume = images.volume([bytes(one), images.file(TWO, images.RAW, b'2')], 0x1000, volumes.FFS1)
+        self.assertEqual(self.files(volume), [(ONE, images.RAW), (TWO, images.RAW)])
+        self.assertEqual(volumes.content(volume, 0x48), (0x48 + 24, 0x20))
+
+    def test_old_volume(self):
+        """What is the place of the extended header in later revisions is reserved in the first one"""
+        volume = bytearray(images.volume([images.file(ONE, images.RAW, b'1')], 0x1000, volumes.FFS1))
+        volume[0x32:0x38] = struct.pack('<2H2B', 0, 1, 0, 1)
+        struct.pack_into('<H', volume, 0x32, -sum(struct.unpack_from('<36H', volume)) & 0xFFFF)
+        self.assertEqual(self.files(bytes(volume)), [(ONE, images.RAW)])
+
+    def test_unknown_file_system(self):
+        volume = images.volume([images.file(ONE, images.RAW, b'1')], 0x1000, FOUR)
+        self.assertEqual(self.files(volume), [])
+
+    def test_damaged_files(self):
+        """The list ends in front of a file that doesn't make sense"""
+        good, other = images.file(ONE, images.RAW, b'1' * 0x20), images.file(TWO, images.RAW, b'2' * 0x20)
+        for size in (0, 23, 0x2000):
+            wrong = other[:20] + size.to_bytes(3, 'little') + other[23:]
+            self.assertEqual(self.files(images.volume([good, wrong, good], 0x1000)), [(ONE, images.RAW)])
+        wrong_sum = other[:18] + b'\x07' + other[19:]
+        self.assertEqual(self.files(images.volume([good, wrong_sum], 0x1000)), [(ONE, images.RAW)])
+
+    def test_states(self):
+        """Volumes keep deleted files, and headers that were never finished"""
+        one, two = images.file(ONE, images.RAW, b'1' * 0x20), images.file(TWO, images.RAW, b'2' * 0x20)
+        for state, expected in ((0xF8, (ONE, TWO)), (0xF0, (ONE, TWO)), (0xE8, (TWO,)), (0xFC, ()), (0xFE, ())):
+            volume = images.volume([one[:23] + bytes([state]) + one[24:], two], 0x1000)
+            self.assertEqual(self.files(volume), [(guid, images.RAW) for guid in expected])
+        unfinished = one[:23] + b'\xdc'
+        self.assertEqual(self.files(images.volume([unfinished + two], 0x1000)), [(TWO, images.RAW)])
+        zeros = bytearray(images.volume([one[:23] + b'\x07' + one[24:]], 0x1000))
+        zeros[0x2C:0x34] = struct.pack('<I2H', 0x4F6FF, 0x48, 0)
+        struct.pack_into('<H', zeros, 0x32, -sum(struct.unpack_from('<36H', zeros)) & 0xFFFF)
+        self.assertEqual(self.files(bytes(zeros)), [(ONE, images.RAW)])
+
+    def test_sections(self):
+        content = images.sections(images.section(images.RAW_SECTION, b'first'), images.section(images.TE, b'code'),
+                                  images.section(images.RAW_SECTION, b'second'),
+                                  images.section(images.PE32, b'long', is_large=True))
+        volume = images.volume([images.file(ONE, images.PEIM, content)], 0x1000)
+        for kind, text in ((images.RAW_SECTION, b'first'), (images.TE, b'code'), (images.PE32, b'long')):
+            at = volumes.section(volume, 0x48, kind)
+            self.assertEqual(volume[at:at + len(text)], text)
+        self.assertIsNone(volumes.section(volume, 0x48, 0x13))
+        self.assertEqual(volumes.section_content(volume, 0x48, images.TE), b'code')
+
+    def test_damaged_sections(self):
+        first = images.section(images.RAW_SECTION, b'text')
+        for size in (0, 3, 0x1000):
+            wrong = images.sections(first, size.to_bytes(3, 'little') + b'\x12code', images.section(images.TE, b'x'))
+            volume = images.volume([images.file(ONE, images.PEIM, wrong)], 0x1000)
+            self.assertIsNone(volumes.section(volume, 0x48, images.TE))
+
+    def test_any_bytes(self):
+        """Nothing hangs or raises, whatever is damaged"""
+        content = images.sections(images.section(images.RAW_SECTION, b'first'), images.section(images.TE, b'code'))
+        volume = images.volume([images.file(ONE, images.PEIM, content), images.file(TWO, images.RAW, b'2' * 9)], 0x400,
+                               images.FFS3, FOUR)
+        rng = random.Random(1)
+        for _ in range(4000):
+            image = bytearray(volume)
+            for _ in range(rng.choice((1, 2, 4))):
+                image[rng.randrange(0x140)] = rng.choice((0, 1, 0xFF, rng.randrange(256)))
+            struct.pack_into('<H', image, 0x32, 0)
+            size = struct.unpack_from('<H', image, 0x30)[0]
+            if size <= 0x400:
+                words = struct.unpack_from('<%dH' % (size // 2), image)
+                struct.pack_into('<H', image, 0x32, -sum(words) & 0xFFFF)
+            image = bytes(image[:rng.choice((0x400, rng.randrange(0x400)))])
+            for start in volumes.volumes(image):
+                for at, _, _ in volumes.files(image, start):
+                    volumes.section(image, at, images.TE)
+                    volumes.section_content(image, at, images.RAW_SECTION)
+
+
+if __name__ == '__main__':
+    unittest.main()
