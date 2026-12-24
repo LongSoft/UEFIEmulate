@@ -24,6 +24,9 @@ static void wrmsr(u32 number, u64 value)
 }
 size entry(size a, size b, size c, size d, size e, size f);
 '''
+# It looks endless as its jump is taken once, with another value than the one on the stack
+LOOP_FROM_ITS_MIDDLE = '''__asm__ volatile("push $1; xor %%eax, %%eax; jmp 2f; 1: mov (%%esp), %%eax;"
+    "2: test %%eax, %%eax; je 1b; pop %%eax" : : : "eax");'''
 UNUSED = '(void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)in; (void)out; (void)rdmsr; (void)wrmsr;'
 SHA256 = '''
 static const u32 K[64] = {
@@ -98,6 +101,33 @@ class Endings(MachineTest):
             for bits in (32, 64):
                 with self.subTest(body=body, bits=bits):
                     self.assertEqual(self.run_code(body, bits=bits, seconds=0.3).kind, 'loop')
+
+    def test_loop_is_seen_at_once(self):
+        """Loops that only look at the stack can't end, so there is no need to wait for the end of the time"""
+        begin = time.monotonic()
+        body = LOOP_FROM_ITS_MIDDLE + 'for (volatile u32 i = 0; i < 5000; i++) {} for (;;) {}'
+        self.assertEqual(self.run_code(body, seconds=20).kind, 'loop')
+        self.assertLess(time.monotonic() - begin, 5)
+        for body in ('for (;;) {}', 'for (;;) __asm__ volatile("pause");',
+                     '__asm__ volatile("xor %%eax, %%eax; 1: jmp 1b" : : : "eax"); return 0;',
+                     'volatile u32 n = 0; for (;;) { while (n) {} n = 1; }',
+                     'volatile u32 n = 0; while (!n) {} return 0;',
+                     'volatile u8 n = 5; while (n) {} return 0;', 'volatile size n = 0; while (n == 0) {} return 0;'):
+            for bits in (32, 64):
+                with self.subTest(body=body, bits=bits):
+                    begin = time.monotonic()
+                    self.assertEqual(self.run_code(body, bits=bits, seconds=20).kind, 'loop')
+                    self.assertLess(time.monotonic() - begin, 5)
+
+    def test_loop_that_ends(self):
+        """It looks the same, but its condition isn't met, or no longer"""
+        body = 'volatile u32 n = 1; size sum = 0; for (u32 i = 0; i < 3000; i++) { while (!n) {} sum += n; }' \
+               'return sum;'
+        for bits in (32, 64):
+            ending = self.run_code(body, bits=bits)
+            self.assertEqual((ending.kind, ending.value), ('returned', 3000))
+        ending = self.run_code(LOOP_FROM_ITS_MIDDLE + 'return 7;')
+        self.assertEqual((ending.kind, ending.value), ('returned', 7))
 
     def test_engine_that_misses_a_stop(self):
         """It does so now and then, and would then go on forever"""
@@ -305,6 +335,11 @@ class Functions(MachineTest):
         machine, entry = self.machine(self.CALL)
         ending = machine.call(entry, machine.function('Reset', lambda machine, _: machine.stop('reset', 3)), 1)
         self.assertEqual((ending.kind, ending.value), ('reset', 3))
+        machine, entry = self.machine(LOOP_FROM_ITS_MIDDLE + 'for (;;) ((void (*)(void))a)();')
+        calls = []
+        ending = machine.call(entry, machine.function('Reset', lambda machine, _: calls.append(1)
+                                                      or machine.stop('reset', 4)))
+        self.assertEqual((ending.kind, ending.value, len(calls)), ('reset', 4, 1))
 
     def test_bad_pointer(self):
         """The module gave it, so it's the module's fault, and the ending names the service"""

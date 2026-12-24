@@ -3,6 +3,7 @@
 doesn't is made up, and each such place is named in `made_up`"""
 import collections
 import gc
+import re
 import threading
 import time
 
@@ -21,6 +22,16 @@ RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
 FIRST_TRY, MORE = 1, 3  # Seconds that a call gets at first, and how much more the next time
 LOOK_STEPS = 256  # How many instructions the body of an endless loop can have
 ASK_AGAIN = 0.05  # Seconds
+JUMP, JUMP_IF_ZERO, JUMP_SIZE, ZERO_FLAG = 0xEB, 0x74, 2, 0x40
+# Short jumps backwards, and the instructions in a loop that change nothing and see nothing but the stack, by EBP or ESP
+BACKWARDS = re.compile(rb'(?=[\xEB\x74\x75][\xE0-\xFE])')
+ON_STACK = rb'(?:[\x45\x4D\x55\x5D\x75\x7D].|[\x44\x4C\x54\x5C\x74\x7C]\x24.|[\x04\x0C\x14\x1C\x34\x3C]\x24)'
+IDLE = re.compile(rb'(?:\xF3?\x90'  # PAUSE and NOP
+                  rb'|[\x48\x4C]?(?:[\x8A\x8B]|\x0F[\xB6\xB7])' + ON_STACK +  # MOV and MOVZX from the stack
+                  rb'|\x48?[\x84\x85][\xC0\xC9\xD2\xDB\xF6\xFF]'  # TEST of a register with itself
+                  rb'|\x48?[\x80\x83](?:\x7D.|\x7C\x24.|\x3C\x24).'  # CMP of the stack with a number
+                  rb'|[\x48\x4C]?[\x38-\x3B]' + ON_STACK +  # CMP of the stack with a register
+                  rb')*', re.DOTALL)
 VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(8))
 
 Registers = collections.namedtuple('Registers', 'mode size result stack place arguments shadow others')
@@ -54,6 +65,15 @@ def with_patience(limit, run):
             return result
         seconds *= MORE
     return run(limit)
+
+
+def _idle_loops(code):
+    """The places of the jumps at the end of loops that nothing can end once their jump is taken twice"""
+    for jump in BACKWARDS.finditer(code):
+        at = jump.start()
+        start = at + JUMP_SIZE + code[at + 1] - 256  # The distance is a negative byte
+        if IDLE.fullmatch(code, start, at):
+            yield at
 
 
 class _Alarm:
@@ -125,6 +145,7 @@ class Machine:
         self._frames = []
         self._ending = self._fault = None
         self._changes = 0  # What happened that can end a loop
+        self._is_suspect = False  # Whether to look at a loop now
         self._touched = {}  # {place of the hardware: whether its value is always the same}
         self._next_page = HEAP
         self.uc = unicorn.Uc(unicorn.UC_ARCH_X86, self.registers.mode)
@@ -225,8 +246,11 @@ class Machine:
         self._set(self.ports, port, 'port %Xh' % port, value)
 
     def watch(self, address, size):
-        """Finds the instructions for MSRs in this code. The engine has no other way to know what they are used for"""
+        """Finds the instructions for MSRs in this code, as the engine has no other way to know what they are used for,
+        and the jumps of loops that look endless"""
         content = self.read(address, size)
+        for at in _idle_loops(content):
+            self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_jump, content[at], address + at, address + at)
         for code, handler in ((RDMSR, self._on_rdmsr), (WRMSR, self._on_wrmsr)):
             at = content.find(code)
             while at >= 0:
@@ -327,6 +351,12 @@ class Machine:
                 return self._ending
             if self.place == END:
                 return Ending('returned', self.uc.reg_read(self.registers.result), END, '')
+            if self._is_suspect:
+                ending = self._look()
+                self._is_suspect = False
+                if ending or self._ending:
+                    return self._ending or ending
+                continue
             if is_over:
                 return self._look() or Ending('limit', 0, self.place, 'it was still running after %g s' % self.seconds)
             if is_over is False:
@@ -430,6 +460,13 @@ class Machine:
         return None
 
     # What the engine calls
+
+    def _on_jump(self, uc, _address, _size, jump):
+        """The jump at the end of what looks like an endless loop. If it is taken, the next steps show if it is one"""
+        is_zero = bool(uc.reg_read(x86.UC_X86_REG_EFLAGS) & ZERO_FLAG)
+        if not self._is_suspect and (jump == JUMP or is_zero == (jump == JUMP_IF_ZERO)):
+            self._is_suspect = True
+            uc.emu_stop()
 
     def _on_function(self, uc, address, _size, _):
         self._changes += LOOK_STEPS
