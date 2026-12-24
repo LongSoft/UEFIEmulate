@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""Loads PE32, PE32+ and TE files as they lie in memory, at an address of the caller's choice"""
+import collections
+import struct
+
+PE32, PE32_PLUS = 0x10B, 0x20B
+BITS = {0x14C: 32, 0x8664: 64}  # By the number of the processor
+PE_SIGNATURE = b'PE\0\0'
+TE_HEADER = struct.Struct('<2sHBBHIIQ4I')
+FILE_HEADER = struct.Struct('<2H3I2H')
+SECTION_HEADER = struct.Struct('<8s6I2HI')
+RELOCATION_DIRECTORY = 5
+ABSOLUTE, HIGH, LOW, HIGH_LOW, DIR64 = 0, 1, 2, 3, 10  # Kinds of relocations. The first one is for alignment
+PAGE = 0x1000
+MAX_SIZE = 0x8000000  # No module comes near to it, and a damaged header can ask for all memory
+
+# content is what lies in memory from the address base on. entry is an address too
+Module = collections.namedtuple('Module', 'content base entry bits is_te')
+
+
+class DamagedModule(ValueError):
+    """The file can't be loaded, and why"""
+
+
+class _Headers:
+    """What PE and TE files say in different places. `moved` is how far everything stands in front of the place that
+    the headers of a TE file state"""
+    def __init__(self, data):
+        self.moved = 0
+        self.is_te = data[:2] == b'VZ'
+        if self.is_te:
+            self.read_te(data)
+        elif data[:2] == b'MZ':
+            self.read_pe(data)
+        else:
+            raise DamagedModule('it starts with neither MZ nor VZ')
+
+    def read_te(self, data):
+        fields = TE_HEADER.unpack_from(data)
+        self.bits = bits_of(fields[1])
+        self.section_count, stripped, self.entry, self.base = fields[2], fields[4], fields[5], fields[7]
+        self.relocations = fields[8:10]
+        self.sections = TE_HEADER.size
+        if stripped < TE_HEADER.size:
+            raise DamagedModule('it says that %Xh bytes were left out, which is less than its header' % stripped)
+        self.moved = stripped - TE_HEADER.size
+        self.size = None  # Only the sections say it
+        self.headers_size = self.moved + self.sections + self.section_count * SECTION_HEADER.size
+
+    def read_pe(self, data):
+        start = struct.unpack_from('<I', data, 0x3C)[0]
+        if data[start:start + 4] != PE_SIGNATURE:
+            raise DamagedModule('it has no PE header')
+        machine, self.section_count, _, _, _, optional_size, _ = FILE_HEADER.unpack_from(data, start + 4)
+        self.bits = bits_of(machine)
+        optional = start + 4 + FILE_HEADER.size
+        self.sections = optional + optional_size
+        kind = struct.unpack_from('<H', data, optional)[0]
+        if kind != {32: PE32, 64: PE32_PLUS}[self.bits]:
+            raise DamagedModule('its header is of the kind %Xh, which its processor does not have' % kind)
+        self.entry = struct.unpack_from('<I', data, optional + 16)[0]
+        self.base = struct.unpack_from('<Q', data, optional + 24)[0]
+        directories = optional + 112
+        if self.bits == 32:
+            self.base = struct.unpack_from('<I', data, optional + 28)[0]
+            directories = optional + 96
+        self.size, self.headers_size = struct.unpack_from('<2I', data, optional + 56)
+        self.relocations = (0, 0)
+        if struct.unpack_from('<I', data, directories - 4)[0] > RELOCATION_DIRECTORY:
+            self.relocations = struct.unpack_from('<2I', data, directories + 8 * RELOCATION_DIRECTORY)
+
+
+def bits_of(machine):
+    if machine not in BITS:
+        raise DamagedModule('it is for the processor %Xh, which is not supported' % machine)
+    return BITS[machine]
+
+
+def _content(data, headers):
+    """The bytes as they lie in memory. A TE file starts where its header would be, had nothing been left out"""
+    sections = []
+    for i in range(headers.section_count):
+        fields = SECTION_HEADER.unpack_from(data, headers.sections + i * SECTION_HEADER.size)
+        size, address, file_size, place = fields[1:5]
+        # Old tools leave the size in memory out
+        sections.append((address, size or file_size, min(file_size, size or file_size), place - headers.moved))
+    end = max([address + size for address, size, _, _ in sections], default=0)
+    size = max(headers.size or end, headers.headers_size)
+    if end > size or size > MAX_SIZE:
+        raise DamagedModule('it would take %Xh bytes of memory' % max(end, size))
+    content = bytearray(-(-size // PAGE) * PAGE)
+    header_bytes = data[:headers.headers_size - headers.moved]
+    content[headers.moved:headers.moved + len(header_bytes)] = header_bytes
+    for address, _, file_size, place in sections:
+        if file_size == 0:
+            continue
+        if place < 0 or place + file_size > len(data):
+            raise DamagedModule('a section lies outside of the file')
+        content[address:address + file_size] = data[place:place + file_size]
+    return content
+
+
+def _relocate(content, directory, distance):
+    """Adds the distance to each address that the module has of itself"""
+    at, size = directory
+    end = at + size
+    if size == 0 or end > len(content):
+        raise DamagedModule('it can only be at its own address, as it has no relocations')
+    while at + 8 <= end:
+        page, block_size = struct.unpack_from('<2I', content, at)
+        if block_size < 8 or at + block_size > end:
+            if page == 0 and block_size == 0:
+                return  # Blank bytes behind the last block
+            raise DamagedModule('a block of relocations has %Xh bytes' % block_size)
+        for place in range(at + 8, at + block_size - 1, 2):
+            entry = struct.unpack_from('<H', content, place)[0]
+            _relocate_one(content, entry >> 12, page + (entry & 0xFFF), distance)
+        at += block_size
+
+
+def _relocate_one(content, kind, place, distance):
+    if kind == ABSOLUTE:
+        return
+    if kind not in (HIGH, LOW, HIGH_LOW, DIR64):
+        raise DamagedModule('it has a relocation of the kind %d, which is not supported' % kind)
+    letter = {HIGH: '<H', LOW: '<H', HIGH_LOW: '<I', DIR64: '<Q'}[kind]
+    if place + struct.calcsize(letter) > len(content):
+        raise DamagedModule('a relocation lies outside of the module')
+    added = distance >> 16 if kind == HIGH else distance
+    value = struct.unpack_from(letter, content, place)[0] + added
+    struct.pack_into(letter, content, place, value & (1 << 8 * struct.calcsize(letter)) - 1)
+
+
+def load(data, address=None):
+    """The module of a file at an address, None for its own one. Raises DamagedModule if that can't be done"""
+    try:
+        headers = _Headers(data)
+        content = _content(data, headers)
+        base = headers.base if address is None else address
+        if base + len(content) > 1 << headers.bits:
+            raise DamagedModule('it does not fit behind its address %Xh' % base)
+        if headers.entry >= len(content):
+            raise DamagedModule('its entry point lies outside of it')
+        if base != headers.base:
+            _relocate(content, headers.relocations, base - headers.base)
+    except struct.error:
+        raise DamagedModule('it ends in the middle of its headers') from None
+    return Module(bytes(content), base, base + headers.entry, headers.bits, headers.is_te)

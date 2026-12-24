@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import struct
+import unittest
+
+import modules
+from uefiemulator import loader
+
+# A table of pointers, which only relocations can lead to the right place
+SOURCE = '''
+static const u8 text[] = "found me";
+static u32 numbers[64] = { 11, 22, 33 };
+const void* table[] = { text, numbers, table };
+size entry(void) { return (size)*(const void* volatile*)&table[1]; }
+'''
+
+
+@unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
+class Loader(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.files = {bits: modules.build(SOURCE, bits, 0x400000) for bits in (32, 64)}
+
+    def pointers(self, module):
+        """What the table of the module holds: it is the only place that leads to itself"""
+        size, letter = module.bits // 8, 'Q' if module.bits == 64 else 'I'
+        for at in range(0, len(module.content) - 3 * size, size):
+            found = struct.unpack_from('<3' + letter, module.content, at)
+            if found[2] == module.base + at and found[2]:
+                return found
+        return None
+
+    def check(self, module, base):
+        text, numbers, _ = self.pointers(module)
+        self.assertEqual(module.base, base)
+        self.assertEqual(module.content[text - base:text - base + 9], b'found me\0')
+        self.assertEqual(struct.unpack_from('<3I', module.content, numbers - base), (11, 22, 33))
+        self.assertTrue(0 < module.entry - base < len(module.content))
+
+    def test_all_kinds(self):
+        for bits, file in self.files.items():
+            for is_te in (False, True):
+                with self.subTest(bits=bits, is_te=is_te):
+                    module = loader.load(modules.terse(file) if is_te else file)
+                    self.assertEqual((module.bits, module.is_te), (bits, is_te))
+                    self.check(module, 0x400000)
+
+    def test_relocated(self):
+        for bits, file in self.files.items():
+            for data in (file, modules.terse(file)):
+                for address in (0x10000, 0x7F000000, 0xFFF00000):
+                    with self.subTest(bits=bits, address=address):
+                        self.check(loader.load(data, address), address)
+
+    def test_no_relocations(self):
+        file = modules.build('size entry(void) { return 7; }', 32, 0x500000, has_relocations=False)
+        for data in (file, modules.terse(file)):
+            self.assertEqual(loader.load(data).base, 0x500000)
+            self.assertEqual(loader.load(data, 0x500000).base, 0x500000)
+            with self.assertRaises(loader.DamagedModule):
+                loader.load(data, 0x600000)
+
+    def test_unknown_files(self):
+        for data in (b'', b'MZ', b'VZ', b'\x7fELF' + bytes(100), bytes(0x1000)):
+            with self.assertRaises(loader.DamagedModule):
+                loader.load(data)
+
+    def test_damaged(self):
+        """Either it loads or it is called damaged, whatever is cut off or overwritten"""
+        for bits, file in self.files.items():
+            for data in (file, modules.terse(file)):
+                sizes = [*range(0x400), *range(0x400, len(data), 0x111)]
+                damaged = [data[:size] for size in sizes]
+                for place in range(0x400):
+                    for value in (0, 0x7F, 0xFF):
+                        damaged.append(data[:place] + bytes([value]) + data[place + 1:])
+                relocations = max(0, len(data) - 0x1000)
+                damaged += [data[:place] + b'\xff' + data[place + 1:] for place in range(relocations, relocations + 0x40)]
+                for one in damaged:
+                    for address in (None, 0x20000):
+                        try:
+                            module = loader.load(one, address)
+                        except loader.DamagedModule:
+                            continue
+                        self.assertLessEqual(len(module.content), loader.MAX_SIZE)
+
+
+if __name__ == '__main__':
+    unittest.main()
