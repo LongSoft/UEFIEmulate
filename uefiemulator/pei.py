@@ -7,7 +7,7 @@ import uuid
 
 from uefiemulator import loader, volumes
 from uefiemulator.flash import FOUR_GB, Flash
-from uefiemulator.machine import PAGE, Ending, Machine, with_patience
+from uefiemulator.machine import PAGE, Ending, Machine, NoMemory, with_patience
 
 SIGNATURE, REVISION, TABLE_HEADER = b'PEI SERV', 0x10046, struct.Struct('<8s4I')
 SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, DAMAGED, NOT_FOUND = 0, 2, 3, 9, 10, 14
@@ -27,9 +27,11 @@ HOB_ALIGNMENT, HANDOFF_KIND, END_KIND, HANDOFF_REVISION = 8, 1, 0xFFFF, 9
 BOOT_MODE_OFFSET, FREE_END_OFFSET, HOB_END_OFFSET = 12, 40, 48
 
 FILE_HEADER, SECTION_HEADER, PEIM, PE32, TE = 24, 4, 6, 0x10, 0x12
-FIXED_FILE = 0x100  # An attribute in the information about a file, above the power of 2 of its alignment
+# Attributes in the information about a file, above the power of 2 of its alignment
+FIXED_FILE, MAPPED_FILE = 0x100, 0x200
 FIXED = 4  # The same in the header of the file
 GUID_SIZE = 16
+LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers of registers end there
 VOLUME_PPI_END = struct.pack('<4sI', b'PFVI', 0x10030)  # The signature and the revision
 
 # The PPIs by which the PEI core hears of a volume, in their old and their new form
@@ -49,6 +51,8 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 
 @dataclasses.dataclass
 class Options:
+    """A module that takes long starts again with more time, up to `seconds`. So a function among these values can be
+    called for a run that doesn't count"""
     boot_mode: int = 0
     ports: dict = dataclasses.field(default_factory=dict)  # {number: value}, as the next two
     msrs: dict = dataclasses.field(default_factory=dict)
@@ -61,6 +65,12 @@ class Options:
 
 class Pei:
     def __init__(self, image, options, log):
+        if options.boot_mode >= 1 << 32:
+            raise ValueError('the boot mode %Xh has more than 32 bits' % options.boot_mode)
+        for name, limit in LIMITS.items():
+            too_large = [number for number in getattr(options, name) if number >= limit]
+            if too_large:
+                raise ValueError('%Xh is too large, as the %s end at %Xh' % (too_large[0], name, limit - 1))
         self.flash, self.options, self.log = Flash(image), options, log
         self.machine = None
 
@@ -85,7 +95,7 @@ class Pei:
         self.machine.msrs.update(self.options.msrs)
         self.machine.memory.update(self.options.memory)
         self.machine.ports.update(self.options.ports)
-        self.machine.ports[POST_CODES] = self._note_code
+        self.machine.listeners[POST_CODES] = self._note_code
         self.boot_mode = self.options.boot_mode
         self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], [], set(), set()
         self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
@@ -93,24 +103,38 @@ class Pei:
         module = self._place(module, data)
         file = self.flash.file_around(data) or self._make_file(module, data)
         self._make_tables()
-        ending = self._call(None, module.entry, file, self.services)
-        if ending.kind == 'returned' and self.starts_again:
-            if not module.is_fixed:
-                module = self._put_into_memory(data)
-            ending = self._call(None, module.entry, file, self.services)
-        while ending.kind == 'returned':
-            due = self._next_notification()
-            if due is None:
-                break
-            ending = self._call(due[0].guid, due[0].function, self.services, due[0].descriptor, due[1].address)
-            if len(self.endings) > MOST_NOTIFICATIONS:
-                ending = Ending('limit', 0, ending.address, 'it asks for one notification after another')
+        try:
+            ending = self._start(module, data, file)
+        except NoMemory as error:
+            ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         if ending.kind == 'returned':
             ending = self.entry_ending
         installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.stand_ins, self.missing,
                       dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode, installed,
                       self._left_hobs())
+
+    def _start(self, module, data, file):
+        """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""
+        ending = self._call(None, module.entry, file, self.services)
+        if self.starts_again:
+            ending = self._notify_until(ending, lambda: self.waiting.pop(0) if self.waiting else None)
+            if ending.kind == 'returned':
+                if not module.is_fixed:
+                    module = self._put_into_memory(data)
+                ending = self._call(None, module.entry, file, self.services)
+        return self._notify_until(ending, self._next_notification)
+
+    def _notify_until(self, ending, next_one):
+        """Runs one notification after another, until there is none or one doesn't return"""
+        while ending.kind == 'returned':
+            due = next_one()
+            if due is None:
+                break
+            ending = self._call(due[0].guid, due[0].function, self.services, due[0].descriptor, due[1].address)
+            if len(self.endings) > MOST_NOTIFICATIONS:
+                ending = Ending('limit', 0, ending.address, 'it asks for one notification after another')
+        return ending
 
     # What is where
 
@@ -140,6 +164,9 @@ class Pei:
                 machine.device('registers', start, first)
             start = max(start, end)
         self.flash.map_registers(machine)
+        others = {address // PAGE * PAGE for address in self.options.memory if not machine.is_device(address)}
+        for page in sorted(others):
+            machine.device('a register', page, page + PAGE)
         return module
 
     def _put_into_memory(self, data):
@@ -208,7 +235,7 @@ class Pei:
         return str(uuid.UUID(bytes_le=self.machine.read(address, GUID_SIZE))).upper()
 
     def _note_code(self, value):
-        if value is not None and (not self.codes or self.codes[-1] != (POST_CODES, value)):
+        if not self.codes or self.codes[-1] != (POST_CODES, value):
             self.codes.append((POST_CODES, value))
 
     # PPIs and notifications
@@ -260,6 +287,7 @@ class Pei:
         """[(descriptor, flags, GUID, pointer)] of a list"""
         size, found = self.machine.registers.size, []
         while True:
+            self.machine.check_time()
             flags, guid, pointer = (self.machine.number(address + i * size) for i in range(3))
             found.append((address, flags, self._guid(guid), pointer))
             if flags & LAST:
@@ -310,7 +338,7 @@ class Pei:
     def _install(self, _, address):
         new = [Ppi(guid, descriptor, ppi) for descriptor, _, guid, ppi in self._descriptors(address)]
         self.ppis += new
-        return self._announce([(n, ppi) for ppi in new for n in self.notifications if n.guid == ppi.guid])
+        return self._announce([(n, ppi) for n in self.notifications for ppi in new if n.guid == ppi.guid])
 
     def _reinstall(self, _, old, new):
         for i, ppi in enumerate(self.ppis):
@@ -380,8 +408,9 @@ class Pei:
         return found
 
     def _allocate(self, size, result, result_size):
-        address = self.machine.allocate(size)
-        if address is None:
+        try:
+            address = self.machine.allocate(size)
+        except NoMemory:
             return self._error(OUT_OF_RESOURCES)
         self.machine.put(result, address, result_size)
         return SUCCESS
@@ -401,23 +430,23 @@ class Pei:
     # Volumes and files
 
     def _next_volume(self, _, instance, result):
-        if instance >= len(self.flash.volumes):
+        if instance >= len(self.flash.order):
             return self._error(NOT_FOUND)
-        self.machine.put(result, self.flash.base + self.flash.volumes[instance])
+        self.machine.put(result, self.flash.base + self.flash.order[instance])
         return SUCCESS
 
     def _next_file(self, _, kind, volume, result):
-        last = self.machine.number(result)
-        for address, _, file_kind in self.flash.files(volume):
-            if address > last and kind in (0, file_kind):
+        for address, _, file_kind in self.flash.files(volume, self.machine.number(result)):
+            if kind in (0, file_kind):
                 self.machine.put(result, address)
                 return SUCCESS
         return self._error(NOT_FOUND)
 
     def _file_by_name(self, name, volume, result):
+        if not volume:
+            return self._error(INVALID_PARAMETER)
         guid = self._guid(name)
-        everywhere = [self.flash.base + v for v in self.flash.volumes]
-        for address, file_guid, _ in (f for v in ([volume] if volume else everywhere) for f in self.flash.files(v)):
+        for address, file_guid, _ in self.flash.files(volume):
             if file_guid == guid:
                 self.machine.put(result, address)
                 return SUCCESS
@@ -440,12 +469,12 @@ class Pei:
 
     def _file_in_volume(self, _table, name, volume, result):
         """The handle of the volume can be 0 for all of them, and becomes the one with the file"""
-        status = self._file_by_name(name, self.machine.number(volume), result)
-        if status == SUCCESS:
-            file = self.machine.number(result)
-            starts = [self.flash.base + v for v in self.flash.volumes]
-            self.machine.put(volume, max(start for start in starts if start < file))
-        return status
+        wanted = self.machine.number(volume)
+        for address in [wanted] if wanted else [self.flash.base + v for v in self.flash.order]:
+            if self._file_by_name(name, address, result) == SUCCESS:
+                self.machine.put(volume, address)
+                return SUCCESS
+        return self._error(NOT_FOUND)
 
     def _file_info(self, file, result):
         """The GUID, type and attributes of a file, and the address and size of its content"""
@@ -454,7 +483,7 @@ class Pei:
             return self._error(INVALID_PARAMETER)
         image = self.flash.image
         start, length = volumes.content(image, offset)
-        attributes = volumes.alignment(image, offset)
+        attributes = volumes.alignment(image, offset) | MAPPED_FILE
         if image[offset + volumes.FILE_ATTRIBUTES] & FIXED:
             attributes |= FIXED_FILE
         self.machine.write(result, image[offset:offset + GUID_SIZE] + struct.pack(
@@ -501,12 +530,14 @@ class Pei:
         """The numbers of a kind up to 3 are at one address after another. Those above repeat one of the two sides"""
         size = WIDTHS[width & 3]
         for i in range(count):
+            self.machine.check_time()
             source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
             self.machine.put(target, get(source, size), size)
 
     def _write_block(self, put, width, address, count, buffer):
         size = WIDTHS[width & 3]
         for i in range(count):
+            self.machine.check_time()
             target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
             put(target, self.machine.number(source, size), size)
 

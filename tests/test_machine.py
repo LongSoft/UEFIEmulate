@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: BSD-2-Clause
+import contextlib
 import hashlib
+import random
 import time
 import unittest
 import weakref
 
 import modules
 from uefiemulator import loader
-from uefiemulator.machine import BadPointer, Machine
+from uefiemulator.machine import RETURN, BadPointer, Machine, NoMemory
 
 FLASH, DEVICES = 0xFFF00000, 0xE0000000
 INSTRUCTIONS = '''
@@ -27,6 +29,12 @@ size entry(size a, size b, size c, size d, size e, size f);
 # It looks endless as its jump is taken once, with another value than the one on the stack
 LOOP_FROM_ITS_MIDDLE = '''__asm__ volatile("push $1; xor %%eax, %%eax; jmp 2f; 1: mov (%%esp), %%eax;"
     "2: test %%eax, %%eax; je 1b; pop %%eax" : : : "eax");'''
+LOOPS_FROM_THEIR_MIDDLE = {32: LOOP_FROM_ITS_MIDDLE, 64: LOOP_FROM_ITS_MIDDLE.replace('%%esp', '%%rsp').replace(
+    'pop %%eax', 'pop %%rax')}
+# Counts in a register that the code around it never shows
+HIDDEN_COUNTER = '''__asm__ volatile("mov $-1, %%%%eax; movd %%%%eax, %%%%%(register)s; 1:"
+    "movd %%%%%(register)s, %%%%eax; sub $1, %%%%eax; movd %%%%eax, %%%%%(register)s; jz 2f;"
+    "xor %%%%eax, %%%%eax; jmp 1b; 2: nop" : : : "eax");'''
 UNUSED = '(void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)in; (void)out; (void)rdmsr; (void)wrmsr;'
 SHA256 = '''
 static const u32 K[64] = {
@@ -129,6 +137,77 @@ class Endings(MachineTest):
         ending = self.run_code(LOOP_FROM_ITS_MIDDLE + 'return 7;')
         self.assertEqual((ending.kind, ending.value), ('returned', 7))
 
+    def test_ending_behind_a_loop(self):
+        """What comes right after a loop that only looked endless is seen too"""
+        for bits in (32, 64):
+            bodies = [('__asm__ volatile("%s");' % body, kind) for body, kind in (
+                ('cli; hlt', 'loop'), ('int3', 'fault'), ('int $0x20', 'fault'), ('ud2', 'fault'))]
+            bodies += [('*(volatile u32*)(size)0x1234 = 5;', 'fault'), ('((void (*)(void))(size)0x1234)();', 'fault')]
+            for body, kind in bodies:
+                body += 'return 5;'
+                for front in ('', LOOPS_FROM_THEIR_MIDDLE[bits]):
+                    with self.subTest(body=body, bits=bits, front=front):
+                        self.assertEqual(self.run_code(front + body, bits=bits, seconds=0.3).kind, kind)
+
+    def test_end_of_the_time_near_a_loop(self):
+        """The jump that makes a loop look endless is no end, wherever the time is over"""
+        body = 'for (volatile u32 n = 0; n < 4000000000u; n++) { for (volatile u32 i = 0; i < 9; i++) {} %s } return 0;'
+        for _ in range(8):
+            self.assertEqual(self.run_code(body % LOOP_FROM_ITS_MIDDLE, seconds=0.05).kind, 'limit')
+
+    def test_interrupted_instruction(self):
+        """What comes right after the end of the time can be half an instruction, and says nothing about the module"""
+        machine, entry = self.machine('__asm__ volatile("ud2"); return 0;')
+        machine._run = lambda _: True  # The time ends in front of it
+        self.assertEqual(machine.call(entry).kind, 'limit')
+
+    def test_wait_behind_another_read(self):
+        """Only what the loop reads counts"""
+        machine, entry = self.machine('in(0x60); while (in(0x61) != 5) {} return 0;')
+        machine.ports[0x60] = lambda _: 1
+        machine.seconds = 0.2
+        ending = machine.call(entry)
+        self.assertEqual((ending.kind, ending.reason), ('waits', 'it waits for port 61h'))
+
+    def test_time_and_chance(self):
+        """Their values change by themselves, so a loop that asks for them can end"""
+        read = 'do { a = 0; c = 0; __asm__ volatile("%s" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); } while (%s); return a;'
+        for name, condition in (('cpuid; rdtsc', 'd != 0xFFFFFFFF'), ('rdtscp', 'd != 0xFFFFFFFF'),
+                                ('rdrand %%eax', 'a != 5'), ('rdseed %%eax', 'a != 5')):
+            for bits in (32, 64):
+                body = '{ u32 a, b, c, d; %s }' % (read % (name, condition))
+                with self.subTest(name=name, bits=bits):
+                    self.assertEqual(self.run_code(body, bits=bits, seconds=0.2).kind, 'limit')
+
+    def test_counters_in_other_registers(self):
+        for bits, registers in ((32, ('mm0', 'mm7', 'xmm0', 'xmm7')), (64, ('mm3', 'xmm0', 'xmm8', 'xmm15'))):
+            for register in registers:
+                with self.subTest(register=register, bits=bits):
+                    body = HIDDEN_COUNTER % {'register': register} + 'return 0;'
+                    self.assertEqual(self.run_code(body, bits=bits, seconds=0.2).kind, 'limit')
+
+    def test_loop_that_writes(self):
+        """What a register or the flash gets changes nothing for the module"""
+        for bits in (32, 64):
+            for value in ('5', 'n++'):
+                machine, entry = self.machine('u32 n = 0; (void)n; for (;;) *(volatile u32*)a = %s;' % value, bits)
+                machine.seconds = 0.2
+                machine.device('registers', DEVICES, DEVICES + 0x10000)
+                machine.map('flash', FLASH, bytes(0x100000), is_flash=True)
+                for place in (DEVICES, FLASH):
+                    with self.subTest(bits=bits, value=value, place=place):
+                        self.assertEqual(machine.call(entry, place).kind, 'loop' if value == '5' else 'limit')
+
+    def test_service_that_gets_ready(self):
+        """A function of the emulator can give another value each time"""
+        machine, entry = self.machine('while (!((size (*)(void))a)()) {} return 1;')
+        ready = time.monotonic() + 0.6
+        where = machine.function('Ready', lambda machine, _: time.monotonic() > ready)
+        machine.seconds = 0.2
+        self.assertEqual(machine.call(entry, where).kind, 'limit')
+        machine.seconds = 60
+        self.assertEqual(machine.call(entry, where).kind, 'returned')
+
     def test_engine_that_misses_a_stop(self):
         """It does so now and then, and would then go on forever"""
         requests = []
@@ -143,7 +222,8 @@ class Endings(MachineTest):
             machine.uc.emu_stop = miss_the_first
             machine.uc.emu_start = lambda begin, until, timeout=0, count=0: start(begin, until, 8000000, count)
         begin = time.monotonic()
-        self.assertEqual(self.run_code('for (;;) {}', seconds=0.3, prepare=prepare).kind, 'loop')
+        body = 'for (volatile u32 n = 5; n;) n = 5; return 0;'  # Nobody else asks for a stop in this one
+        self.assertEqual(self.run_code(body, seconds=0.3, prepare=prepare).kind, 'loop')
         self.assertLess(time.monotonic() - begin, 4)
         self.assertGreater(len(requests), 1)
 
@@ -227,10 +307,10 @@ class Hardware(MachineTest):
 
     def test_msrs(self):
         for bits in (32, 64):
-            machine, entry = self.machine('u64 n = rdmsr(0x13A) + rdmsr(0x99); wrmsr(0x77, n); wrmsr(0x78, n);'
+            machine, entry = self.machine('u64 n = rdmsr(0x1A0) + rdmsr(0x99); wrmsr(0x77, n); wrmsr(0x78, n);'
                                           'return (u32)n + (u32)(n >> 32);', bits)
             seen = []
-            machine.msrs.update({0x13A: 0x700000009, 0x77: seen.append})
+            machine.msrs.update({0x1A0: 0x700000009, 0x77: seen.append})
             self.assertEqual(machine.call(entry).value, 16)
             self.assertEqual(seen, [0x700000009])
             self.assertEqual(list(machine.made_up), ['MSR 99h', 'MSR 78h'])
@@ -253,6 +333,68 @@ class Hardware(MachineTest):
             self.assertEqual(machine.call(entry, FLASH).value, 0x33)
             self.assertEqual(machine.read(FLASH, 16), b'\x11\0\0\0' + bytes(8) + b'\x22\0\0\0')
             self.assertEqual(machine.ignored_writes, 5)
+
+    def test_write_over_the_end(self):
+        """An instruction that writes to flash and beyond is a fault, and the flash stays as it was"""
+        for bits, kind, place in ((32, 'u32', 0xFFFFFFFE), (64, 'u32', 0xFFFFFFFE), (64, 'u64', 0xFFFFFFFC)):
+            with self.subTest(bits=bits, kind=kind):
+                machine, entry = self.machine('*(volatile %s*)a = 1; return 7;' % kind, bits)
+                machine.map('flash', 0xFFFFF000, b'\x11' * 0x1000, is_flash=True)
+                self.assertEqual(machine.call(entry, place).kind, 'fault')
+                self.assertEqual(machine.read(0xFFFFF000, 0x1000), b'\x11' * 0x1000)
+
+    def test_write_in_parts(self):
+        """One instruction can write more to flash than the engine does at once"""
+        for bits in (32, 64):
+            machine, entry = self.machine('__asm__ volatile("pcmpeqd %%%%xmm0, %%%%xmm0; movdqu %%%%xmm0, (%%0)"'
+                                          ': : "r"(a) : "xmm0", "memory"); return 7;' % (), bits)
+            machine.map('flash', FLASH, b'\x11' * 0x1000, is_flash=True)
+            self.assertEqual(machine.call(entry, FLASH + 8).value, 7)
+            self.assertEqual((machine.read(FLASH, 0x1000), machine.ignored_writes), (b'\x11' * 0x1000, 1))
+
+    def test_processor(self):
+        """What it says about itself, the time and random numbers are made up too"""
+        for body, name in (('mov $7, %%eax; cpuid', 'CPUID function 7h'), ('rdtsc', 'time stamp counter'),
+                           ('rdtscp', 'time stamp counter'), ('rdrand %%ecx', 'random numbers'),
+                           ('rdseed %%edx', 'random numbers'), ('rdrand %%cx', 'random numbers'),
+                           ('rdrand %%rcx', 'random numbers')):
+            for bits in (32, 64) if '%%r' not in body else (64,):
+                with self.subTest(body=body, bits=bits):
+                    machine, entry = self.machine('__asm__ volatile("%s" : : : "eax", "ebx", "ecx", "edx"); return 7;'
+                                                  % body, bits)
+                    self.assertEqual(machine.call(entry).value, 7)
+                    self.assertEqual(list(machine.made_up), [name])
+
+    def test_segment_registers(self):
+        """32-bit code can save and load them"""
+        for body in ('push %%ds; pop %%es', 'mov %%ss, %%eax; mov %%eax, %%ss', 'mov %%ds, %%eax; mov %%eax, %%fs'):
+            ending = self.run_code('__asm__ volatile("%s" : : : "eax", "memory"); return 7;' % body)
+            self.assertEqual((ending.kind, ending.value), ('returned', 7), ending.reason)
+
+    def test_many_places(self):
+        """The first ones have names, and the others are counted together"""
+        machine, entry = self.machine('u32 n = 0; for (u32 i = 0; i < 1000; i++) n += ((volatile u32*)a)[i]; return n;')
+        machine.device('registers', DEVICES, DEVICES + 0x10000)
+        self.assertEqual(machine.call(entry, DEVICES).kind, 'returned')
+        self.assertLess(len(machine.made_up), 500)
+        self.assertEqual(machine.made_up['memory at E0000000h'], 1)
+        self.assertEqual(sum(machine.made_up.values()), 1000)
+
+    def test_listener(self):
+        """It hears what is written, and has no say in what is read"""
+        machine, entry = self.machine('out(0x80, 0x33); return in(0x80);')
+        heard = []
+        machine.listeners[0x80] = heard.append
+        self.assertEqual((machine.call(entry).value, list(machine.made_up)), (0, ['port 80h']))
+        machine.ports[0x80] = 5
+        self.assertEqual((machine.call(entry).value, heard), (5, [0x33, 0x33]))
+
+    def test_no_room(self):
+        """Nothing can lie over something else"""
+        machine, _ = self.machine('return 0;')
+        for start in (0x2000000, 0x100000):
+            with self.assertRaises(ValueError):
+                machine.device('registers', start, start + 0x1000)
 
     def test_vector_instructions(self):
         body = '__asm__ volatile("movups (%0), %%xmm0; movups %%xmm0, 16(%0)" : : "r"(a) : "xmm0", "memory"); return 0;'
@@ -280,6 +422,35 @@ class Hardware(MachineTest):
         self.assertEqual(digest, hashlib.sha256(data).digest())
 
 
+class AnyCode(unittest.TestCase):
+    """Whatever the code does, there is an ending, no exception, and the flash stays as it was"""
+    PLACE, PAGES = 0x2000000, 4
+    # What leads to the parts of the emulator that are easy to get wrong, with the addresses of flash and registers
+    PIECES = [bytes.fromhex(piece) for piece in (
+        '0F31', '0F01F9', '0FC7F0', '0FA2', 'FAF4', 'CC', 'CD20', 'E680', 'E571', 'EBFE', '74F0', '75F8', '0F32',
+        '0F30', 'F3A4', 'F3AB', '50', '58', '1E07', 'B80000F0FF', 'BFFEFFFFFF', 'BF000000E0', 'BE0000F0FF', '8907',
+        'AB', 'A4', '8B06', 'C3', '31C0', '0F6EC0', '660F7F07', '0F7F07', 'FFD6', 'FFE7', 'BFFFFF1F00', '0FC70F',
+        '0FAE07', 'DD37', '60', 'BE20000100')]
+
+    def test_any_code(self):
+        numbers, kinds = random.Random(1), set()
+        flash = bytes(range(256)) * (16 * self.PAGES)
+        for _ in range(400):
+            pieces = [numbers.choice(self.PIECES) if numbers.random() < 0.75
+                      else numbers.randbytes(numbers.randint(1, 4)) for _ in range(numbers.randint(3, 40))]
+            code, bits = b''.join(pieces) + RETURN, numbers.choice((32, 64))
+            machine = Machine(bits, lambda line: None)
+            with self.subTest(bits=bits, code=code.hex()), contextlib.closing(machine):
+                machine.seconds = 0.1
+                machine.map('code', self.PLACE, code)
+                machine.map('flash', 0x100000000 - len(flash), flash, is_flash=True)
+                machine.device('registers', DEVICES, DEVICES + 0x1000)
+                machine.watch(self.PLACE, len(code))
+                kinds.add(machine.call(self.PLACE, 5, 0xFFFFFFFE, DEVICES).kind)
+                self.assertEqual(machine.read(0x100000000 - len(flash), len(flash)), flash)
+        self.assertLessEqual({'returned', 'fault', 'loop'}, kinds)
+
+
 class Functions(MachineTest):
     CALL = 'typedef size (*F)(size, size, size, size, size, size); return ((F)a)(b, 2, 3, 4, 5, 6) + 1;'
 
@@ -301,6 +472,33 @@ class Functions(MachineTest):
         where = machine.function('Where', lambda machine, _: machine.stack)
         for count in range(8):
             self.assertEqual(machine.call(entry, where, *range(count)).value % 16, 8)
+
+    def test_large_value(self):
+        """32-bit code gets the upper half in a second register"""
+        for bits in (32, 64):
+            machine, entry = self.machine('typedef u64 (*F)(void); return ((F)a)() == 0x1122334455667788ull;', bits)
+            where = machine.function('Large', lambda machine, _: 0x1122334455667788)
+            self.assertEqual(machine.call(entry, where).value, 1)
+
+    def test_no_memory(self):
+        """A function that needs some ends the run when the module took all of it"""
+        machine, entry = self.machine('((void (*)(void))a)(); return 0;')
+        with self.assertRaises(NoMemory):
+            for _ in range(0x1000):
+                machine.allocate(0x100000)
+        ending = machine.call(entry, machine.function('Make', lambda machine, _: machine.allocate(0x100000)))
+        self.assertEqual(ending.kind, 'fault')
+        self.assertIn('Make', ending.reason)
+        self.assertIn('memory', ending.reason)
+
+    def test_function_that_takes_too_long(self):
+        def work(machine, _):
+            while True:
+                machine.check_time()
+        machine, entry = self.machine('((void (*)(void))a)(); return 0;')
+        machine.seconds = 0.2
+        ending = machine.call(entry, machine.function('Work', work))
+        self.assertEqual((ending.kind, ending.reason), ('limit', 'it was still running after 0.2 s'))
 
     def test_arguments_of_a_size(self):
         """Smaller ones can have anything above them, and a 64-bit one takes two places in 32-bit code"""

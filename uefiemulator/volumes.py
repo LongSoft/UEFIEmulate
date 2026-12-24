@@ -110,11 +110,12 @@ def files(image, volume):
     while at + FILE_HEADER <= end:
         header = image[at:at + FILE_HEADER]
         state = header[FILE_STATE] ^ erased
-        if state >= HEADER_INVALID:
+        if state == HEADER_CONSTRUCTION or HEADER_INVALID <= state < 2 * HEADER_INVALID:
             at += FILE_HEADER
             continue
         is_large = _is_large(image, at)
-        if state < DATA_VALID or is_large and (system != FFS3 or at + LARGE_FILE_HEADER > end):
+        if not DATA_VALID <= state < HEADER_INVALID or is_large and (
+                system != FFS3 or at + LARGE_FILE_HEADER > end):
             break
         covered = image[at:at + (LARGE_FILE_HEADER if is_large else FILE_HEADER)]
         if (sum(covered) - header[DATA_SUM] - header[FILE_STATE]) & 0xFF:

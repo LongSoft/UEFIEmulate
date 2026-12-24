@@ -92,11 +92,13 @@ class Volumes(unittest.TestCase):
     def test_states(self):
         """Volumes keep deleted files, and headers that were never finished"""
         one, two = images.file(ONE, images.RAW, b'1' * 0x20), images.file(TWO, images.RAW, b'2' * 0x20)
-        for state, expected in ((0xF8, (ONE, TWO)), (0xF0, (ONE, TWO)), (0xE8, (TWO,)), (0xFC, ()), (0xFE, ())):
+        for state, expected in ((0xF8, (ONE, TWO)), (0xF0, (ONE, TWO)), (0xE8, (TWO,)), (0xFC, ()), (0x78, ())):
             volume = images.volume([one[:23] + bytes([state]) + one[24:], two], 0x1000)
             self.assertEqual(self.files(volume), [(guid, images.RAW) for guid in expected])
-        unfinished = one[:23] + b'\xdc'
-        self.assertEqual(self.files(images.volume([unfinished + two], 0x1000)), [(TWO, images.RAW)])
+        for state in (0xDC, 0xFE):  # The rest of the header is no part of the volume then
+            unfinished = one[:23] + bytes([state])
+            self.assertEqual(self.files(images.volume([unfinished + two], 0x1000)), [(TWO, images.RAW)])
+        self.assertEqual(self.files(images.volume([one[:23] + b'\x98' + two], 0x1000)), [])  # Nobody knows this state
         zeros = bytearray(images.volume([one[:23] + b'\x07' + one[24:]], 0x1000))
         zeros[0x2C:0x34] = struct.pack('<I2H', 0x4F6FF, 0x48, 0)
         struct.pack_into('<H', zeros, 0x32, -sum(struct.unpack_from('<36H', zeros)) & 0xFFFF)

@@ -51,6 +51,26 @@ class Loader(unittest.TestCase):
                     with self.subTest(bits=bits, address=address):
                         self.check(loader.load(data, address), address)
 
+    def test_halves(self):
+        """A relocation can be for one half of an address"""
+        file = self.files[32]
+        header = struct.unpack_from('<I', file, 0x3C)[0]
+        table, size = struct.unpack_from('<2I', file, header + 24 + 96 + 5 * 8)  # Lies in the file as in memory
+        places, block = [], table
+        while block < table + size:
+            end = block + struct.unpack_from('<I', file, block + 4)[0]
+            places += range(block + 8, end, 2)
+            block = end
+        for kind, step, address in ((1, 2, 0x7F000000), (2, 0, 0x401000)):
+            other = bytearray(file)
+            for place in places:
+                entry = struct.unpack_from('<H', file, place)[0]
+                if entry:
+                    self.assertEqual(entry >> 12, 3)
+                    struct.pack_into('<H', other, place, (kind << 12) + (entry & 0xFFF) + step)
+            with self.subTest(kind=kind):
+                self.check(loader.load(bytes(other), address), address)
+
     def test_no_relocations(self):
         file = modules.build('size entry(void) { return 7; }', 32, 0x500000, has_relocations=False)
         for data in (file, modules.terse(file)):

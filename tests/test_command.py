@@ -15,7 +15,7 @@ from uefiemulator import __main__ as command
 ONE, TWO = '11110000-0000-4000-8000-000000000000', '22220000-0000-4000-8000-000000000000'
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
     HEADER = header.read()
-REGISTER = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x13A)); (void)high;'
+REGISTER = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x1A0)); (void)high;'
 
 
 @unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
@@ -54,13 +54,13 @@ class Command(unittest.TestCase):
                     self.assertIn(text, found[1])
 
     def test_json(self):
-        body = 'u32* hob; (*pei)->report(pei, 2, 0xB699, 0, 0, 0); post(0x42);' \
+        body = 'u32* hob; (*pei)->report(pei, 2, 0x4711, 0, 0, 0); post(0x42);' \
                '(*pei)->create_hob(pei, 4, 12, (void**)&hob); hob[2] = 5; return 7;'
         code, out, errors = self.run_it(self.file('module.efi', self.module(body)), '--json', '--boot-mode', '20')
         self.assertEqual((code, errors), (0, ''))
         self.assertEqual(json.loads(out), {
             'ending': {'kind': 'returned', 'value': 7, 'address': 0x10000, 'reason': ''}, 'notifications': [],
-            'statuses': [[2, 0xB699]], 'ports': [[0x80, 0x42]], 'services': {'ReportStatusCode': 1, 'CreateHob': 1},
+            'statuses': [[2, 0x4711]], 'ports': [[0x80, 0x42]], 'services': {'ReportStatusCode': 1, 'CreateHob': 1},
             'stand_ins': [], 'missing': [], 'made_up': {}, 'ignored_writes': 0, 'boot_mode': 0x20, 'ppis': [],
             'hobs': [{'type': 4, 'content': '0500000000000000'}]})
 
@@ -70,17 +70,17 @@ class Command(unittest.TestCase):
                '(*pei)->install_memory(pei, 0, 0); %s return low;' % REGISTER
         code, out, _ = self.run_it(self.file('module.efi', self.module(body)), '--stand-in', ONE)
         self.assertEqual(code, 0)
-        for text in ('Made up: PPI ' + ONE, 'Made up: MSR 13Ah', 'Made up: service InstallPeiMemory',
+        for text in ('Made up: PPI ' + ONE, 'Made up: MSR 1A0h', 'Made up: service InstallPeiMemory',
                      'Not found: PPI ' + TWO):
             self.assertIn(text, out)
 
     def test_values(self):
-        path = self.file('module.efi', self.module(REGISTER + 'return low + *(volatile u32*)(size)0xFED30328;'))
-        for number, value, address in (('13A', '7D', 'FED30328'), ('0x13A', '0x7D', '0xFED30328'),
-                                       ('13Ah', '7Dh', 'FED30328h')):
+        path = self.file('module.efi', self.module(REGISTER + 'return low + *(volatile u32*)(size)0xFED20010;'))
+        for number, value, address in (('1A0', '23', 'FED20010'), ('0x1A0', '0x23', '0xFED20010'),
+                                       ('1A0h', '23h', 'FED20010h')):
             code, out, _ = self.run_it(path, '--msr', number + '=' + value, '--memory', address + '=100')
             self.assertEqual(code, 0)
-            self.assertIn('returned 17Dh', out)
+            self.assertIn('returned 123h', out)
             self.assertNotIn('Made up', out)
 
     def test_module_in_an_image(self):
@@ -111,9 +111,12 @@ class Command(unittest.TestCase):
         """One line on stderr, and no traceback"""
         module = self.file('module.efi', self.module('return 0;'))
         damaged = self.file('damaged.efi', b'MZ' + bytes(100))
+        large = self.file('large.efi', self.module('return 0;') + bytes(0x1000000))
         for arguments in ([], [module, '--nothing'], ['missing.efi'], [damaged], [module, '--image', 'missing.bin'],
-                          [module, '--msr', '13A'], [module, '--msr', '13A=xyz'], [module, '--stand-in', 'ABC'],
-                          [ONE], [module, '--boot-mode', ''], [module, '--seconds', '0'], [self.folder]):
+                          [module, '--msr', '1A0'], [module, '--msr', '1A0=xyz'], [module, '--stand-in', 'ABC'],
+                          [ONE], [module, '--boot-mode', ''], [module, '--seconds', '0'], [self.folder],
+                          [module, '--boot-mode', '100000000'], [module, '--port', '10000=1'],
+                          [module, '--memory', '100000=1'], [large]):
             with self.subTest(arguments=arguments):
                 code, out, errors = self.run_it(*arguments)
                 self.assertEqual((code, out), (1, ''))

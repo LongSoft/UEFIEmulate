@@ -14,7 +14,7 @@ CODE_SECTIONS = (0x12, 0x10)  # TE and PE32
 
 DESCRIPTION = '''Runs one PEI module on an emulated processor, and prints how it ended and what it did.
 Exit code: 0 if it returned, 2 if it ended in another way, 1 for wrong arguments and files that can't be used.'''
-EPILOG = '''All numbers but the seconds are hexadecimal: 13A, 0x13A and 13Ah are the same. What nobody
+EPILOG = '''All numbers but the seconds are hexadecimal: 1A0, 0x1A0 and 1A0h are the same. What nobody
 describes is 0 or missing for the module, and the output says so.'''
 
 
@@ -142,7 +142,10 @@ def run(arguments):
         module = read(a.module)
     options = pei.Options(boot_mode=a.boot_mode, ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory),
                           stand_ins=dict(a.stand_in), seconds=a.seconds, address=a.at)
-    runner = pei.Pei(image, options, lambda line: print(line, file=sys.stderr) if a.log else None)
+    try:
+        runner = pei.Pei(image, options, lambda line: print(line, file=sys.stderr) if a.log else None)
+    except ValueError as error:
+        raise Unusable(error) from None
     try:
         result = runner.run(module)
     except ValueError as error:

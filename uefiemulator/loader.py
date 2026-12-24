@@ -14,6 +14,7 @@ RELOCATIONS_REMOVED = 1  # A mark in the file header
 ABSOLUTE, HIGH, LOW, HIGH_LOW, DIR64 = 0, 1, 2, 3, 10  # Kinds of relocations. The first one is for alignment
 PAGE = 0x1000
 MAX_SIZE = 0x8000000  # No module comes near to it, and a damaged header can ask for all memory
+MAX_FILE_SIZE = 0xFFFF00  # What a file in a volume can hold, behind its headers
 
 # content is what lies in memory from the address base on. file is the address of the file's first byte, which is behind
 # the base for a TE file, and entry is one too. is_fixed says that it can't be anywhere else, and is_flat that the file
@@ -139,6 +140,8 @@ def _relocate_one(content, kind, place, distance):
 
 def load(data, address=None):
     """The module of a file at an address, None for its own one. Raises DamagedModule if that can't be done"""
+    if len(data) > MAX_FILE_SIZE:
+        raise DamagedModule('it has %Xh bytes, more than a file can hold' % len(data))
     try:
         headers = _Headers(data)
         content, is_flat = _content(data, headers)

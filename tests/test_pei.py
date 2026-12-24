@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import hashlib
 import os
+import time
 import unittest
 
 import images
@@ -112,6 +113,27 @@ class Services(Pei):
         hob = (Hob*)((u8*)hob + hob->length);
     return hob == list ? 3 : list->value;''')
 
+    def test_ends_in_the_first_hob(self):
+        """Some code goes on from there instead of looking for the last one"""
+        self.check(7, '''
+    u8 *hob = 0, *hobs = 0;
+    (*pei)->create_hob(pei, 4, 12, (void**)&hob);
+    (*pei)->get_hobs(pei, (void**)&hobs);
+    if (*(u64*)(hobs + 48) != (size)hob + 16 || *(u16*)(hob + 16) != 0xFFFF)
+        return 1;
+    return *(u64*)(hobs + 40) == (size)hob + 24 ? 7 : 2;''')
+
+    def test_sizes_of_hobs(self):
+        """One has room for its own header, and the list has an end"""
+        self.check(7, '''
+    void* hob = 0;
+    const size mask = 0xFF;
+    if (((*pei)->create_hob(pei, 4, 0, &hob) & mask) != 2 || ((*pei)->create_hob(pei, 4, 0xFFF9, &hob) & mask) != 2)
+        return 1;
+    if ((*pei)->create_hob(pei, 4, 1, &hob) || ((*pei)->create_hob(pei, 4, 0xFFF8, &hob) & mask) != 9)
+        return 2;
+    return (*pei)->create_hob(pei, 4, 0x8000, &hob) ? 3 : 7;''')
+
     def test_what_is_left(self):
         """Some modules give their verdict only there"""
         more = 'static const Descriptor list[] = { { PPI, &TWO, 0 }, { PPI | LAST, &ONE, 0 } };'
@@ -134,7 +156,7 @@ class Services(Pei):
                 self.assertEqual((result.ending.value, result.hobs), (7, []))
 
     def test_files(self):
-        """In two volumes, by type and by name"""
+        """In two volumes, by type and by name. The PEI core knows the volume that it starts from first"""
         content = images.sections(images.section(images.PE32, b'code'), images.section(images.RAW_SECTION, b'text'))
         image = flash(images.file(ONE, images.PEIM, b''), images.file(TWO, images.FREEFORM, content))
         self.check(2 + 30, '''
@@ -151,9 +173,31 @@ class Services(Pei):
                 || (*pei)->section(pei, 0x12, found, (const void**)&text) == 0))
             return 1;
     }
+    if ((*pei)->next_volume(pei, 0, &volume) || (size)volume != 0xFFFF0000)
+        return 2;
     if ((*pei)->file_by_name(&ONE, volume, &named) || !same(named, &ONE, 16))
         return 3;
+    if (((*pei)->file_by_name(&ONE, 0, &named) & 0xFF) != 2)
+        return 5;
     return (*pei)->file_by_name(&THREE, volume, &named) ? volumes + 10 * files : 4;''', image=image)
+
+    def test_many_files(self):
+        """A volume that is full of empty ones takes no longer than others"""
+        size = 0x40000
+        image = images.volume([images.file(ONE, images.RAW, b'')] * ((size - 0x48) // 24), size)
+        body = 'const u8 *volume = 0, *found = 0; size files = 0; (*pei)->next_volume(pei, 0, &volume);' \
+               'while ((*pei)->next_file(pei, 0, volume, &found) == 0) files++; return files;'
+        self.check((size - 0x48) // 24, body, image=image, seconds=5)
+
+    def test_file_in_two_volumes(self):
+        """The one in the volume that the PEI core starts from counts"""
+        image = flash(images.file(THREE, images.FREEFORM, b'mine'))
+        self.check(7, '''
+    typedef size (*ByName)(void*, const Guid*, const u8**, const u8**);
+    const u8 *handle = 0, *named = 0;
+    ByName* volumes = 0;
+    (*pei)->locate(pei, (const Guid*)(size)(0xFFFF0000 + 16), 0, 0, (void**)&volumes);
+    return volumes[2](volumes, &THREE, &handle, &named) || (size)handle != 0xFFFF0000 ? 1 : 7;''', image=image)
 
     def test_volume_functions(self):
         """Those of the PPI for a file system, which the PEI core always has, and the same in the table"""
@@ -206,7 +250,7 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
     handle = 0;
     if (volumes->by_name(volumes, &ONE, &handle, &named) || named != found || handle != start)
         return 10;
-    if (of_file.attributes != 0x109 || (*pei)->locate(pei, &NEWER, 0, 0, (void**)&volumes)
+    if (of_file.attributes != 0x309 || (*pei)->locate(pei, &NEWER, 0, 0, (void**)&volumes)
         || !same(&volumes->signature, "PFVI", 4) || volumes->revision != 0x10030)
         return 11;
     return 9;'''
@@ -216,10 +260,18 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
             self.assertEqual(result.made_up, {'volume at FFFFE000h': 1})
 
     def test_messages(self):
-        for result in self.results('(*pei)->report(pei, 2, 0xB699, 0, 0, 0); post(0x42); post(0x43); return 0;'):
-            self.assertEqual(result.statuses, [(2, 0xB699)])
+        for result in self.results('(*pei)->report(pei, 2, 0x4711, 0, 0, 0); post(0x42); post(0x43); return 0;'):
+            self.assertEqual(result.statuses, [(2, 0x4711)])
             self.assertEqual(result.ports, [(0x80, 0x42), (0x80, 0x43)])
             self.assertEqual(result.services, {'ReportStatusCode': 1})
+
+    def test_port_of_the_codes(self):
+        """What the module reads there is up to the user, as with any port"""
+        read = 'u8 value; __asm__ volatile("inb $0x80, %0" : "=a"(value));'
+        for result in self.results('post(0x42); %s return value;' % read, ports={0x80: 0x55}):
+            self.assertEqual((result.ending.value, result.ports, result.made_up), (0x55, [(0x80, 0x42)], {}))
+        for result in self.results('for (;;) { %s if (value == 7) return 1; }' % read):
+            self.assertEqual((result.ending.kind, list(result.made_up)), ('waits', ['port 80h']))
 
     def test_reset(self):
         for result in self.results('(*pei)->reset(pei); return 0;'):
@@ -253,12 +305,12 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
     ((Write)io[18])(pei, io, (u64)(size)&n, 0x100);
     if (((Read)io[5])(pei, io, 0x99) != 0x1234 || ((Read)io[14])(pei, io, (u64)(size)&n) != 0x100)
         return 1;
-    if (((Read)io[14])(pei, io, 0xFED30328) != 5 || ((Block)io[2])(pei, io, 1, 0x99, 1, pair) || pair[0] != 0x1234)
+    if (((Read)io[14])(pei, io, 0xFED20010) != 5 || ((Block)io[2])(pei, io, 1, 0x99, 1, pair) || pair[0] != 0x1234)
         return 2;
     if (((Config)config[0])(pei, config, 2, 0x001F00A0, &value) || value)
         return 3;
     return 7;'''
-        for result in self.results(body, more, ports={0x99: 0x1234}, memory={0xFED30328: 5}):
+        for result in self.results(body, more, ports={0x99: 0x1234}, memory={0xFED20010: 5}):
             self.assertEqual(result.ending.value, 7)
             self.assertEqual(result.ports, [(0x80, 0x42)])
             self.assertEqual(list(result.made_up), ['PCI register A0h of 0:1Fh.0'])
@@ -277,6 +329,45 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
         for result in self.results(body, more, ports={0x60: 1, 0x61: 2, 0x62: 3}):
             self.assertEqual(result.ending.value, 7)
             self.assertEqual(result.ports, [(0x80, 1), (0x80, 2), (0x80, 3)])
+
+    def test_large_numbers(self):
+        """Those of 64 bits come in two parts for 32-bit code"""
+        value = 0x1122334455667788
+        self.check(3, 'typedef u64 (*Read)(Pei, void*, u64); void** io = (void**)(*pei)->cpu_io;'
+                      'return (((Read)io[15])(pei, io, 0xFED20010) == %d) + 2 * (((Read)io[7])(pei, io, 0x99) == %d);'
+                   % (value, value), ports={0x99: value}, memory={0xFED20010: value})
+
+    def test_too_many_numbers(self):
+        """A service for blocks ends with the time, and what it made up stays short"""
+        more = 'typedef size (*Block)(Pei, void*, u32, u64, size, void*);'
+        for number in range(4):
+            for kind in ((8, 4)[number & 1], 12):  # The memory of the module stays the same, or both sides do
+                body = 'u32 n[2] = { 0, 0 }; void** io = (void**)(*pei)->cpu_io;' \
+                       'return ((Block)io[%d])(pei, io, %d, 0xFED20010, 0xFFFFFFFF, n);' % (number, kind)
+                begin = time.monotonic()
+                for result in self.results(body, more, seconds=0.2):
+                    with self.subTest(number=number, kind=kind):
+                        self.assertIn(result.ending.kind, ('limit', 'fault'))
+                        self.assertLess(len(result.made_up), 500)
+                self.assertLess(time.monotonic() - begin, 5)
+
+    def test_no_memory(self):
+        """The module took all of it, and the emulator needs some for what the module asks for"""
+        take = 'u8* page; for (size n = 0x100000; n; n >>= 4) while ((*pei)->pool(pei, n, (void**)&page) == 0) {}'
+        more = 'static size called(Pei pei, Descriptor* d, void* ppi)' \
+               '{ (void)pei; (void)d; (void)ppi; %s return 0; }' \
+               'static const Descriptor calls[] = { { CALLBACK, &ONE, (void*)called },' \
+               '{ CALLBACK | LAST, &TWO, (void*)called } };' % take
+        for body, used, options in (('%s (*pei)->shadow(file); return 0;' % take, 'RegisterForShadow', {}),
+                                    ('%s (*pei)->notify(pei, calls); return 0;' % take, 'NotifyPpi', {}),
+                                    ('(*pei)->notify(pei, calls); return 0;', 'NotifyPpi', {}),
+                                    ('%s (*pei)->locate(pei, &ONE, 0, 0, (void**)&page); return 0;' % take,
+                                     'LocatePpi', {'stand_ins': {ONE: 0}})):
+            for result in self.results(body, more, **options):
+                with self.subTest(body=body):
+                    self.assertEqual(result.ending.kind, 'fault')
+                    self.assertIn('memory', result.ending.reason)
+                    self.assertIn(used, result.services)
 
     def test_other_tables(self):
         self.check(5, '''
@@ -326,6 +417,30 @@ static const Descriptor later[] = { { DISPATCH | LAST, &ONE, (void*)on_one } };
         for result in self.results(body, self.MORE):
             self.assertEqual([value for _, value in result.ports], [8, 1, 9, 2])
             self.assertEqual(self.endings(result), [(ONE, 'returned', 0x71), (TWO, 'returned', 0x73)])
+
+    def test_order(self):
+        """The one that was asked for first runs first, whatever the order of the PPIs"""
+        more = self.MORE + 'static const Descriptor both[] = { { PPI, &ONE, &number },' \
+            '{ PPI | LAST, &TWO, &number } };' \
+            'static const Descriptor turned[] = { { CALLBACK, &TWO, (void*)on_two },' \
+            '{ CALLBACK | LAST, &ONE, (void*)on_one } };'
+        for result in self.results('(*pei)->notify(pei, turned); (*pei)->install(pei, both); return 6;', more):
+            self.assertEqual([value for _, value in result.ports], [2, 1])
+
+    def test_replaced_ppi(self):
+        more = self.MORE + 'static const Descriptor other[] = { { PPI | LAST, &TWO, &number } };'
+        body = '(*pei)->install(pei, ppi); (*pei)->notify(pei, calls); post(8); (*pei)->reinstall(pei, ppi, other);' \
+               'post(9); return 6;'
+        for result in self.results(body, more):
+            self.assertEqual([value for _, value in result.ports], [1, 8, 2, 9])
+
+    def test_before_the_second_start(self):
+        """What waits for the return of the module doesn't wait for the memory too"""
+        body = 'if ((*pei)->shadow(file) == 0) { post(8); (*pei)->install(pei, ppi); (*pei)->notify(pei, later); }' \
+               'else post(9); return 6;'
+        for result in self.results(body, self.MORE):
+            self.assertEqual([value for _, value in result.ports], [8, 1, 9])
+            self.assertEqual(result.ending.value, 6)
 
     def test_after_the_module(self):
         """That is what the other kind of notification asks for"""
@@ -411,7 +526,7 @@ class Interruptions(Pei):
         body = '''
     const u8 *found = 0, *text = 0;
     u32* hob = 0;
-    (*pei)->file_by_name(&ONE, 0, &found);
+    (*pei)->file_by_name(&ONE, (const u8*)(size)0xFFFD0000, &found);
     (*pei)->section(pei, 0x19, found, (const void**)&text);
     blocks(state, text, 0x801);
     (*pei)->create_hob(pei, 4, 40, (void**)&hob);
@@ -506,11 +621,26 @@ class Flash(Pei):
     def test_large_flash(self):
         """The chipset has its registers over a part of it, and the flash is still there around them"""
         image = b'\x11' * 0x2000000
-        body = 'u32 n = 0; static const u32 places[] = { 0xFE000000, 0xFF000000, 0xFED30328, 0xC00FD0DC };' \
+        body = 'u32 n = 0; static const u32 places[] = { 0xFE000000, 0xFF000000, 0xFED20010, 0xC0001234 };' \
                'for (int i = 0; i < 4; i++) n += *(volatile u8*)(size)places[i]; return n;'
-        for result in self.results(body, image=image, memory={0xFED30328: 5}):
+        for result in self.results(body, image=image, memory={0xFED20010: 5}):
             self.assertEqual((result.ending.kind, result.ending.value), ('returned', 0x27), result.ending.reason)
-            self.assertEqual(list(result.made_up), ['memory at C00FD0DCh'])
+            self.assertEqual(list(result.made_up), ['memory at C0001234h'])
+
+    def test_registers_anywhere(self):
+        """One that the user names is there, also below those of the chipset. It can't lie over something else"""
+        body = 'return *(volatile u32*)(size)0x80001010 + *(volatile u32*)(size)0x80001020;'
+        for result in self.results(body, memory={0x80001010: 5}):
+            self.assertEqual((result.ending.value, list(result.made_up)), (5, ['memory at 80001020h']))
+        for place in (0x100000, 0x4000000, 0xFFFFF000):
+            with self.assertRaisesRegex(ValueError, 'something else'):
+                self.results('return 0;', image=flash(), memory={place: 5})
+
+    def test_numbers_that_are_too_large(self):
+        for options in ({'boot_mode': 1 << 32}, {'ports': {0x10000: 1}}, {'msrs': {1 << 32: 1}},
+                        {'memory': {1 << 32: 1}}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                pei.Pei(b'', pei.Options(**options), print)
 
     def test_hidden_volumes(self):
         """Nobody sees a volume behind registers, not even in part"""
@@ -581,10 +711,10 @@ class Flash(Pei):
 
     def test_place_of_the_users_choice(self):
         """Its instructions for MSRs work there too"""
-        body = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x13A)); (void)high;' \
+        body = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x1A0)); (void)high;' \
                'return ((size)&entry & ~(size)0xFFFFF) + low;'
-        for result in self.results(body, address=0x31234000, msrs={0x13A: 0x7D}):
-            self.assertEqual(result.ending[:2], ('returned', 0x3120007D))
+        for result in self.results(body, address=0x31234000, msrs={0x1A0: 0x23}):
+            self.assertEqual(result.ending[:2], ('returned', 0x31200023))
 
     def test_own_file(self):
         """A module that is in the image twice or runs from memory still gets its file there"""
@@ -605,12 +735,18 @@ class Flash(Pei):
             self.assertEqual(value & ~0xFFFFF, base)
 
     def test_registers(self):
-        body = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x13A)); return low + high;'
-        self.check(0x7E, body, msrs={0x13A: 0x10000007D})
+        body = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x1A0)); return low + high;'
+        self.check(0x24, body, msrs={0x1A0: 0x100000023})
 
     def test_damaged_module(self):
         with self.assertRaises(loader.DamagedModule):
             pei.Pei(b'', pei.Options(), lambda line: None).run(b'MZ')
+
+    def test_large_file(self):
+        """No volume could hold it"""
+        code = modules.build('size entry(void) { return 7; }', 32)
+        with self.assertRaises(loader.DamagedModule):
+            pei.Pei(b'', pei.Options(), lambda line: None).run(code + bytes(0x1000000))
 
 
 if __name__ == '__main__':

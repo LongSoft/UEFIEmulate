@@ -32,7 +32,7 @@ what follows it is left out.
 | Option | What it does |
 |---|---|
 | `--boot-mode N` | the boot mode, 0 if not given |
-| `--msr N=VALUE`, `--port N=VALUE`, `--memory ADDRESS=VALUE` | the value of a register |
+| `--msr N=VALUE`, `--port N=VALUE`, `--memory ADDRESS=VALUE` | the value of a register. One in memory can be anywhere that isn't taken |
 | `--stand-in GUID[=STATUS]` | gives the module a PPI whose functions only return the status |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take |
@@ -48,10 +48,18 @@ the end of the time.
 ## What the result means
 
 The emulator can't know what a board would answer. A register that nobody gave a value is 0, a PPI that nobody
-installed isn't found, and a service that isn't written yet returns an error. Each of these is in the output, as "Made
-up" or "Not found". A module can take another way because of them, so look at these lines before you believe a result.
+installed isn't found, and a service that isn't written yet returns an error. What CPUID says comes from the engine,
+and so do the time stamp counter and random numbers. Each of these is in the output, as "Made up" or "Not found". A
+module can take another way because of them, so look at these lines before you believe a result. After 300 names the
+rest is counted together, as "other places".
+
+Two things are different from a board without a line in the output:
+
+- **The list of HOBs** has only its first one, for the handoff. HOBs about memory, the processor or volumes are missing.
+- **Control registers** and the descriptor tables are the ones of the engine.
 
 - **Notifications** run as the PEI core runs them. One whose PPI nobody installs runs at the end, with a stand-in.
+- **Volumes** come in the order of the PEI core: first the one that the processor starts from, then the others.
 - **Writes to flash** change nothing, as on a board, and are counted.
 - **PCI registers** are always 0.
 - **Interrupts, timers and other processors** don't exist.
@@ -72,6 +80,11 @@ runner.close()
 ```
 
 `image` and `module` are bytes. `close()` frees the memory of the emulated machine, which is a lot.
+
+The value of a port, an MSR or a register in memory can be a function. It gets what the module writes, or `None` for a
+read, and returns what is read. A stand-in can be a function of the number of the called function and its arguments.
+A module that runs for more than a second starts again with more time, so such a function is also called for runs that
+don't count.
 
 ## Tests
 

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """An image as the processor sees it, with its end at 4 GB"""
+import bisect
+
 from uefiemulator import volumes
 from uefiemulator.machine import PAGE
 
@@ -7,6 +9,7 @@ FOUR_GB = 1 << 32
 MAX_SIZE = 0x4000000  # More of it would lie over the registers of the chipset
 # The interrupt controllers, the timer and the security processor have their registers here, over any flash
 REGISTERS, REGISTERS_END = 0xFEC00000, 0xFEF00000
+FIRST_INSTRUCTION = FOUR_GB - 16  # Where the processor starts
 
 
 def _end(image):
@@ -26,7 +29,16 @@ class Flash:
         self.image = image[end - size // PAGE * PAGE:end]
         self.base = FOUR_GB - len(self.image)
         self.volumes = [v for v in volumes.volumes(self.image) if self._is_visible(v)]
-        self._files = {at for v in self.volumes for at, _, _ in volumes.files(self.image, v)}
+        # The PEI core knows them in this order: the one that it starts from, and then the others
+        self.order = sorted(self.volumes, key=lambda v: not self._starts_the_processor(v))
+        self._files = {v: [(self.base + at, guid, kind) for at, guid, kind in volumes.files(self.image, v)]
+                       for v in self.volumes}
+        self._places = {v: [file[0] for file in files] for v, files in self._files.items()}
+        self._all_places = {place for places in self._places.values() for place in places}
+
+    def _starts_the_processor(self, volume):
+        start = self.base + volume
+        return start <= FIRST_INSTRUCTION < start + volumes.volume_size(self.image, volume)
 
     def _is_visible(self, volume):
         """Whether no part of it is behind the registers"""
@@ -52,27 +64,27 @@ class Flash:
         offset = self.offset(address)
         return offset is not None and self.image[offset:offset + len(data)] == data
 
-    def files(self, volume):
-        """[(address, GUID, type)] of the files of the volume at an address"""
+    def files(self, volume, behind=0):
+        """The (address, GUID, type) of each file of the volume at an address, from the first one behind a place on"""
         offset = self.offset(volume)
-        if offset not in self.volumes:
-            return []
-        return [(self.base + at, guid, kind) for at, guid, kind in volumes.files(self.image, offset)]
+        if offset in self._files:
+            found = self._files[offset]
+            for i in range(bisect.bisect_right(self._places[offset], behind), len(found)):
+                yield found[i]
 
     def file_around(self, data):
         """The address of the file that has these bytes in it, or None"""
         place = self.image.find(data)
-        for volume in self.volumes:
-            for at, _, _ in volumes.files(self.image, volume):
-                start, size = volumes.content(self.image, at)
-                if start <= place and place + len(data) <= start + size:
-                    return self.base + at
+        for address in sorted(self._all_places):
+            start, size = volumes.content(self.image, address - self.base)
+            if start <= place and place + len(data) <= start + size:
+                return address
         return None
 
     def section(self, file, kind):
         """The address of what the first section of a kind has behind its header, or None"""
-        offset = self.offset(file)
-        found = volumes.section(self.image, offset, kind) if offset in self._files else None
+        offset = self.file(file)
+        found = None if offset is None else volumes.section(self.image, offset, kind)
         return None if found is None else self.base + found
 
     def volume(self, address):
@@ -82,5 +94,4 @@ class Flash:
 
     def file(self, address):
         """The same for a file"""
-        offset = self.offset(address)
-        return offset if offset in self._files else None
+        return self.offset(address) if address in self._all_places else None
