@@ -25,7 +25,13 @@ class Flash:
         size = min(end, MAX_SIZE)
         self.image = image[end - size // PAGE * PAGE:end]
         self.base = FOUR_GB - len(self.image)
-        self.volumes = volumes.volumes(self.image)
+        self.volumes = [v for v in volumes.volumes(self.image) if self._is_visible(v)]
+        self._files = {at for v in self.volumes for at, _, _ in volumes.files(self.image, v)}
+
+    def _is_visible(self, volume):
+        """Whether no part of it is behind the registers"""
+        start = self.base + volume
+        return start >= REGISTERS_END or start + volumes.volume_size(self.image, volume) <= REGISTERS
 
     def map(self, machine):
         for start, end in ((self.base, REGISTERS), (max(self.base, REGISTERS_END), FOUR_GB)):
@@ -49,7 +55,7 @@ class Flash:
     def files(self, volume):
         """[(address, GUID, type)] of the files of the volume at an address"""
         offset = self.offset(volume)
-        if offset is None:
+        if offset not in self.volumes:
             return []
         return [(self.base + at, guid, kind) for at, guid, kind in volumes.files(self.image, offset)]
 
@@ -65,7 +71,16 @@ class Flash:
 
     def section(self, file, kind):
         """The address of what the first section of a kind has behind its header, or None"""
-        known = {at for volume in self.volumes for at, _, _ in volumes.files(self.image, volume)}
         offset = self.offset(file)
-        found = volumes.section(self.image, offset, kind) if offset in known else None
+        found = volumes.section(self.image, offset, kind) if offset in self._files else None
         return None if found is None else self.base + found
+
+    def volume(self, address):
+        """The place in the image of the volume that starts at an address, or None"""
+        offset = self.offset(address)
+        return offset if offset in self.volumes else None
+
+    def file(self, address):
+        """The same for a file"""
+        offset = self.offset(address)
+        return offset if offset in self._files else None

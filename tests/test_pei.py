@@ -14,10 +14,10 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as 
     HEADER = header.read()
 
 
-def flash(*files, size=0x10000):
+def flash(*files, size=0x10000, name=None):
     """An image whose last volume ends at 4 GB"""
     first = images.volume([images.file(THREE, images.FREEFORM, b'other')], 0x2000, images.FFS2)
-    return first + images.volume(files, size, images.FFS2)
+    return first + images.volume(files, size, images.FFS2, name)
 
 
 @unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
@@ -155,6 +155,66 @@ class Services(Pei):
         return 3;
     return (*pei)->file_by_name(&THREE, volume, &named) ? volumes + 10 * files : 4;''', image=image)
 
+    def test_volume_functions(self):
+        """Those of the PPI for a file system, which the PEI core always has, and the same in the table"""
+        content = images.sections(images.section(images.PE32, b'code'), images.section(images.RAW_SECTION, b'text'))
+        image = flash(images.file(ONE, images.PEIM, content, attributes=4 | 3 << 3), size=0x3000, name=TWO)
+        more = '''
+typedef struct Volumes Volumes;
+typedef struct { u32 attributes; Guid format, name; const u8* start; u64 size; } VolumeInfo;
+typedef struct { Guid name; u8 kind; u32 attributes; const u8* content; u32 size; } FileInfo;
+struct Volumes {
+    size (*process)(Volumes*, const u8*, size, const u8**);
+    size (*by_type)(Volumes*, u8, const u8*, const u8**);
+    size (*by_name)(Volumes*, const Guid*, const u8**, const u8**);
+    size (*file)(Volumes*, const u8*, FileInfo*);
+    size (*volume)(Volumes*, const u8*, VolumeInfo*);
+    size (*section)(Volumes*, u8, const u8*, const u8**);
+    void *more[2];
+    u32 signature, revision;
+};
+static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96, 0x89, 0xE7, 0x34, 0x9A } };'''
+        body = '''
+    const u8 *handle = 0, *found = 0, *named = 0, *other = 0, *text = 0;
+    const u8* start = (const u8*)(size)0xFFFFD000;
+    Volumes* volumes = 0;
+    VolumeInfo info = { 0 }, same_info = { 0 };
+    FileInfo of_file = { 0 }, same_file = { 0 };
+    if ((*pei)->locate(pei, (const Guid*)(start + 16), 0, 0, (void**)&volumes)
+        || volumes->process(volumes, start, 0x3000, &handle))
+        return 1;
+    if (volumes->volume(volumes, handle, &info) || info.start != start || info.size != 0x3000
+        || !same(&info.name, &TWO, 16) || info.attributes != *(const u32*)(start + 44)
+        || !same(&info.format, start + 16, 16))
+        return 2;
+    if (volumes->by_type(volumes, 6, handle, &found) || volumes->by_type(volumes, 6, handle, &found) == 0)
+        return 3;
+    if (volumes->by_name(volumes, &ONE, &handle, &named) || named != found
+        || volumes->by_name(volumes, &TWO, &handle, &other) == 0)
+        return 4;
+    if (volumes->section(volumes, 0x19, found, &text) || !same(text, "text", 4))
+        return 5;
+    if (volumes->file(volumes, found, &of_file) || of_file.kind != 6 || of_file.content != found + 24
+        || of_file.size != 16 || !same(&of_file.name, &ONE, 16))
+        return 6;
+    if ((*pei)->volume_info(handle, &same_info) || !same(&info, &same_info, sizeof(info))
+        || (*pei)->file_info(found, &same_file) || !same(&of_file, &same_file, sizeof(of_file)))
+        return 7;
+    if (volumes->process(volumes, start + 0x1000, 0x2000, &handle) == 0
+        || volumes->file(volumes, found + 1, &of_file) == 0)
+        return 8;
+    handle = 0;
+    if (volumes->by_name(volumes, &ONE, &handle, &named) || named != found || handle != start)
+        return 10;
+    if (of_file.attributes != 0x109 || (*pei)->locate(pei, &NEWER, 0, 0, (void**)&volumes)
+        || !same(&volumes->signature, "PFVI", 4) || volumes->revision != 0x10030)
+        return 11;
+    return 9;'''
+        for result in self.results(body, more, image):
+            self.assertEqual(result.ending[:2], ('returned', 9), result.ending.reason)
+            self.assertEqual((result.stand_ins, result.ppis), ([], []))
+            self.assertEqual(result.made_up, {'volume at FFFFE000h': 1})
+
     def test_messages(self):
         for result in self.results('(*pei)->report(pei, 2, 0xB699, 0, 0, 0); post(0x42); post(0x43); return 0;'):
             self.assertEqual(result.statuses, [(2, 0xB699)])
@@ -283,6 +343,30 @@ static const Descriptor later[] = { { DISPATCH | LAST, &ONE, (void*)on_one } };
             self.assertEqual(result.ending.kind, 'loop')
             self.assertEqual(self.endings(result), [(TWO, 'loop', 0)])
 
+    def test_volumes(self):
+        """The PPIs for new volumes carry data, so each volume of the image comes with one of its own"""
+        image = flash()
+        more = 'typedef struct { Guid format; const u8* start; u32 size; const Guid *volume, *file; } Info;' \
+               'static size on_volume(Pei pei, Descriptor* d, void* ppi) { (void)pei; (void)d; Info* info = ppi;' \
+               'if (info->volume || info->file || !same(&info->format, info->start + 16, 16)) return 0;' \
+               'return (size)info->start + info->size; }' \
+               'static const Guid OLD = { 0x49EDB1C1, 0xBF21, 0x4761,' \
+               '{ 0xBB, 0x12, 0xEB, 0, 0x31, 0xAA, 0xBB, 0x39 } }, NEW = { 0xEA7CA24B, 0xDED5, 0x4DAD,' \
+               '{ 0xA3, 0x89, 0xBF, 0x82, 0x7E, 0x8F, 0x9B, 0x38 } };' \
+               'static const Descriptor calls[] = { { CALLBACK, &OLD, (void*)on_volume },' \
+               '{ CALLBACK | LAST, &NEW, (void*)on_volume } };'
+        body = 'return (*pei)->notify(pei, calls);'
+        first, second = FOUR_GB - len(image) + 0x2000, FOUR_GB
+        for bits, result in zip(self.BITS, self.results(body, more, image)):
+            values = [ending.value for _, ending in result.notifications]
+            self.assertEqual(values, [value & (1 << bits) - 1 for value in (first, second)] * 2)
+            self.assertEqual([guid[:8] for guid in result.stand_ins], ['49EDB1C1', 'EA7CA24B'])
+        for result in self.results(body, more):  # No volumes, but the functions still run
+            self.assertEqual(len(result.notifications), 2)
+        old = '49EDB1C1-BF21-4761-BB12-EB0031AABB39'
+        for result in self.results(body, more, image, stand_ins={old: 0}):  # The user's stand-in comes instead
+            self.assertEqual([guid[:8] for guid, _ in result.notifications], ['49EDB1C1'] + ['EA7CA24B'] * 2)
+
     def test_after_an_error(self):
         """The PEI core doesn't look at the status of a module, so its notifications stay"""
         for result in self.results('(*pei)->notify(pei, calls); return ((size)1 << (8 * sizeof(size) - 1)) + 3;',
@@ -370,7 +454,18 @@ class StandIns(Pei):
         """Its functions give the status that the user wants"""
         for result in self.results(self.BODY, stand_ins={ONE: 4}):
             self.assertEqual((result.ending.value, result.stand_ins), (8, [ONE]))
-            self.assertTrue(any(ONE in line and '3' in line for line in self.log))
+            self.assertTrue(any('function 3 ' in line and ONE in line and ', 2h, ' in line for line in self.log))
+
+    def test_with_answers(self):
+        """The caller knows better what the functions give"""
+        asked = []
+
+        def answer(number, arguments):
+            asked.append((number, arguments[1]))
+            return 10 * number + arguments[1]
+        for result in self.results(self.BODY, stand_ins={ONE: answer}):
+            self.assertEqual((result.ending.value, result.stand_ins), (1 + 30 + 2, [ONE]))
+        self.assertEqual(asked, [(0, 1), (3, 2)] * len(self.BITS))
 
 
 class Flash(Pei):
@@ -417,6 +512,20 @@ class Flash(Pei):
             self.assertEqual((result.ending.kind, result.ending.value), ('returned', 0x27), result.ending.reason)
             self.assertEqual(list(result.made_up), ['memory at C00FD0DCh'])
 
+    def test_hidden_volumes(self):
+        """Nobody sees a volume behind registers, not even in part"""
+        volume = images.volume([], 0x100000)
+        places = (0xFE000000, 0xFEB00000, 0xFEC00000, 0xFEE00000, 0xFEF00000, 0xFFF00000)
+        image = bytearray(0x2000000)
+        for place in places:
+            image[place - 0xFE000000:place - 0xFE000000 + len(volume)] = volume
+        body = 'const u8* volume; size sum = 0; for (size i = 0; (*pei)->next_volume(pei, i, &volume) == 0; i++)' \
+               'sum += (size)volume >> 20; return sum;'
+        self.check(0xFE0 + 0xFEB + 0xFEF + 0xFFF, body, image=bytes(image))
+        across = images.volume([], 0x300000)
+        image[0xB00000:0xB00000 + len(across)] = across
+        self.check(0xFE0 + 0xFEF + 0xFFF, body, image=bytes(image))
+
     def test_too_large_flash(self):
         """What is in front of the last 64 MB would lie over registers"""
         image = b'\x22' * 0x1000 + b'\x11' * 0x4000000
@@ -442,6 +551,40 @@ class Flash(Pei):
         result = runner.run(code)
         self.assertEqual(result.ending.kind, 'returned')
         self.assertLess(result.ending.value, 0x80000000)
+
+    def test_module_that_wants_to_run_from_memory(self):
+        """It starts a second time, with data of its own that it can write to"""
+        source = HEADER + 'static u32 n[1024] = { 5 }; size entry(const u8* file, Pei pei) { (void)same; (void)ONE;' \
+            '(void)TWO; (void)THREE; size status = (*pei)->shadow(file); post((u8)status); n[0]++;' \
+            'size place = (size)&entry & ~(size)0xFFFFFFF; if (status == 0) return place + 1;' \
+            'return place + (*(volatile u32*)n << 4) + (status & 0xF); }'
+        front = images.file(TWO, images.RAW, bytes(0x1000 - 24 - 8 - 0x48 - 24))
+        for has_relocations, value in ((True, 0x64), (False, 0xF0000054)):
+            code = modules.build(source, 32, FOUR_GB - 0x10000 + 0x1000, has_relocations=has_relocations)
+            image = flash(front, images.file(ONE, images.PEIM, images.section(images.RAW_SECTION, b'')
+                                             + images.section(images.PE32, code)))
+            runner = pei.Pei(image, pei.Options(), lambda line: None)
+            self.addCleanup(runner.close)
+            result = runner.run(code)
+            self.assertEqual(result.ending[:2], ('returned', value), hex(result.ending.value))
+            self.assertEqual([code for _, code in result.ports], [0, 20])
+
+    def test_second_start_after_an_error(self):
+        """The PEI core doesn't look at the status"""
+        for result in self.results('post((u8)(*pei)->shadow(file)); return ((size)1 << (8 * sizeof(size) - 1)) + 3;'):
+            self.assertEqual([code for _, code in result.ports], [0, 20])
+            self.assertEqual(result.ending.value & 0xFF, 3)
+
+    def test_no_second_start_without_a_return(self):
+        for result in self.results('post((u8)(*pei)->shadow(file)); for (;;) {}'):
+            self.assertEqual((result.ending.kind, [code for _, code in result.ports]), ('loop', [0]))
+
+    def test_place_of_the_users_choice(self):
+        """Its instructions for MSRs work there too"""
+        body = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x13A)); (void)high;' \
+               'return ((size)&entry & ~(size)0xFFFFF) + low;'
+        for result in self.results(body, address=0x31234000, msrs={0x13A: 0x7D}):
+            self.assertEqual(result.ending[:2], ('returned', 0x3120007D))
 
     def test_own_file(self):
         """A module that is in the image twice or runs from memory still gets its file there"""

@@ -10,13 +10,14 @@ from uefiemulator.flash import FOUR_GB, Flash
 from uefiemulator.machine import PAGE, Ending, Machine, with_patience
 
 SIGNATURE, REVISION, TABLE_HEADER = b'PEI SERV', 0x10046, struct.Struct('<8s4I')
-SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, NOT_FOUND = 0, 2, 3, 9, 14
+SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, DAMAGED, NOT_FOUND = 0, 2, 3, 9, 10, 14
+ALREADY_STARTED = 20
 LAST, CALLBACK = 0x80000000, 0x20  # Flags of a descriptor. Without the second one a notification can wait
 POST_CODES = 0x80  # The port
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 INTERRUPTS = 256
 MOST_NOTIFICATIONS = 1000  # Nobody has so many, unless each one asks for the next
-STAND_IN_FUNCTIONS = 32
+STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
 WIDTHS = (1, 2, 4, 8)
 
 # The list of HOBs. Its first one says where memory is
@@ -26,6 +27,13 @@ HOB_ALIGNMENT, HANDOFF_KIND, END_KIND, HANDOFF_REVISION = 8, 1, 0xFFFF, 9
 BOOT_MODE_OFFSET, FREE_END_OFFSET, HOB_END_OFFSET = 12, 40, 48
 
 FILE_HEADER, SECTION_HEADER, PEIM, PE32, TE = 24, 4, 6, 0x10, 0x12
+FIXED_FILE = 0x100  # An attribute in the information about a file, above the power of 2 of its alignment
+FIXED = 4  # The same in the header of the file
+GUID_SIZE = 16
+VOLUME_PPI_END = struct.pack('<4sI', b'PFVI', 0x10030)  # The signature and the revision
+
+# The PPIs by which the PEI core hears of a volume, in their old and their new form
+VOLUME_PPIS = ('49EDB1C1-BF21-4761-BB12-EB0031AABB39', 'EA7CA24B-DED5-4DAD-A389-BF827E8F9B38')
 
 Ppi = collections.namedtuple('Ppi', 'guid descriptor address')
 Notification = collections.namedtuple('Notification', 'guid descriptor function can_wait')
@@ -45,7 +53,8 @@ class Options:
     ports: dict = dataclasses.field(default_factory=dict)  # {number: value}, as the next two
     msrs: dict = dataclasses.field(default_factory=dict)
     memory: dict = dataclasses.field(default_factory=dict)
-    stand_ins: dict = dataclasses.field(default_factory=dict)  # {GUID of a PPI: status that its functions give}
+    # {GUID of a PPI: the status that its functions give, or answer(number of the function, arguments)}
+    stand_ins: dict = dataclasses.field(default_factory=dict)
     seconds: float = 60  # For the entry, and for each notification
     address: int = None  # Where the module is, if not where the emulator puts it
 
@@ -78,13 +87,17 @@ class Pei:
         self.machine.ports.update(self.options.ports)
         self.machine.ports[POST_CODES] = self._note_code
         self.boot_mode = self.options.boot_mode
-        self.ppis, self.notifications, self.waiting, self.told = [], [], [], set()
+        self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], [], set(), set()
         self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
-        self.endings, self.inside = [], []
-        module, file = self._place(module, data)
-        self.machine.watch(module.base, len(module.content))
+        self.endings, self.inside, self.starts_again = [], [], False
+        module = self._place(module, data)
+        file = self.flash.file_around(data) or self._make_file(module, data)
         self._make_tables()
         ending = self._call(None, module.entry, file, self.services)
+        if ending.kind == 'returned' and self.starts_again:
+            if not module.is_fixed:
+                module = self._put_into_memory(data)
+            ending = self._call(None, module.entry, file, self.services)
         while ending.kind == 'returned':
             due = self._next_notification()
             if due is None:
@@ -94,7 +107,7 @@ class Pei:
                 ending = Ending('limit', 0, ending.address, 'it asks for one notification after another')
         if ending.kind == 'returned':
             ending = self.entry_ending
-        installed = [ppi.guid for ppi in self.ppis if ppi.guid not in self.stand_ins]
+        installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.stand_ins, self.missing,
                       dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode, installed,
                       self._left_hobs())
@@ -102,8 +115,8 @@ class Pei:
     # What is where
 
     def _place(self, module, data):
-        """Puts the flash, the module and its file into the memory. A module that can run where it lies in the flash
-        does so, as before there is memory. Returns it and the address of its file"""
+        """Puts the flash and the module where they belong. A module that can run where it lies in the flash does so, as
+        before there is memory"""
         machine = self.machine
         self.flash.map(machine)
         taken = [(self.flash.base, FOUR_GB)]
@@ -112,23 +125,30 @@ class Pei:
             module = loader.load(data, wanted)
         if wanted is None and module.is_flat and self.flash.holds(module.file, data):
             self.lines.append('the module runs in the flash, at %Xh' % module.file)
+            machine.watch(module.base, len(module.content))
         elif module.is_fixed or wanted is not None:
             first = module.base // PAGE * PAGE
             content = bytes(module.base - first) + module.content
             machine.map('module', first, content)
             taken.append((first, first + -(-len(content) // PAGE) * PAGE))
+            machine.watch(first, len(content))
         else:
-            address = machine.allocate(len(module.content))
-            module = loader.load(data, address)
-            machine.write(address, module.content)
-            self.lines.append('the module runs in memory, at %Xh' % address)
+            module = self._put_into_memory(data)
         start = REGISTERS
         for first, end in sorted(taken):
             if start < first:
                 machine.device('registers', start, first)
             start = max(start, end)
         self.flash.map_registers(machine)
-        return module, self.flash.file_around(data) or self._make_file(module, data)
+        return module
+
+    def _put_into_memory(self, data):
+        address = self.machine.allocate(len(loader.load(data).content))
+        module = loader.load(data, address)
+        self.machine.write(address, module.content)
+        self.machine.watch(address, len(module.content))
+        self.lines.append('the module runs in memory, at %Xh' % address)
+        return module
 
     def _make_file(self, module, data):
         """A file around the module, for those that look at their own"""
@@ -142,17 +162,17 @@ class Pei:
     def _make_tables(self):
         """Modules get the address of a pointer to the services. That address is in front of the interrupt table too"""
         machine, size = self.machine, self.machine.registers.size
-        table = machine.allocate(PAGE)
-        machine.write(table, TABLE_HEADER.pack(SIGNATURE, REVISION, TABLE_HEADER.size + size * len(SERVICES), 0, 0))
-        for i, service in enumerate(SERVICES):
-            value = service.make(self) if service.make else self._function(service)
-            machine.put(table + TABLE_HEADER.size + i * size, value)
+        header = TABLE_HEADER.pack(SIGNATURE, REVISION, TABLE_HEADER.size + size * len(SERVICES), 0, 0)
+        table = self._table(SERVICES, header)
         interrupts_size = INTERRUPTS * 2 * size
         self.services = machine.allocate(PAGE + interrupts_size)
         interrupts = self.services + PAGE
         machine.put(self.services, table)
         machine.put(interrupts - size, self.services)
         machine.interrupt_table(interrupts, interrupts_size)
+        # The PEI core always has these two, one for each file system
+        for system in (volumes.FFS2, volumes.FFS3):
+            self._make_ppi(system, self._table(VOLUME_SERVICES, end=VOLUME_PPI_END))
         self.hobs = machine.allocate(HOBS_SIZE)
         self.hobs_end = self.hobs + HANDOFF.size
         end = self.hobs + HOBS_SIZE
@@ -170,19 +190,22 @@ class Pei:
             return service.work(self, *arguments.take(service.kinds))
         return self.machine.function(service.name, work)
 
-    def _functions(self, services):
-        """The address of a table that has only functions"""
+    def _table(self, services, header=b'', end=b''):
+        """The address of a table with these services between the header and the end"""
         size = self.machine.registers.size
-        table = self.machine.allocate(size * len(services))
+        table = self.machine.allocate(len(header) + size * len(services) + len(end))
+        self.machine.write(table, header)
+        self.machine.write(table + len(header) + size * len(services), end)
         for i, service in enumerate(services):
-            self.machine.put(table + i * size, self._function(service))
+            value = service.make(self) if service.make else self._function(service)
+            self.machine.put(table + len(header) + i * size, value)
         return table
 
     def _error(self, number):
         return 1 << self.machine.bits - 1 | number
 
     def _guid(self, address):
-        return str(uuid.UUID(bytes_le=self.machine.read(address, 16))).upper()
+        return str(uuid.UUID(bytes_le=self.machine.read(address, GUID_SIZE))).upper()
 
     def _note_code(self, value):
         if value is not None and (not self.codes or self.codes[-1] != (POST_CODES, value)):
@@ -208,8 +231,11 @@ class Pei:
             if not others:
                 return None
             guid = others[0].guid
-            ppi = self._stand_in(guid)
-            self._announce([(n, ppi) for n in others if n.guid == guid], can_wait=True)
+            if guid in VOLUME_PPIS and guid not in self.options.stand_ins and self.flash.volumes:
+                ppis = self._volume_ppis(guid)
+            else:
+                ppis = [self._stand_in(guid)]
+            self._announce([(n, ppi) for n in others if n.guid == guid for ppi in ppis], can_wait=True)
         return self.waiting.pop(0)
 
     def _announce(self, due, can_wait=False):
@@ -241,23 +267,44 @@ class Pei:
             address += 3 * size
 
     def _stand_in(self, guid):
-        """A PPI whose functions all give the status that the user wants"""
-        size, status = self.machine.registers.size, self.options.stand_ins.get(guid, SUCCESS)
+        """A PPI whose functions give what the user wants"""
+        size, answer = self.machine.registers.size, self.options.stand_ins.get(guid, SUCCESS)
         interface = self.machine.allocate(STAND_IN_FUNCTIONS * size)
         for i in range(STAND_IN_FUNCTIONS):
             name = 'function %d of the stand-in for %s' % (i, guid)
 
-            def work(_machine, _arguments, name=name):
-                self.lines.append('%s is called' % name)
-                return status
+            def work(_machine, arguments, name=name, number=i):
+                shown = ', '.join('%Xh' % arguments[k] for k in range(SHOWN_ARGUMENTS))
+                self.lines.append('%s is called with %s and so on' % (name, shown))
+                return answer(number, arguments) if callable(answer) else answer
             self.machine.put(interface + i * size, self.machine.function(name, work))
+        self.lines.append('the PPI %s is a stand-in' % guid)
+        self.stand_ins.append(guid)
+        return self._make_ppi(guid, interface)
+
+    def _volume_ppis(self, guid):
+        """One for each volume in the flash: its file system, address and size, and that it lies in no other volume"""
+        size, found = self.machine.registers.size, []
+        for volume in self.flash.volumes:
+            address = self.flash.base + volume
+            interface = self.machine.allocate(PAGE)
+            self.machine.write(interface, self.machine.read(address + volumes.FILE_SYSTEM, GUID_SIZE))
+            self.machine.put(interface + GUID_SIZE, address)
+            self.machine.put(interface + GUID_SIZE + size, volumes.volume_size(self.flash.image, volume), 4)
+            self.lines.append('the volume at %Xh is announced' % address)
+            found.append(self._make_ppi(guid, interface))
+        self.stand_ins.append(guid)
+        return found
+
+    def _make_ppi(self, guid, interface):
+        """Installs a PPI of the emulator's own"""
+        size = self.machine.registers.size
         descriptor = self.machine.allocate(PAGE)
         self.machine.write(descriptor + 3 * size, uuid.UUID(guid).bytes_le)
         for i, value in enumerate((LAST, descriptor + 3 * size, interface)):
             self.machine.put(descriptor + i * size, value)
-        self.stand_ins.append(guid)
+        self.made.add(descriptor)
         self.ppis.append(Ppi(guid, descriptor, interface))
-        self.lines.append('the PPI %s is a stand-in' % guid)
         return self.ppis[-1]
 
     def _install(self, _, address):
@@ -383,6 +430,62 @@ class Pei:
         self.machine.put(result, address)
         return SUCCESS
 
+    def _process_volume(self, _table, address, _size, result):
+        """The handle of a volume is its address"""
+        if self.flash.volume(address) is None:
+            self.machine.make_up('volume at %Xh' % address)
+            return self._error(DAMAGED)
+        self.machine.put(result, address)
+        return SUCCESS
+
+    def _file_in_volume(self, _table, name, volume, result):
+        """The handle of the volume can be 0 for all of them, and becomes the one with the file"""
+        status = self._file_by_name(name, self.machine.number(volume), result)
+        if status == SUCCESS:
+            file = self.machine.number(result)
+            starts = [self.flash.base + v for v in self.flash.volumes]
+            self.machine.put(volume, max(start for start in starts if start < file))
+        return status
+
+    def _file_info(self, file, result):
+        """The GUID, type and attributes of a file, and the address and size of its content"""
+        offset, size = self.flash.file(file), self.machine.registers.size
+        if offset is None:
+            return self._error(INVALID_PARAMETER)
+        image = self.flash.image
+        start, length = volumes.content(image, offset)
+        attributes = volumes.alignment(image, offset)
+        if image[offset + volumes.FILE_ATTRIBUTES] & FIXED:
+            attributes |= FIXED_FILE
+        self.machine.write(result, image[offset:offset + GUID_SIZE] + struct.pack(
+            '<2I', image[offset + volumes.FILE_TYPE], attributes))
+        self.machine.put(result + GUID_SIZE + 8, self.flash.base + start)
+        self.machine.put(result + GUID_SIZE + 8 + size, length, 4)
+        return SUCCESS
+
+    def _volume_info(self, volume, result):
+        """The attributes, file system, name, address and size of a volume"""
+        offset, size = self.flash.volume(volume), self.machine.registers.size
+        if offset is None:
+            return self._error(INVALID_PARAMETER)
+        image = self.flash.image
+        name = volumes.volume_name(image, offset)
+        head = image[offset + volumes.VOLUME_ATTRIBUTES:offset + volumes.VOLUME_ATTRIBUTES + 4]
+        head += image[offset + volumes.FILE_SYSTEM:offset + volumes.FILE_SYSTEM + GUID_SIZE]
+        head += uuid.UUID(name).bytes_le if name else bytes(GUID_SIZE)
+        place = -(-len(head) // size) * size
+        self.machine.write(result, head)
+        self.machine.put(result + place, volume)
+        self.machine.put(result + -(-(place + size) // 8) * 8, volumes.volume_size(image, offset), 8)
+        return SUCCESS
+
+    def _register_for_shadow(self, _file):
+        """The module wants to start again once there is memory, which is as soon as it returns"""
+        if self.starts_again:
+            return self._error(ALREADY_STARTED)
+        self.starts_again = True
+        return SUCCESS
+
     # Messages and the end
 
     def _report(self, _, kind, value, _instance, _caller, _data):
@@ -461,6 +564,12 @@ def _hardware_services():
 
 
 IO_SERVICES, PCI_SERVICES = _hardware_services()
+VOLUME_SERVICES = (
+    Service('ProcessVolume', 'nnnn', Pei._process_volume), Service('FindFileByType', 'n1nn', Pei._next_file),
+    Service('FindFileByName', 'nnnn', Pei._file_in_volume),
+    Service('GetFileInfo', 'nnn', lambda pei, _table, *arguments: pei._file_info(*arguments)),
+    Service('GetVolumeInfo', 'nnn', lambda pei, _table, *arguments: pei._volume_info(*arguments)),
+    Service('FindSectionByType', 'n1nn', Pei._find_section), Service('GetFileInfo2'), Service('FindSectionByType2'))
 SERVICES = (
     Service('InstallPpi', 'nn', Pei._install), Service('ReinstallPpi', 'nnn', Pei._reinstall),
     Service('LocatePpi', 'nnnnn', Pei._locate), Service('NotifyPpi', 'nn', Pei._notify),
@@ -471,8 +580,9 @@ SERVICES = (
     Service('AllocatePages', 'n4nn', Pei._allocate_pages), Service('AllocatePool', 'nnn', Pei._allocate_pool),
     Service('CopyMem', 'nnn', Pei._copy), Service('SetMem', 'nn1', Pei._set),
     Service('ReportStatusCode', 'n444nn', Pei._report), Service('ResetSystem', 'n', Pei._reset),
-    Service('CpuIo', make=lambda pei: pei._functions(IO_SERVICES)),
-    Service('PciCfg', make=lambda pei: pei._functions(PCI_SERVICES)),
-    Service('FfsFindFileByName', 'nnn', Pei._file_by_name), Service('FfsGetFileInfo'), Service('FfsGetVolumeInfo'),
-    Service('RegisterForShadow'), Service('FindSectionData3'), Service('FfsGetFileInfo2'),
-    Service('ResetSystem2', 'n', Pei._reset), Service('FreePages'))
+    Service('CpuIo', make=lambda pei: pei._table(IO_SERVICES)),
+    Service('PciCfg', make=lambda pei: pei._table(PCI_SERVICES)),
+    Service('FfsFindFileByName', 'nnn', Pei._file_by_name), Service('FfsGetFileInfo', 'nn', Pei._file_info),
+    Service('FfsGetVolumeInfo', 'nn', Pei._volume_info),
+    Service('RegisterForShadow', 'n', Pei._register_for_shadow), Service('FindSectionData3'),
+    Service('FfsGetFileInfo2'), Service('ResetSystem2', 'n', Pei._reset), Service('FreePages'))

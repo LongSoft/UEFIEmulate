@@ -17,6 +17,8 @@ NAME_SIZE = 16  # In front of the size of an extended header
 FILE_HEADER, LARGE_FILE_HEADER, FILE_ALIGNMENT = 24, 32, 8
 HEADER_SUM, DATA_SUM, FILE_TYPE, FILE_ATTRIBUTES, FILE_SIZE, FILE_STATE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x17
 LARGE_FILE = 1
+LARGE_ALIGNMENT, ALIGNMENT_SHIFT = 2, 3
+ALIGNMENTS, LARGE_ALIGNMENTS = (0, 4, 7, 9, 10, 12, 15, 16), (17, 18, 19, 20, 21, 22, 23, 24)
 PAD = 0xF0
 VOLUME_TOP = '1BA0062E-C779-4582-8566-336AE8F78F09'  # The file at the end of the flash
 # Bits of the state. The highest one that is set counts
@@ -57,11 +59,30 @@ def volumes(image):
     return found
 
 
+def _extended_header(image, volume):
+    """Its place in the volume, 0 if there is none. The first revision of volumes has something else there"""
+    return _number(image, volume + EXTENDED_HEADER, 2) if image[volume + REVISION] >= 2 else 0
+
+
 def _first_file(image, volume):
-    extended = _number(image, volume + EXTENDED_HEADER, 2)
-    if extended and image[volume + REVISION] >= 2:  # The first revision has nothing there
+    extended = _extended_header(image, volume)
+    if extended:
         return extended + _number(image, volume + extended + NAME_SIZE, 4)
     return _number(image, volume + HEADER_SIZE, 2)
+
+
+def volume_name(image, volume):
+    """The GUID that a volume has as its name, or None"""
+    extended = _extended_header(image, volume)
+    name = image[volume + extended:volume + extended + NAME_SIZE] if extended else b''
+    return str(uuid.UUID(bytes_le=bytes(name))).upper() if len(name) == NAME_SIZE else None
+
+
+def alignment(image, file):
+    """The power of 2 at whose multiple the content of a file has to start"""
+    attributes = image[file + FILE_ATTRIBUTES]
+    powers = LARGE_ALIGNMENTS if attributes & LARGE_ALIGNMENT else ALIGNMENTS
+    return powers[attributes >> ALIGNMENT_SHIFT & 7]
 
 
 def _is_large(image, file):

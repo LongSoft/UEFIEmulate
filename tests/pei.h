@@ -34,6 +34,8 @@ struct Table {
     void* pci;
     size (*file_by_name)(const Guid*, const u8*, const u8**);
     size (*file_info)(const u8*, void*);
+    size (*volume_info)(const u8*, void*);
+    size (*shadow)(const u8*);
 };
 static const Guid ONE = { 0x11110000, 0, 0x4000, { 0x80 } }, TWO = { 0x22220000, 0, 0x4000, { 0x80 } };
 static const Guid THREE = { 0x33330000, 0, 0x4000, { 0x80 } };

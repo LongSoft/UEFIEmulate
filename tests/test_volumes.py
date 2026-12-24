@@ -64,6 +64,18 @@ class Volumes(unittest.TestCase):
         struct.pack_into('<H', volume, 0x32, -sum(struct.unpack_from('<36H', volume)) & 0xFFFF)
         self.assertEqual(self.files(bytes(volume)), [(ONE, images.RAW)])
 
+    def test_name(self):
+        named = images.volume([], 0x1000, name=ONE)
+        self.assertEqual(volumes.volume_name(named, 0), ONE)
+        self.assertIsNone(volumes.volume_name(images.volume([], 0x1000), 0))
+        self.assertIsNone(volumes.volume_name(named[:0x50], 0))  # Cut in the middle of the name
+
+    def test_alignment(self):
+        """Three bits choose the power of 2, and one more chooses the larger ones"""
+        powers = [volumes.alignment(images.file(ONE, images.PEIM, b'', attributes=large | i << 3), 0)
+                  for large in (0, 2) for i in range(8)]
+        self.assertEqual(powers, [0, 4, 7, 9, 10, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24])
+
     def test_unknown_file_system(self):
         volume = images.volume([images.file(ONE, images.RAW, b'1')], 0x1000, FOUR)
         self.assertEqual(self.files(volume), [])
