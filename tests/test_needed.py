@@ -5,9 +5,10 @@ import uuid
 
 import drivers
 import images
+import schema
 import trees
 from drivers import FOUR, ONE, THREE, TWO
-from uefiemulate import depex, machine, needed, report, tree
+from uefiemulate import depex, machine, needed, report, tree, utef
 
 FIVE, SIX, SEVEN = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (5, 6, 7))
 BEFORE, AFTER, PUSH, AND, OR, NOT, TRUE, FALSE, END, FIRST = (bytes([code]) for code in range(10))
@@ -304,6 +305,28 @@ class Needed(drivers.Drivers):
                 result = self.pair(main, other, events=('end-of-dxe',))
                 self.assertEqual(result.ending[:2], ('returned', 0))
                 self.assertNotIn(TWO, result.installed)
+
+    def test_stand_in_that_a_driver_before_asked_for_and_the_module_too(self):
+        """A stand-in that a driver before the module asked for is the module's too, when the module asks for it"""
+        other = drivers.build('void* h = 0, *i = 0; boot->locate(&ONE, 0, &i);'
+                              ' return boot->install(&h, &TWO, 0, 0);', PORTS)
+        main = drivers.build('void* i = 0; return boot->locate(&ONE, 0, &i) == 0 ? 0 : 1;', PORTS)
+        image = images.volume([file(ONE, main, push(TWO)), file(TWO, other)], 0x40000)
+        runner, result = self.run_one(main, image, stand_ins={ONE: 0})
+        self.assertEqual(result.ending[:2], ('returned', 0))
+        self.assertEqual((result.stand_ins, result.stand_ins_before), ([ONE], []))
+
+    def test_before_lists_are_in_utef_with_a_mark(self):
+        """A stand-in that a driver before the module made is in UTEF too, marked with x-before as not the module's"""
+        other = drivers.build('void* h = 0, *i = 0; boot->locate(&ONE, 0, &i);'
+                              ' return boot->install(&h, &TWO, 0, 0);', PORTS)
+        main = drivers.build('return 0;', PORTS)
+        image = images.volume([file(ONE, main, push(TWO)), file(TWO, other)], 0x40000)
+        runner, result = self.run_one(main, image, stand_ins={ONE: 0})
+        self.assertEqual(result.stand_ins_before, [ONE])
+        content = report.as_stream(result, 0, {}, None, [])
+        self.assertEqual(schema.faults(content), [])
+        self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'stand-in', 'x-before': True}, utef.read(content).lines)
 
     def test_chain_too_long(self):
         """Drivers that each need the next one run up to a depth. Those deeper are not run, and it is said"""

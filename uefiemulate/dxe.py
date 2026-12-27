@@ -460,6 +460,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             address = self._stand_in_table(guid) if guid in self.options.stand_ins else self._provide(guid)
             if address is not None:
                 self._announce(self.handles.add(self._new_handle(), guid, address, None))
+        elif guid in self.stand_ins_before and self._is_own_call():
+            self.stand_ins_before.remove(guid)  # A stand-in that a driver before made is the module's once it asks
+            self.stand_ins.append(guid)
         return self.handles.of(guid)
 
     def _add(self, handle, guid, address, owner):

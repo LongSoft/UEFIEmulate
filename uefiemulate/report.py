@@ -219,12 +219,15 @@ def as_stream(result, exit_code, module, image, problems):
     is_pei = isinstance(result, pei.Result)
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
+    lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
     lines += [{'kind': 'code', 'type': _hex(kind), 'value': _hex(value)} for kind, value in result.statuses]
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in result.ports]
     if is_pei:
         lines += [{'kind': 'hob', 'type': kind, 'bytes': content.hex()} for kind, content in result.hobs]
     lines += [{'kind': 'service', 'module': MAIN, 'name': name, 'times': n} for name, n in result.services.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in result.made_up.items()]
+    lines += [{'kind': 'made-up', 'text': name, 'times': times, 'x-before': True}
+              for name, times in result.made_up_before.items()]
     lines += [{'kind': 'state', **({'boot_mode': _hex(result.boot_mode)} if is_pei else {}),
                'ignored_writes': result.ignored_writes}]
     lines += [{'kind': 'message', 'level': 'warning', 'code': 'image-problem', 'text': text} for text in problems]
