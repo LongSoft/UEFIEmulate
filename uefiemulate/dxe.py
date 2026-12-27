@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Runs a DXE driver with the services that the DXE core would give it"""
 import collections
+import contextlib
 import dataclasses
 import struct
 import time
@@ -273,6 +274,19 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _now(self):
         """The driver that runs now, or the module while no driver runs, as when its dependencies are checked"""
         return self.running[-1] if self.running else self.main
+
+    @contextlib.contextmanager
+    def _running_at(self, address):
+        """While the code at this address runs as a notification, the driver that it belongs to runs. A jump into a
+        service from the last instruction of that code leaves no return address in the driver, so the stack says
+        otherwise"""
+        owner = next((driver for driver in self.drivers if driver.holds(address)), None)
+        stack = self.running
+        stack.append(owner if owner is not None else self._now())
+        try:
+            yield
+        finally:
+            stack.pop()
 
     def _is_main(self):
         if self._checking is not None:

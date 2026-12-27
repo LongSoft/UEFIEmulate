@@ -122,14 +122,16 @@ class Events:
                 return ending
 
     def _call_notification(self, event):
-        """Runs the function of a notification. One of a driver before the module gets the time of such a driver"""
-        if self._in_main(event.function):
-            return self.machine.call(event.function, *event.arguments)
-        seconds, self.machine.seconds = self.machine.seconds, self.options.needed_seconds
-        try:
-            return self.machine.call(event.function, *event.arguments)
-        finally:
-            self.machine.seconds = seconds
+        """Runs the function of a notification. One of a driver before the module gets the time of such a driver, and
+        the driver runs while its function does"""
+        with self._running_at(event.function):
+            if self._in_main(event.function):
+                return self.machine.call(event.function, *event.arguments)
+            seconds, self.machine.seconds = self.machine.seconds, self.options.needed_seconds
+            try:
+                return self.machine.call(event.function, *event.arguments)
+            finally:
+                self.machine.seconds = seconds
 
     def _note_ending(self, event, cause, ending):
         """The module's endings are all kept. A notification of a driver before the module that did not return without

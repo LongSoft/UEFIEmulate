@@ -288,6 +288,23 @@ class Needed(drivers.Drivers):
                          [('limit', 'it was still running after 0.5 s')])
         self.assertEqual(report.exit_code(result), report.RETURNED)
 
+    def test_tail_call_in_a_notification_of_a_driver_before(self):
+        """A notification of a driver before the module that ends by jumping into a service is that driver's call: the
+        service returns to the emulator, not to the driver, and the call is not the module's"""
+        more = ('static const Guid END = '
+                '{ 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };'
+                'static Boot* services; static void* handle;'
+                'static void tell(void* event, void* context) { (void)event; (void)context;'
+                ' services->install(&handle, &TWO, 0, 0); }')
+        main = drivers.build('return 0;', PORTS)
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                other = drivers.build('void* ev = 0; services = boot;'
+                                      ' boot->event_ex(0x200, 8, tell, 0, &END, &ev); return 0;', PORTS + more, bits)
+                result = self.pair(main, other, events=('end-of-dxe',))
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                self.assertNotIn(TWO, result.installed)
+
     def test_chain_too_long(self):
         """Drivers that each need the next one run up to a depth. Those deeper are not run, and it is said"""
         def guid(n):
