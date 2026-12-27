@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Events and their notifications, which come by their levels"""
+import collections
 import re
 
 from uefiemulate.machine import Ending
@@ -175,11 +176,13 @@ class Events:
 
     def _waits_for(self):
         """What would have to happen before notifications of the module come that didn't come yet"""
-        found = []
+        found, guids_of = [], collections.defaultdict(list)  # The GUIDs that each event is registered for, in one pass
+        for one in self.registrations.values():
+            guids_of[id(one.event)].append(one.guid)
         for event in self.events.values():
             if not event.kind & ON_SIGNAL or event.was_told or not self._in_main(event.function):
                 continue
-            guids = [one.guid for one in self.registrations.values() if one.event is event]
+            guids = guids_of[id(event)]
             found += [NAMES.get(guid, guid) for guid in guids if not self.handles.of(guid)]
             if event.group:
                 found.append(NAMES.get(event.group, event.group))
