@@ -25,6 +25,11 @@ class Interface(unittest.TestCase):
     def test_boot_mode_is_the_first_option(self):
         self.assertEqual((pei.Options(0x11).boot_mode, pei.Options().boot_mode), (0x11, 0))
 
+    def test_the_other_options_keep_their_order(self):
+        """After the boot mode, the options come in the order of the fields: ports, msrs, memory, stand_ins, seconds"""
+        options = pei.Options(0x11, {0x80: 1}, {}, {}, {}, 5)
+        self.assertEqual((options.boot_mode, options.ports, options.seconds), (0x11, {0x80: 1}, 5))
+
     def test_names_that_others_use(self):
         """A program that looks into the flash or sets the options needs only this module"""
         self.assertEqual(pei.Flash(flash()).base, FOUR_GB - 0x12000)

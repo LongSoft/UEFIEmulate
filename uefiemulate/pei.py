@@ -30,7 +30,7 @@ Ppi = collections.namedtuple('Ppi', 'guid descriptor address')
 Notification = collections.namedtuple('Notification', 'guid descriptor function can_wait')
 
 # ending is how the module ended, in its entry or in a notification. notifications has the (GUID, ending) of each one
-# that ran, statuses the (type, value) of ReportStatusCode, ports the (port, value) of codes for a display.
+# that ran, statuses counts each (type, value) of ReportStatusCode, ports the (port, value) of codes for a display.
 # services and made_up say how often each was used. stand_ins are the GUIDs of PPIs that the emulator made up, and
 # missing of those that the module didn't get. What the module left are the boot_mode, the GUIDs of its ppis, and its
 # hobs, each with its (type, content)
@@ -42,8 +42,8 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 class Options(phase.Options):
     boot_mode: int = 0
 
-    def __init__(self, boot_mode=0, **options):  # The boot mode comes first, so Options(0x11) sets it
-        super().__init__(**options)
+    def __init__(self, boot_mode=0, *options, **named):  # The boot mode comes first, so Options(0x11) sets it
+        super().__init__(*options, **named)  # Then the others, in the order of the fields of the phase
         self.boot_mode = boot_mode
 
 
