@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Runs single SMM drivers, with the services tables of UEFI and that of SMM.
 Tables, protocols and rules by the UEFI Platform Initialization specification, volume 4"""
+import bisect
 import collections
 import contextlib
 import struct
@@ -47,7 +48,8 @@ IS_64_BIT, PROCESSOR_ID = 513, 514  # Registers that no processor has
 REGISTER_NUMBERS = {name: number for number, name in REGISTER_NAMES.items()}
 SMI_PORT = 0xB2  # Where a handler of a software SMI finds its number
 BUFFER = 'buffer'  # As the value of a register that the processor saved: the address of the buffer
-MOST_TAKEN = 64  # Values that a handler read from the buffer, and that may be pointers
+# Values that a handler read from the buffer, and that may be pointers. More than that are not followed
+MOST_TAKEN = 4096
 
 # What a handler did outside of SMRAM: kind is 'read', 'write' or 'run' (a call of code), at address, with the size of
 # the access (0 for a call). place is the address of the instruction that did it, or BUFFER if the access is to the
@@ -402,6 +404,7 @@ class Smm(dxe.Dxe):
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
         self._span, self._data_range = (base, base + size + len(buffer)), (data, data + len(buffer))
         self._read_buffer = False  # Whether a read reached the bytes of the buffer, and not only its size
+        self._told_of_more = False  # Whether the log has been told that more values were read than are followed
         self._listening = self.machine.listen(self._on_step, self._on_access)
         made_before = dict(self.machine.made_up)
         try:
@@ -492,8 +495,8 @@ class Smm(dxe.Dxe):
                 self._read_buffer = True
             if kind == 'read' and size == self.machine.registers.size and start <= address < end:
                 value = self.machine.number(address)
-                if value >= PAGE and len(self._taken) < MOST_TAKEN:
-                    self._taken.append(value)
+                if value >= PAGE:
+                    self._take(value)
             self._note(kind, address, size, BUFFER)
         elif not self._is_smram(address):
             self._note(kind, address, size, self._here)
@@ -501,10 +504,23 @@ class Smm(dxe.Dxe):
     def _note(self, kind, address, size, place):
         self._seen[(kind, address, size, place)] += 1
 
+    def _take(self, value):
+        """Keeps a value that a handler read from the buffer, as a pointer that may be followed, in order"""
+        if len(self._taken) < MOST_TAKEN:
+            bisect.insort(self._taken, value)
+        elif not self._told_of_more:
+            self._told_of_more = True
+            self.machine.log('the handler read more than %d values from the buffer: the others are not followed'
+                             % MOST_TAKEN)
+
     def _from_buffer(self, address):
-        """Whether the address is in the buffer, or near a value that a handler read from it"""
+        """Whether the address is in the buffer, or near a value that a handler read from it. A pointer covers one
+        page, so only the largest value that is not above the address can cover it"""
         start, end = self._span
-        return start <= address < end or any(value <= address < value + PAGE for value in self._taken)
+        if start <= address < end:
+            return True
+        at = bisect.bisect_right(self._taken, address)
+        return at > 0 and address < self._taken[at - 1] + PAGE
 
     @staticmethod
     def _is_smram(address):

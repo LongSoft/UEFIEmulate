@@ -8,6 +8,7 @@ import trees
 from drivers import ONE, THREE, TWO, error
 from test_needed import AND, END, push
 from uefiemulate import machine, report, smm, tree
+from uefiemulate.machine import PAGE
 from uefiemulate.smm import Handler
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smm.h')) as header:
@@ -512,6 +513,28 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00\x01\x02\x03\x04\x05\x06\x07')
                 self.assertEqual(smi.ending[:2], ('returned', 0))
                 self.assertNotIn('The handler never read the buffer', report.smi_lines(smi, ONE, bits, True))
+
+    def test_a_pointer_among_many_in_the_buffer_is_followed(self):
+        """A pointer that is one of many values in the buffer covers its page like the first ones do"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    volatile size* pointers = buffer;
+    size i, last = 0;
+    (void)handle; (void)context; (void)bytes;
+    for (i = 0; i < 100; i++) last = pointers[i];
+    *(volatile u32*)last = 7;
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                width = 4 if bits == 32 else 8
+                targets = [0x6000000 + i * PAGE for i in range(100)]
+                buffer = b''.join(target.to_bytes(width, 'little') for target in targets)
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, buffer)
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertIn(smm.Access('write', targets[-1], 4, smm.BUFFER, 1), smi.outside)
 
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""
