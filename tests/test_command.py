@@ -626,11 +626,12 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
     def test_as_a_program(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(command.__file__)))
         path = self.file('module.efi', self.module('for (;;) {}'))
+        paths = os.pathsep.join(filter(None, (root, os.environ.get('PYTHONPATH'))))  # Keeps the path of the libraries
         found = subprocess.run([sys.executable, '-m', 'uefiemulate', 'pei', path], cwd=self.folder, text=True,
-                               capture_output=True, env=dict(os.environ, PYTHONPATH=root))
+                               capture_output=True, env=dict(os.environ, PYTHONPATH=paths))
         self.assertEqual((found.returncode, found.stderr), (2, ''))
         helped = subprocess.run([sys.executable, '-m', 'uefiemulate', '--help'], cwd=self.folder, text=True,
-                                capture_output=True, env=dict(os.environ, PYTHONPATH=root))
+                                capture_output=True, env=dict(os.environ, PYTHONPATH=paths))
         self.assertEqual(helped.returncode, 0)
 
 
