@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""The files of an image, also those in packed data, as UEFIExtract finds them"""
+import collections
+import os
+import subprocess
+import tempfile
+
+from uefiemulate import utef
+
+DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12)
+PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
+DEPEXES = {PEIM: PEI_DEPEX, DXE_DRIVER: DXE_DEPEX, SMM_DRIVER: SMM_DEPEX, COMBINED_SMM_DRIVER: SMM_DEPEX}
+SECONDS = 600  # A large image takes a few
+IMAGE, STREAM_DATA = 'bios.bin', 'bios.utef.data'
+
+# files are in the order of the image. problems are sentences about what UEFIExtract couldn't read. image is the
+# SHA-256 and the size of the whole image
+Tree = collections.namedtuple('Tree', 'files volumes problems image')
+Volume = collections.namedtuple('Volume', 'name files')
+
+
+class NoTree(ValueError):
+    """There is no tree of the image, and why"""
+
+
+class Section:
+    """`module` is its code, if it has some"""
+    def __init__(self, item, data, inside):
+        self.kind, self.sections = item.get('number'), [one for one in inside if isinstance(one, Section)]
+        self._data, self._at, self._header, self._body = data, item['at'], item['header'], item['body']
+        code = [one for one in inside if isinstance(one, bytes)]
+        self.module = None
+        if self.kind in CODE:
+            self.module = code[0] if code else self.body
+
+    @property
+    def header(self):
+        return bytes(self._data[self._at:self._at + self._header])
+
+    @property
+    def body(self):
+        start = self._at + self._header
+        return bytes(self._data[start:start + self._body])
+
+
+class File:
+    """`volume` is the number of its volume in the tree, and `reference` points to it in a stream"""
+    def __init__(self, item, sections, content, volume):
+        self.guid, self.name, self.kind = item.get('guid', ''), _printable(item.get('text', '')), item.get('number')
+        self.sections, self.volume, self.reference = sections, volume, utef.reference_to(item)
+        self.content = content
+        self.module = next((one.module for one in self._all(sections) if one.module is not None), None)
+
+    def _all(self, sections):
+        for one in sections:
+            yield one
+            yield from self._all(one.sections)
+
+    def bodies(self, kind):
+        """What the sections of a kind have, also those in packed ones"""
+        return [one.body for one in self._all(self.sections) if one.kind == kind]
+
+    @property
+    def raw(self):
+        return self.bodies(RAW)
+
+    @property
+    def depex(self):
+        """The dependency expression that its phase looks at, or None"""
+        return next(iter(self.bodies(DEPEXES.get(self.kind))), None)
+
+    @property
+    def title(self):
+        return '%s (%s)' % (self.guid, self.name) if self.name else self.guid
+
+
+def _printable(text):
+    return ''.join(letter if letter.isprintable() else utef.UNICODE_REPLACEMENT for letter in text)
+
+
+def read(content, data):
+    """The Tree in a stream of UTEF and its data file. Raises NoTree"""
+    try:
+        stream = utef.read(content, data)
+    except utef.Refused as error:
+        raise NoTree('this is no tree in UTEF that can be used: %s' % error) from None
+    problem = next((line for line in stream.lines if line['kind'] == 'problem'), None)
+    if problem:
+        raise NoTree('UEFIExtract has a problem: %s' % _printable(str(problem.get('text'))))
+    if stream.start['content'] != 'tree':
+        raise NoTree('this is no tree in UTEF, but %s' % _printable(stream.start['content']))
+    if data is None:
+        raise NoTree('the tree has no data file')
+    return _tree(stream, memoryview(data))
+
+
+def _tree(stream, data):
+    items = [line for line in stream.lines if line['kind'] == 'item']
+    inside = collections.defaultdict(list)
+    for item in items:
+        inside[item['path'].rpartition('.')[0]].append(item)
+
+    def content(item):
+        return bytes(data[item['at']:item['at'] + utef.size_of(item)])
+
+    def sections(path):
+        return [Section(one, data, [*sections(one['path']), *(content(i) for i in inside[one['path']]
+                                                              if i['type'] == 'executable-image')])
+                for one in inside[path] if one['type'] == 'section']
+
+    files, volumes, places, known = [], [], {}, collections.defaultdict(list)
+    for item in items:
+        path = item['path']
+        if item['type'] == 'volume':
+            places[path] = len(volumes)
+            volumes.append(Volume(item.get('guid', ''), []))
+        elif item['type'] == 'file' and path.rpartition('.')[0] in places:
+            volume = places[path.rpartition('.')[0]]
+            file = File(item, sections(path), content(item), volume)
+            volumes[volume].files.append(file)
+            same = file.module or file.content
+            if same not in known[file.guid]:
+                known[file.guid].append(same)
+                files.append(file)
+    return Tree(files, volumes, _problems(stream, items), stream.start['image'])
+
+
+def _problems(stream, items):
+    names = {item['path']: item for item in items if item['type'] == 'file'}
+    found = []
+
+    def place(path):
+        """The file that an item belongs to, or its path"""
+        above = path
+        while above:
+            if above in names and 'guid' in names[above]:
+                return names[above]['guid']
+            above = above.rpartition('.')[0]
+        return path
+    packed = [item for item in items if 'packing' in item and 'inner' not in item]
+    for item in packed:
+        found.append('data in %s is packed with %s, and could not be unpacked'
+                     % (place(item['path']), _printable(str(item['packing']))))
+    known = {(str(item['place']), item['type']) for item in packed}
+    for line in stream.lines:
+        if line['kind'] == 'message' and line.get('level') == 'error':
+            about = line.get('item')
+            if about is None:
+                found.append(_printable(str(line.get('text'))))
+            elif (str(about['place']), about['type']) not in known:
+                item, _ = utef.find(items, about)
+                found.append('%s: %s' % (place(item['path']), _printable(str(line.get('text')))))
+    return found
+
+
+def extract(image, program):
+    """The Tree of an image, by the program UEFIExtract. Raises NoTree"""
+    with tempfile.TemporaryDirectory(prefix='uefiemulate-') as folder:
+        with open(os.path.join(folder, IMAGE), 'wb') as f:
+            f.write(image)
+        try:
+            done = subprocess.run([os.path.abspath(program), IMAGE, 'utef', '--data', STREAM_DATA], cwd=folder,
+                                  capture_output=True, timeout=SECONDS, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise NoTree('%s needs more than %d seconds' % (program, SECONDS)) from None
+        except OSError as error:
+            raise NoTree('%s: %s' % (program, error.strerror)) from None
+        try:
+            with open(os.path.join(folder, STREAM_DATA), 'rb') as f:
+                data = f.read()
+        except OSError:
+            data = None
+    try:
+        return read(done.stdout, data)
+    except NoTree as error:
+        said = _printable(done.stderr.decode('utf-8', 'replace').strip().partition('\n')[0])
+        raise NoTree('%s: %s' % (program, error if done.stdout or not said else said)) from None

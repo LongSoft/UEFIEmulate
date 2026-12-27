@@ -25,9 +25,13 @@ python3 -m uefiemulate pei Module.efi
 python3 -m uefiemulate pei 11110000-0000-4000-8000-000000000000 --image bios.bin
 ```
 
-The module is a PE32 or TE file, or the GUID of a file in the image that isn't packed. The image is where the module
+The module is a PE32 or TE file, or the GUID of a file in the image. The image is where the module
 sees the flash, with its end at 4 GB. If a volume ends with a volume top file, the last such volume is the end, and
 what follows it is left out.
+
+A module in packed data needs UEFIExtract of UEFITool 0.42 or later, which finds all files of an image. The emulator
+runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or if it is in the path of programs.
+Data that UEFIExtract can't unpack is named on stderr, as the module may be in it.
 
 | Option | What it does |
 |---|---|
@@ -37,7 +41,9 @@ what follows it is left out.
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take |
 | `--log` | prints on stderr what happens on the way |
-| `--json` | prints the result as JSON |
+| `--uefiextract PROGRAM` | where UEFIExtract is |
+| `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it |
+| `--utef` | prints the result for programs, in UTEF, the exchange format of UEFITool. Its description is in UEFITool's `common/utef` |
 
 All numbers but the seconds are hexadecimal.
 

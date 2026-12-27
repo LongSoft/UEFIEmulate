@@ -1,16 +1,24 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """The command line: runs a module and prints what it did"""
 import argparse
-import json
+import collections
+import os
 import re
+import shutil
 import sys
 import uuid
 
-from uefiemulate import pei, volumes
+from uefiemulate import pei, report, tree, volumes
+from uefiemulate.report import ENDED_OTHERWISE, RETURNED, WRONG
 
-RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
 CODE_SECTIONS = (0x12, 0x10)  # TE and PE32
+PROGRAM, PROGRAM_VARIABLE = ('UEFIExtract', 'uefiextract'), 'UEFIEXTRACT'
+MOST_PROBLEMS = 5  # That are printed without --log
+
+# What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
+# about data of the image that nobody could read
+Found = collections.namedtuple('Found', 'module image line problems')
 
 DESCRIPTION = '''Runs one PEI module on an emulated processor, and prints how it ended and what it did.
 Exit code: 0 if it returned, 2 if it ended in another way, 1 for wrong arguments and files that can't be used.'''
@@ -75,7 +83,11 @@ def parser():
                      help='give the module this PPI, with functions that only return the status')
     one.add_argument('--seconds', type=seconds, default=60, help='for each call of the module, 60 if not given')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
-    one.add_argument('--json', action='store_true', help='print the result as JSON')
+    one.add_argument('--utef', action='store_true', help='print the result in the format UTEF, for programs')
+    one.add_argument('--uefiextract', metavar='PROGRAM', help='the program UEFIExtract, which finds modules in packed '
+                     'data. If not given, the variable UEFIEXTRACT or the path of programs says where it is')
+    one.add_argument('--tree', metavar='FILE', help='what UEFIExtract wrote about the image, instead of running it')
+    one.add_argument('--tree-data', metavar='FILE', help='the data file that belongs to it')
     return top
 
 
@@ -87,73 +99,87 @@ def read(path):
         raise Unusable('%s: %s' % (path, error.strerror)) from None
 
 
-def module_in(image, guid):
-    """The code of the first file with this GUID that has some"""
-    found = [at for volume in volumes.volumes(image) for at, name, _ in volumes.files(image, volume) if name == guid]
-    if not found:
-        raise Unusable("%s isn't in the image, or only in packed data" % guid)
-    contents = (volumes.section_content(image, at, kind) for at in found for kind in CODE_SECTIONS)
-    content = next(filter(None, contents), None)
-    if content is None:
-        raise Unusable('%s has no module, or only in packed data' % guid)
-    return content
+def unpacked_module(image, guid):
+    """(code, line) of the first file with this GUID that has some, without a look into packed data, or None"""
+    for volume in volumes.volumes(image):
+        for at, name, _ in volumes.files(image, volume):
+            content = next(filter(None, (volumes.section_content(image, at, kind) for kind in CODE_SECTIONS)), None)
+            if name == guid and content is not None:
+                start, size = volumes.content(image, at)
+                place = [{'at': at, 'size': start + size - at}]
+                return content, {'item': {'place': place, 'type': 'file', 'guid': guid}}
+    return None
 
 
-def as_json(result):
-    """The fields of the result, with names instead of places where they have several parts"""
-    fields = result._asdict()
-    fields['ending'] = result.ending._asdict()
-    fields['notifications'] = [dict(ppi=guid, **ending._asdict()) for guid, ending in result.notifications]
-    fields['hobs'] = [{'type': kind, 'content': content.hex()} for kind, content in result.hobs]
-    return json.dumps(fields, indent=2)
+def tree_of(image, a):
+    """The tree of an image, from files if the user gave some, or from UEFIExtract"""
+    if a.tree:
+        if not a.tree_data:
+            raise Unusable('--tree needs the data file too, with --tree-data')
+        found = tree.read(read(a.tree), read(a.tree_data))
+        if image and found.image != report.described(image):
+            raise Unusable('%s is about another image' % a.tree)
+        return found
+    program = a.uefiextract or os.environ.get(PROGRAM_VARIABLE) or next(filter(None, map(shutil.which, PROGRAM)), None)
+    if not program:
+        raise Unusable("%s isn't in the image without unpacking. UEFIExtract can unpack it: say where it is with "
+                       '--uefiextract' % a.module)
+    return tree.extract(image, program)
 
 
-def text_of(ending):
-    if ending.kind == 'returned':
-        return 'returned %Xh' % ending.value
-    return '%s at %Xh: %s' % (ending.kind, ending.address, ending.reason)
+def named(a):
+    """What the user named as the module"""
+    image = read(a.image) if a.image else b''
+    if not GUID.fullmatch(a.module):
+        return Found(read(a.module), image, {}, [])
+    if not image and not a.tree:
+        raise Unusable('a module can only be named by its GUID with --image')
+    guid = str(uuid.UUID(a.module)).upper()
+    found = None if a.tree else unpacked_module(image, guid)
+    if found:
+        return Found(found[0], image, found[1], [])
+    whole = tree_of(image, a)
+    image = image or read(a.tree_data)[:whole.image['size']]
+    files = [file for file in whole.files if file.guid == guid]
+    code = next((file for file in files if file.module is not None), None)
+    show(whole.problems, a.log)
+    if code is None:
+        raise Unusable('%s has no module' % guid if files else "%s isn't in the image" % guid)
+    return Found(code.module, image, {'item': code.reference, 'text': code.name}, whole.problems)
 
 
-def as_text(result):
-    lines = ['Ended: ' + text_of(result.ending)]
-    lines += ['Notification for %s: %s' % (guid, text_of(ending)) for guid, ending in result.notifications]
-    lines += ['Status code: %Xh of the type %Xh' % (value, kind) for kind, value in result.statuses]
-    lines += ['Port %Xh: %Xh' % one for one in result.ports]
-    lines += ['Boot mode: %Xh' % result.boot_mode]
-    lines += ['Installed: PPI ' + guid for guid in result.ppis]
-    lines += ['Left: HOB of the type %Xh with %s' % (kind, content.hex() or 'nothing') for kind, content in result.hobs]
-    lines += ['Used: service %s, %d times' % one for one in result.services.items()]
-    lines += ['Not found: PPI ' + guid for guid in result.missing]
-    lines += ['Made up: PPI ' + guid for guid in result.stand_ins]
-    lines += ['Made up: %s, used %d times' % one for one in result.made_up.items()]
-    if result.ignored_writes:
-        lines += ['Ignored: %d writes to flash' % result.ignored_writes]
-    return '\n'.join(lines)
+def show(problems, is_all):
+    for text in problems if is_all else problems[:MOST_PROBLEMS]:
+        print('uefiemulate: in the image: ' + text, file=sys.stderr)
+    if len(problems) > MOST_PROBLEMS and not is_all:
+        print('uefiemulate: %d more like this, --log shows them' % (len(problems) - MOST_PROBLEMS), file=sys.stderr)
 
 
 def run(arguments):
     a = parser().parse_args(arguments)
-    image = read(a.image) if a.image else b''
-    if GUID.fullmatch(a.module):
-        if not a.image:
-            raise Unusable('a module can only be named by its GUID with --image')
-        module = module_in(image, str(uuid.UUID(a.module)).upper())
-    else:
-        module = read(a.module)
+    try:
+        found = named(a)
+    except tree.NoTree as error:
+        raise Unusable(error) from None
     options = pei.Options(boot_mode=a.boot_mode, ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory),
                           stand_ins=dict(a.stand_in), seconds=a.seconds, address=a.at)
     try:
-        runner = pei.Pei(image, options, lambda line: print(line, file=sys.stderr) if a.log else None)
+        runner = pei.Pei(found.image, options, lambda line: print(line, file=sys.stderr) if a.log else None)
     except ValueError as error:
         raise Unusable(error) from None
     try:
-        result = runner.run(module)
+        result = runner.run(found.module)
     except ValueError as error:
         raise Unusable('%s: %s' % (a.module, error)) from None
     finally:
         runner.close()
-    print(as_json(result) if a.json else as_text(result))
-    return RETURNED if result.ending.kind == 'returned' else ENDED_OTHERWISE
+    code = RETURNED if result.ending.kind == 'returned' else ENDED_OTHERWISE
+    if a.utef:
+        described = report.described(found.image) if found.image else None
+        sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))
+    else:
+        print(report.as_text(result))
+    return code
 
 
 def main(arguments=None):
