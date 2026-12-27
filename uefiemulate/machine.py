@@ -229,8 +229,8 @@ class Machine:
         self.heap = Region(HEAP, HEAP_SIZE)
         self._end = 0  # When the time of the call is over
         self.uc = unicorn.Uc(unicorn.UC_ARCH_X86, self.registers.mode)
-        self.uc.mem_map(FUNCTIONS, FUNCTIONS_SIZE)
-        self.uc.mem_write(FUNCTIONS, RETURN * FUNCTIONS_SIZE)
+        self._mapped = FUNCTIONS  # The function area is mapped as far as the functions made are, and no further
+        self._map_functions(CONTINUE)
         self.uc.mem_map(STACK, STACK_SIZE)
         self.uc.mem_map(HEAP, HEAP_SIZE)
         self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_function, None, CONTINUE, FUNCTIONS + FUNCTIONS_SIZE - 1)
@@ -496,8 +496,17 @@ class Machine:
         address = CONTINUE + (1 + len(self._handlers)) * FUNCTION_SIZE
         if address >= FUNCTIONS + FUNCTIONS_SIZE:
             raise NoMemory(name)
+        self._map_functions(address + FUNCTION_SIZE)
         self._handlers[address] = (name, handler)
         return address
+
+    def _map_functions(self, end):
+        """Maps the pages of the function area up to this address, filled with returns. Other addresses in the area are
+        not memory, so a wild one faults"""
+        while self._mapped < end:
+            self.uc.mem_map(self._mapped, PAGE)
+            self.uc.mem_write(self._mapped, RETURN * PAGE)
+            self._mapped += PAGE
 
     def invoke(self, address, arguments, after):
         """For a handler to return: the module's function at this address runs first, and after(its value) gives the

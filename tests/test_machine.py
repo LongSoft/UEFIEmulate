@@ -9,7 +9,7 @@ import weakref
 
 import modules
 from uefiemulate import loader
-from uefiemulate.machine import RETURN, BadPointer, Machine, NoMemory
+from uefiemulate.machine import FUNCTIONS, RETURN, BadPointer, Machine, NoMemory
 
 FLASH, DEVICES = 0xFFF00000, 0xE0000000
 INSTRUCTIONS = '''
@@ -284,7 +284,7 @@ class Endings(MachineTest):
             for body, part in (('return *(volatile u32*)a;', 'read from nothing at 52340h'),
                                ('*(volatile u32*)a = 1; return 0;', 'write to nothing at 52340h'),
                                ('((void (*)(void))a)(); return 0;', 'jump to nothing at 52340h'),
-                               ('((void (*)(void))(a - 0x40000))(); return 0;', '12340h, where the emulator has no'),
+                               ('((void (*)(void))(a - 0x40000))(); return 0;', 'jump to nothing at 12340h'),
                                ('((void (*)(void))(a - 0x42330))(); return 0;', '10010h, where the emulator has no'),
                                ('__asm__ volatile("ud2"); return 0;', 'exception')):
                 with self.subTest(body=body, bits=bits):
@@ -605,6 +605,18 @@ class Functions(MachineTest):
             ending = machine.call(entry, machine.function('Twice', handler))
             self.assertEqual((ending.kind, ending.value), ('returned', 1000 * (31 + 1031) + 1031))
 
+
+class FunctionArea(unittest.TestCase):
+    def test_wild_address_in_the_function_area_faults(self):
+        """The function area is only as big as the functions made, so an address in it that no function is at faults"""
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                machine = Machine(bits, lambda line: None)
+                self.addCleanup(machine.close)
+                machine.function('one', lambda *_: 0)
+                self.assertEqual(machine.read(FUNCTIONS, 1), b'\xc3')  # Where a call returns to
+                with self.assertRaises(BadPointer):
+                    machine.read(0x30000, 1)
 
 if __name__ == '__main__':
     unittest.main()
