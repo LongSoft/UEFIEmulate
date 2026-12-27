@@ -77,7 +77,8 @@ did outside of SMRAM:
 
 - `Outside: write 4 bytes at 8000000h, from the buffer` is an access to the buffer, or through a pointer that the
   handler read from the buffer: a value of the size of a pointer and at least a page large, and the memory within a page
-  after it. What the caller of the SMI controls is listed as coming from the buffer.
+  after it. What the caller of the SMI controls is listed as coming from the buffer. A write into SMRAM is not listed,
+  even through a pointer that the caller gave in a register, as SMRAM is the handler's own memory.
 - `Outside: read 4 bytes at 8000000h, from code at 2000123h` is an access to memory outside of SMRAM and of the stack,
   made by the instruction at the place given. Functions of the emulator are not listed.
 - `Outside: runs code at 1000h, from the buffer` is a call of code outside of SMRAM.
@@ -110,9 +111,10 @@ among the other drivers of the image:
 3. No driver runs twice, each one gets 50 seconds, and not more than 80 are tried for one protocol.
 4. A protocol that nobody installs is in the output as "Depends on", and the module runs all the same.
 
-Many of them fail without their hardware. What they did until then stays, and the output says how each one ended. An
-empty list of "Depends on" means that all protocols were there, not that they work as on a board. Without a tree of the
-image, the output says "Depends on: unknown" instead.
+Many of them fail without their hardware. What they did until then stays, and the output says how each one ended, except
+for a needed driver that takes too long: the run starts again without it, and the output lists it as ending at the
+limit. An empty list of "Depends on" means that all protocols were there, not that they work as on a board. Without a
+tree of the image, the output says "Depends on: unknown" instead.
 
 ## What the result means
 
