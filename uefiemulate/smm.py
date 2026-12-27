@@ -434,6 +434,8 @@ class Smm(dxe.Dxe):
         """Calls them in turn. A number gets the context that was registered, and a GUID the buffer and its size"""
         ending = None
         for handle, one in found:
+            if handle not in self.handlers:
+                continue  # An earlier handler of this SMI removed it
             if is_number:
                 arguments = (handle, self._put_new(one.context), 0, 0)
             else:

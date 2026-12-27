@@ -610,6 +610,29 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00\x00')
                 self.assertEqual([(one.kind, one.place, one.times) for one in smi.outside], [('write', 'buffer', 4)])
 
+    def test_handler_that_an_earlier_one_removed_is_not_called(self):
+        """The first one removes the second while the SMI runs, and the second one is not called after that"""
+        more = '''
+static Smm* table;
+static void* second = 0;
+static size on_first(void* handle, const void* context, void* buffer, size* bytes)
+{
+    table->remove_handler(second);
+    return 1;
+}
+static size on_second(void* handle, const void* context, void* buffer, size* bytes) { return 0x77; }'''
+        body = '''
+    void* first = 0;
+    table = smm;
+    CHECK(smm->handler(on_first, &ONE, &first) == 0 && smm->handler(on_second, &ONE, &second) == 0);
+    return 0;'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(body, more, bits)
+                smi = runner.smi(ONE)
+                self.assertEqual(smi.ending[:2], ('returned', 1))
+                self.assertEqual(len(runner.handlers), 1)
+
     def test_listening_stops_after_the_call(self):
         more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
                ' { return 0; }'
