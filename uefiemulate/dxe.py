@@ -7,8 +7,8 @@ import time
 import uuid
 import zlib
 
-from uefiemulate import events, handles, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import KIND, MILLION, PAGE, Ending, NoMemory
+from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
+from uefiemulate.machine import KIND, PAGE, Ending, NoMemory
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, NOT_FOUND,
                                OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
@@ -18,14 +18,6 @@ IMAGE_KINDS = {10: (1, 2), 12: (5, 6)}  # What kinds of memory the code and the 
 DRIVER_KINDS = 3, 4
 LOW_MEMORY, LOW_MEMORY_SIZE = 0x60000, 0x40000  # Where the other processors of a real machine would start
 HANDLES_SIZE, HANDLE_SIZE = 0x100000, 16
-SCREEN, OLD_MEMORY, SHADOW_SIZE, MEGABYTE = 0xA0000, 0xC0000, 0x20000, 0x100000
-TIMER_PORTS, TIMER_HERTZ = (0x408, 0x508, 0x808, 0x1808), 3579545  # Of the power management, which is at one of them
-# The event timer has the length of its steps in femtoseconds at the top of its first register
-EVENT_TIMER, EVENT_TIMER_COUNT, EVENT_TIMER_HERTZ = 0xFED00000, 0xFED000F0, 14318180
-EVENT_TIMER_ABOUT = 69841279 << 32 | 0x8086A201
-REFRESH_PORT, REFRESH = 0x61, 0x10
-# What AMD's processors say of the clock in each of their states: a factor in the low byte and a divisor above it
-CLOCK_MSRS, CLOCK = range(0xC0010064, 0xC001006C), 1 << 63 | 0x0888  # 88h / 8 * 200 MHz, as in the machine
 RESERVED_KIND, FREE_KIND = 0, 7  # Of memory
 ANYWHERE, BELOW, AT = 0, 1, 2  # Where pages have to be
 CACHEABLE = 0xF  # In each way that there is
@@ -66,7 +58,8 @@ class Driver:
         return self.start <= address < self.end
 
 
-class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided.Provided, phase.Phase):
+class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided.Provided, hardware.Hardware,
+          phase.Phase):
     INTERFACE = 'protocol'
     REGISTERS = 0x80000000  # Some chipsets have those for PCI Express here
     PHASE = needed.DXE
@@ -164,37 +157,6 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             driver = self._load('', data, file)
         self._map_registers(taken)
         return driver
-
-    def _describe_hardware(self):
-        """What nearly every machine has: the end of the flash below 1 MB, timers that go on, and a clock"""
-        end = self.flash.image[-SHADOW_SIZE:]
-        self.refresh = 0
-        self.machine.map('memory for old programs', OLD_MEMORY, bytes(MEGABYTE - OLD_MEMORY - len(end)) + end)
-        self.machine.device('the old screen', SCREEN, OLD_MEMORY)
-        for port in TIMER_PORTS:
-            self._make_up_register('ports', port, 'timer at port %Xh' % port, self._timer(TIMER_HERTZ))
-        self._make_up_register('ports', REFRESH_PORT, 'refresh signal at port 61h', self._refresh)
-        for at, name, answer in ((EVENT_TIMER, 'what the event timer is', lambda: EVENT_TIMER_ABOUT),
-                                 (EVENT_TIMER_COUNT, 'event timer', self._timer(EVENT_TIMER_HERTZ))):
-            self._make_up_register('memory', at, name, answer)
-            self._make_up_register('memory', at + 4, name, lambda answer=answer: answer() >> 32)
-        for number in CLOCK_MSRS:
-            self._make_up_register('msrs', number, 'MSR %Xh' % number, lambda: CLOCK)
-
-    def _make_up_register(self, kind, number, name, answer):
-        """If the user gave it no value, answer() does"""
-        def look(written):
-            if written is None:
-                self.machine.make_up(name)
-                return answer()
-        getattr(self.machine, kind).setdefault(number, look)
-
-    def _timer(self, hertz):
-        return lambda: self.machine.look_at_clock() * hertz // MILLION
-
-    def _refresh(self):
-        self.refresh ^= REFRESH
-        return self.refresh
 
     def _load(self, name, data, file):
         """Puts a driver into memory"""

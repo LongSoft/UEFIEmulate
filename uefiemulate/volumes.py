@@ -10,7 +10,7 @@ FFS3 = '5473C07A-3DCB-4DCA-BD6F-1E9689E7349A'
 SIGNATURE, SIGNATURE_OFFSET = b'_FVH', 0x28
 MIN_VOLUME_HEADER = 0x48
 FILE_SYSTEM, VOLUME_SIZE, VOLUME_ATTRIBUTES, HEADER_SIZE, EXTENDED_HEADER = 0x10, 0x20, 0x2C, 0x30, 0x34
-REVISION = 0x37
+REVISION, BLOCK_MAP = 0x37, 0x38
 ERASED_TO_ONES = 0x800  # An attribute of volumes
 NAME_SIZE = 16  # In front of the size of an extended header
 
@@ -44,6 +44,20 @@ def volume_size(image, start):
     if header_size < MIN_VOLUME_HEADER or not header_size <= size <= len(image) - start:
         return 0
     return 0 if sum(struct.unpack_from('<%dH' % (header_size // 2), image, start)) & 0xFFFF else size
+
+
+def attributes(volume):
+    """The four bytes in its header"""
+    return volume[VOLUME_ATTRIBUTES:VOLUME_ATTRIBUTES + 4]
+
+
+def blocks(volume):
+    """The (count, size) of blocks that follow each other, as its header lists them"""
+    for at in range(BLOCK_MAP, _number(volume, HEADER_SIZE, 2) - 7, 8):
+        count, size = _number(volume, at, 4), _number(volume, at + 4, 4)
+        if not count or not size:
+            return
+        yield count, size
 
 
 def volumes(image):

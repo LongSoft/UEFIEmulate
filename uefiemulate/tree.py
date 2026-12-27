@@ -16,7 +16,8 @@ IMAGE, STREAM_DATA = 'bios.bin', 'bios.utef.data'
 # files are in the order of the image. problems are sentences about what UEFIExtract couldn't read. image is the
 # SHA-256 and the size of the whole image
 Tree = collections.namedtuple('Tree', 'files volumes problems image')
-Volume = collections.namedtuple('Volume', 'name files')
+# `at` is its place in the image, or None in packed data
+Volume = collections.namedtuple('Volume', 'name files content at')
 
 
 class NoTree(ValueError):
@@ -117,7 +118,8 @@ def _tree(stream, data):
         path = item['path']
         if item['type'] == 'volume':
             places[path] = len(volumes)
-            volumes.append(Volume(item.get('guid', ''), []))
+            place = item['place'][0]['at'] if len(item['place']) == 1 else None
+            volumes.append(Volume(item.get('guid', ''), [], content(item), place))
         elif item['type'] == 'file' and path.rpartition('.')[0] in places:
             volume = places[path.rpartition('.')[0]]
             file = File(item, sections(path), content(item), volume)

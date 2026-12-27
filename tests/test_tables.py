@@ -300,6 +300,8 @@ static u8 one(u16 port) { u8 a; __asm__ volatile("inb %%dx, %%al" : "=a"(a) : "d
         read = '''
 static u32 in(u16 port) { u32 a; __asm__ volatile("inl %%dx, %%eax" : "=a"(a) : "d"(port)); return a; }
 static u32 ticks(void) { u32 a, d; __asm__ volatile("rdtsc" : "=a"(a), "=d"(d)); return a; }
+static u8 look(u16 port) { u8 a; __asm__ volatile("inb %%dx, %%al" : "=a"(a) : "d"(port)); return a; }
+static void out(u16 port, u8 value) { __asm__ volatile("outb %%al, %%dx" : : "a"(value), "d"(port)); }
 static int is_near(u32 value, u32 wanted) { return value > wanted - wanted / 20 && value < wanted + wanted / 20; }'''
         self.check('''
     volatile u32* timer = (volatile u32*)(size)0xFED00000;
@@ -309,7 +311,33 @@ static int is_near(u32 value, u32 wanted) { return value > wanted - wanted / 20 
     CHECK(is_near(ticks() - one, 340000000));
     CHECK(is_near(in(0x408) - two, 357954));
     CHECK(is_near(timer[0xF0 / 4] - three, 1431818));
+    for (int i = 0; i < 2; i++) {
+        out(0x61, look(0x61) & ~1);
+        out(0x43, 0xB0);
+        out(0x42, 59659 & 0xFF);
+        out(0x42, 59659 >> 8);
+        out(0x61, look(0x61) | 1);
+        CHECK(!(look(0x61) & 0x20) && look(0x61) & 1);
+        one = ticks();
+        while (!(look(0x61) & 0x20))
+            ;
+        CHECK(is_near(ticks() - one, 170000000));
+    }
+    out(0x43, 0x80);
+    two = look(0x42);
+    two |= look(0x42) << 8;
+    boot->stall(10000);
+    out(0x43, 0x80);
+    three = look(0x42);
+    three |= look(0x42) << 8;
+    CHECK(is_near((two - three) & 0xFFFF, 11932 + 341));
     return 0;''', read)
+
+    def test_serial_ports(self):
+        """They always have room for the next letter"""
+        read = 'static u8 in(u16 port) { u8 a; __asm__ volatile("inb %%dx, %%al" : "=a"(a) : "d"(port)); return a; }'
+        for result in self.check('CHECK(in(0x3FD) == 0x60 && in(0x2FD) == 0x60); return 0;', read):
+            self.assertEqual(list(result.made_up), ['port 3FDh', 'port 2FDh'])
 
     def test_clock_of_the_processor(self):
         """Drivers for AMD's processors divide by a part of this register"""
@@ -388,6 +416,40 @@ static __attribute__((noinline)) void leave(System* system, void* self) { system
     data = small;
     bytes = 2;
     CHECK(volume->section(volume, &ONE, 0x19, 0, (void**)&data, &bytes, &status) == 4 && bytes == 4 && small[1] == 'i');
+    return 0;''')
+
+    def test_blocks(self):
+        """Each volume can be read by its blocks and in memory, where a packed one gets a place of its own"""
+        self.run_in_image('''
+    static const Guid BLOCKS = { 0x8F644FA9, 0xE850, 0x4DB1, { 0x9C, 0xE2, 0x0B, 0x44, 0x69, 0x8E, 0x8D, 0xA4 } };
+    struct Blocks {
+        size (*attributes)(struct Blocks*, u32*);
+        void* set_attributes;
+        size (*address)(struct Blocks*, u64*);
+        size (*block)(struct Blocks*, u64 number, size* bytes, size* count);
+        size (*read)(struct Blocks*, u64 number, size offset, size* bytes, void* buffer);
+        void *write, *erase, *parent;
+    } *it = 0;
+    void** handles = 0;
+    size count = 0;
+    CHECK(boot->handle_buffer(BY_PROTOCOL, &BLOCKS, 0, &count, &handles) == 0 && count == 2);
+    for (size i = 0; i < 2; i++) {
+        u64 address = 0, again = 0;
+        u32 marks = 0;
+        u8 buffer[0x20];
+        size bytes = 0, left = 0, total = i ? 2 : 0x10;
+        CHECK(boot->get(handles[i], &BLOCKS, (void**)&it) == 0 && it->address(it, &address) == 0);
+        const u8* start = (const u8*)(size)address;
+        CHECK((address == 0xFFFF0000) == !i && *(const u32*)(start + 0x28) == 0x4856465F);
+        CHECK(it->address(it, &again) == 0 && again == address && it->address(it, 0) == ERROR(INVALID));
+        CHECK(it->attributes(it, &marks) == 0 && marks == 0x4FEFF);
+        CHECK(it->block(it, 1, &bytes, &left) == 0 && bytes == 0x1000 && left == total - 1);
+        CHECK(it->block(it, total, &bytes, &left) == ERROR(INVALID));
+        bytes = 0x20;
+        CHECK(it->read(it, 0, 0x20, &bytes, buffer) == 0 && bytes == 0x20 && same(buffer, start + 0x20, 0x20));
+        CHECK(it->read(it, 1, 0xFF0, &bytes, buffer) == ERROR(4) && bytes == 0x10);
+        CHECK(it->read(it, total, 0, &bytes, buffer) == ERROR(INVALID));
+    }
     return 0;''')
 
     def test_copy(self):

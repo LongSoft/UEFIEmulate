@@ -5,10 +5,10 @@ import struct
 import uuid
 
 from uefiemulate import volumes
-from uefiemulate.phase import INVALID_PARAMETER, NOT_FOUND, SUCCESS, UNSUPPORTED, Service
+from uefiemulate.phase import BAD_BUFFER_SIZE, INVALID_PARAMETER, NOT_FOUND, SUCCESS, UNSUPPORTED, Service
 
 LOADED_IMAGE, DEVICE_PATH = '5B1B31A1-9562-11D2-8E3F-00A0C969723B', '09576E91-6D3F-11D2-8E39-00A0C969723B'
-VOLUME = '220E73B6-6BDB-4413-8405-B974B108619A'
+VOLUME, BLOCKS = '220E73B6-6BDB-4413-8405-B974B108619A', '8F644FA9-E850-4DB1-9CE2-0B44698E8DA4'
 PROCESSOR_IO, STATUS_CODES = 'AD61F191-AE5F-4C0E-B9FA-E869D288C64F', 'D2B2B828-0826-48A7-B3DF-983C006024F0'
 SMM_BASE = 'F4CCBFB7-F6E0-47FD-9DD4-10A8F150C191'
 
@@ -50,17 +50,20 @@ def path_to(node, guid):
 class Provided:
     """The part of a phase that has these protocols"""
     def _start_volumes(self):
-        """Installs the protocol of each volume. `volume_handles` are in the order of the tree"""
+        """Installs the protocols of each volume. `volume_handles` are in the order of the tree"""
         self.volumes, self.volume_handles = {}, []  # {address of the interface: Volume}
         if not self.tree or not self.tree.volumes:
             return
-        interface = self._table(VOLUME_SERVICES)
-        content = self.machine.read(interface, len(VOLUME_SERVICES) * self.machine.registers.size)
+        self.volume_places = {}  # {address of an interface: where the volume is in memory}
+        content, blocks = (self.machine.read(self._table(services), len(services) * self.machine.registers.size)
+                           for services in (VOLUME_SERVICES, BLOCK_SERVICES))
         for volume in self.tree.volumes:
             handle, address = self._new_handle(), self._put_new(content)
-            self.volumes[address] = volume
+            by_block = self._put_new(blocks)
+            self.volumes[address] = self.volumes[by_block] = volume
             self.volume_handles.append(handle)
             self.handles.add(handle, VOLUME, address, None)
+            self.handles.add(handle, BLOCKS, by_block, None)
             self.handles.add(handle, DEVICE_PATH, self._put_new(path_to(VOLUME_NODE, volume.name)), None)
 
     def _provide(self, guid):
@@ -114,6 +117,55 @@ class Provided:
     def _volume_attributes(self, _volume, result):
         self.machine.put(result, READABLE, 8)
         return SUCCESS
+
+    def _volume_block_attributes(self, volume, result):
+        if volume not in self.volumes or not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.write(result, volumes.attributes(self.volumes[volume].content))
+        return SUCCESS
+
+    def _volume_address(self, volume, result):
+        """A packed volume gets its place in memory when somebody asks for it"""
+        if volume not in self.volumes or not result:
+            return self._error(INVALID_PARAMETER)
+        found = self.volumes[volume]
+        address = self.volume_places.get(volume)
+        if address is None and found.at is not None:
+            address = self.flash.address_of(found.at, len(found.content))
+        if address is None:
+            address = self.machine.allocate(len(found.content))
+            self.machine.write(address, found.content)
+        self.volume_places[volume] = address
+        self.machine.put(result, address, 8)
+        return SUCCESS
+
+    def _volume_block(self, volume, number):
+        """The (place in the volume, size, how many from here on have this size) of a block, or None"""
+        start = 0
+        for count, size in volumes.blocks(self.volumes[volume].content) if volume in self.volumes else ():
+            if number < count:
+                return start + number * size, size, count - number
+            number, start = number - count, start + count * size
+        return None
+
+    def _volume_block_size(self, volume, number, size, count):
+        found = self._volume_block(volume, number)
+        if not found or not size or not count:
+            return self._error(INVALID_PARAMETER)
+        self.machine.put(size, found[1])
+        self.machine.put(count, found[2])
+        return SUCCESS
+
+    def _read_volume(self, volume, number, offset, size, buffer):
+        """Not more than up to the end of the block"""
+        found = self._volume_block(volume, number)
+        if not found or not size or not buffer or offset > found[1]:
+            return self._error(INVALID_PARAMETER)
+        place, wanted = found[0] + offset, self.machine.number(size)
+        data = self.volumes[volume].content[place:place + min(wanted, found[1] - offset)]
+        self.machine.write(buffer, data)
+        self.machine.put(size, len(data))
+        return SUCCESS if len(data) == wanted else self._error(BAD_BUFFER_SIZE)
 
     def _find_file(self, volume, guid):
         """The File, or None"""
@@ -186,6 +238,11 @@ PROCESSOR_SERVICES = (
 SMM_BASE_SERVICES = (Service('InSmm', 'nn', Provided._is_in_smm),
                      Service('GetSmstLocation', 'nn', Provided._get_smm_table))
 STATUS_CODE_SERVICES = (Service('ReportStatusCode', '444nn', Provided._report),)
+BLOCK_SERVICES = (
+    Service('GetBlockAttributes', 'nn', Provided._volume_block_attributes), Service('SetBlockAttributes'),
+    Service('GetPhysicalAddress', 'nn', Provided._volume_address),
+    Service('GetBlockSize', 'n8nn', Provided._volume_block_size), Service('ReadBlock', 'n8nnn', Provided._read_volume),
+    Service('WriteBlock'), Service('EraseBlocks'), Service('BlockParentHandle', make=lambda _: 0))
 VOLUME_SERVICES = (
     Service('GetVolumeAttributes', 'nn', Provided._volume_attributes), Service('SetVolumeAttributes'),
     Service('ReadFile', 'nnnnnnn', Provided._read_file), Service('ReadSection', 'nn1nnnn', Provided._read_section),

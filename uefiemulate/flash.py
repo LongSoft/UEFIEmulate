@@ -28,6 +28,7 @@ class Flash:
         size = min(end, MAX_SIZE)
         self.image = image[end - size // PAGE * PAGE:end]
         self.base = FOUR_GB - len(self.image)
+        self._start = end - len(self.image)  # Its place in the image
         self.volumes = [v for v in volumes.volumes(self.image) if self._is_visible(v)]
         # The PEI core knows them in this order: the one that it starts from, and then the others
         self.order = sorted(self.volumes, key=lambda v: not self._starts_the_processor(v))
@@ -58,6 +59,12 @@ class Flash:
     def offset(self, address):
         """The place in the image, or None"""
         return address - self.base if self.base <= address < FOUR_GB else None
+
+    def address_of(self, at, size):
+        """Where a part of the image is for the processor, or None"""
+        address = self.base + at - self._start
+        is_there = self.base <= address and address + size <= FOUR_GB
+        return address if is_there and not (address < REGISTERS_END and address + size > REGISTERS) else None
 
     def holds(self, address, data):
         """Whether these bytes are at the address"""

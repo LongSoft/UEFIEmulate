@@ -8,7 +8,8 @@ from uefiemulate import loader
 from uefiemulate.flash import FOUR_GB, Flash
 from uefiemulate.machine import PAGE, Machine, with_patience
 
-SUCCESS, INVALID_PARAMETER, UNSUPPORTED, BUFFER_TOO_SMALL, NOT_READY, OUT_OF_RESOURCES = 0, 2, 3, 5, 6, 9
+SUCCESS, INVALID_PARAMETER, UNSUPPORTED, BAD_BUFFER_SIZE, BUFFER_TOO_SMALL = 0, 2, 3, 4, 5
+NOT_READY, OUT_OF_RESOURCES = 6, 9
 DAMAGED, NOT_FOUND, ACCESS_DENIED, ALREADY_STARTED, SECURITY_VIOLATION = 10, 14, 15, 20, 26
 POST_CODES = 0x80  # The port
 # A module whose assertion failed shows up to so many codes again and again. They count if each one stands there for a
