@@ -573,7 +573,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         self.assertIn('(not found)', out)
 
     def test_smi_with_utef(self):
-        """The stream has no place yet for the calls of handlers"""
+        """The stream does not write the calls of handlers yet"""
         more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
                ' { return 0; }'
         path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more))

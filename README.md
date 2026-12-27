@@ -84,8 +84,8 @@ did outside of SMRAM:
 - `The handler never read the buffer` is printed when a buffer was given, and no handler read from it.
 
 Calls are listed only while a handler runs. The exit code follows the rule above, with 2 for a handler that returns an
-error and 1 when no handler is registered for the number or GUID. `--utef` has no place yet for these calls, so it can't
-be given with `--smi`.
+error and 1 when no handler is registered for the number or GUID. `--utef` does not write these calls yet, although its
+schema has a place for them, so it can't be given with `--smi`.
 
 All numbers but the seconds are hexadecimal.
 

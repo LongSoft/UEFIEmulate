@@ -268,7 +268,7 @@ def run(arguments):
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')
     if smi is not None and a.utef:
-        raise Unusable('--utef has no place yet for the calls of handlers: leave out --utef, or leave out --smi')
+        raise Unusable('--utef does not write the calls of handlers yet: leave out --utef, or leave out --smi')
     buffer = read(buffer_file) if buffer_file else b''
     try:
         found = named(a)
