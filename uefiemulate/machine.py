@@ -25,6 +25,7 @@ END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to,
 RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
 # The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED. The engine gives the values of
 # the second two
+MOST_PLACES = 4096  # Of one module's code, the places that get a hook: each hook is checked for every block translated
 MOVING = re.compile(rb'(?=[\x66\x48-\x4F]{0,2}\x0F(?:(\x31|\x01\xF9)|\xC7[\xF0-\xFF]))', re.DOTALL)
 RDTSCP_LENGTH = 2  # Of what MOVING finds for it behind 0Fh
 MILLION = 1000000
@@ -360,16 +361,19 @@ class Machine:
         """Finds the instructions for MSRs, the time and random numbers in this code, as the engine has no other way to
         know what they are used for, and the jumps of loops that look endless"""
         content = self.read(address, size)
-        for moving in MOVING.finditer(content):
-            at, handler = address + moving.start(), self._on_time if moving.group(1) else self._on_chance
-            self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, len(moving.group(1) or b''), at, at)
-        for at in _idle_loops(content):
-            self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_jump, content[at], address + at, address + at)
+        hooks = [(address + moving.start(), self._on_time if moving.group(1) else self._on_chance,
+                  len(moving.group(1) or b'')) for moving in MOVING.finditer(content)]
+        hooks += [(address + at, self._on_jump, content[at]) for at in _idle_loops(content)]
         for code, handler in ((RDMSR, self._on_rdmsr), (WRMSR, self._on_wrmsr)):
             at = content.find(code)
             while at >= 0:
-                self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, None, address + at, address + at)
+                hooks.append((address + at, handler, None))
                 at = content.find(code, at + 1)
+        if len(hooks) > MOST_PLACES:
+            raise ValueError('it has %d places in its code that would each get a hook, more than the %d '
+                             'the engine takes' % (len(hooks), MOST_PLACES))
+        for at, handler, data in hooks:
+            self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, at, at)
 
     def _get(self, values, number, name, size=8):
         self._changes += 1

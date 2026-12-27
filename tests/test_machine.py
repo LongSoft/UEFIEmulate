@@ -606,6 +606,15 @@ class Functions(MachineTest):
             self.assertEqual((ending.kind, ending.value), ('returned', 1000 * (31 + 1031) + 1031))
 
 
+class Places(unittest.TestCase):
+    def test_module_with_too_many_places_to_hook_is_refused(self):
+        """Each place of a module that gets a hook costs the engine a hook of its own, so the count is bounded"""
+        machine = Machine(32, lambda line: None)
+        self.addCleanup(machine.close)
+        machine.map('module', 0x2000000, b'\x0f\x32' * 70000)
+        with self.assertRaises(ValueError):
+            machine.watch(0x2000000, 140000)
+
 class FunctionArea(unittest.TestCase):
     def test_wild_address_in_the_function_area_faults(self):
         """The function area is only as big as the functions made, so an address in it that no function is at faults"""
