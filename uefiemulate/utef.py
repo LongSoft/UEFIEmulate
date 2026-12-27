@@ -145,7 +145,10 @@ def _check_items(start, lines):
     for line in lines:
         if line['kind'] == 'message' and 'item' in line:
             about = _field(line, 'item', dict)
-            if (_place(about), _field(about, 'type', str), about.get('guid')) not in known:
+            guid = about.get('guid')
+            if guid is not None and not (type(guid) is str and GUID.fullmatch(guid)):
+                raise Refused('a message names its item by a GUID that is no GUID')
+            if (_place(about), _field(about, 'type', str), guid) not in known:
                 raise Refused('a message is about an item that is not there')
 
 
