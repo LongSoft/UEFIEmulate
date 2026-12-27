@@ -54,7 +54,7 @@ MOST_TAKEN = 64  # Values that a handler read from the buffer, and that may be p
 # buffer or through a pointer that came from it. times is how often the same access was made
 Access = collections.namedtuple('Access', 'kind address size place times')
 # How the handler ended, what the buffer holds after the call, and the Accesses
-Smi = collections.namedtuple('Smi', 'ending buffer outside')
+Smi = collections.namedtuple('Smi', 'ending buffer outside made_up')  # made_up: what the call made up, and how often
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -401,6 +401,7 @@ class Smm(dxe.Dxe):
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
         self._span = base, base + size + len(buffer)
         self._listening = self.machine.listen(self._on_step, self._on_access)
+        made_before = dict(self.machine.made_up)
         try:
             with self._each_call(), self._in_smm():
                 try:
@@ -417,7 +418,9 @@ class Smm(dxe.Dxe):
                 else:
                     self.machine.ports[SMI_PORT] = port
         outside = [Access(*key, times) for key, times in self._seen.items()]
-        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside)
+        made = {name: times - made_before.get(name, 0) for name, times in self.machine.made_up.items()
+                if times > made_before.get(name, 0)}
+        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made)
 
     def _handlers_for(self, which):
         """(handle, Handler) of the handlers for a software SMI with this number, or for this GUID"""

@@ -595,6 +595,22 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                     with self.assertRaises(ValueError):
                         runner.smi(0x42)
 
+    def test_made_up_by_the_handler(self):
+        """What a handler makes up is listed for its call, as the handler is the module's own code"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) {
+    u32 value = 0;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    if (table->ports.read(&table->memory, 1, 0x1234, 1, &value) != 0) return 1;
+    return 0x55;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42)
+                self.assertEqual(smi.ending[:2], ('returned', 0x55))
+                self.assertTrue(any('1234' in name for name in smi.made_up), smi.made_up)
+
     def test_buffer_as_the_address_in_a_register(self):
         more = '''
 static Smm* table;
