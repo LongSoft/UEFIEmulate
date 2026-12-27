@@ -152,6 +152,15 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         finally:
             self._checking = checking
 
+    def _unmet(self, file):
+        """What the module needs that is not there. The core checks this before any code runs, so the protocols that
+        are asked for are the module's own"""
+        checking, self._checking = self._checking, True
+        try:
+            return super()._unmet(file)
+        finally:
+            self._checking = checking
+
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
         found = [one for one in self.handles.of(guid) if one.owner and one.owner.is_main]
@@ -229,15 +238,19 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         runs now is taken"""
         stack = self.machine.stack
         if self._asking or self.machine.is_device(stack):
-            return self.running[-1]
+            return self._now()
         self._asking = True
         try:
             address = self.machine.number(stack)
         except BadPointer:
-            return self.running[-1]
+            return self._now()
         finally:
             self._asking = False
-        return next((driver for driver in self.drivers if driver.holds(address)), self.running[-1])
+        return next((driver for driver in self.drivers if driver.holds(address)), self._now())
+
+    def _now(self):
+        """The driver that runs now, or the module while no driver runs, as when its dependencies are checked"""
+        return self.running[-1] if self.running else self.main
 
     def _is_main(self):
         if self._checking is not None:
@@ -247,7 +260,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _is_main_at(self, address):
         """Whether the code at this address is the module's own. Where a port is written, the stack says nothing about
         who runs, so the place of the instruction tells"""
-        return next((driver for driver in self.drivers if driver.holds(address)), self.running[-1]).is_main
+        return next((driver for driver in self.drivers if driver.holds(address)), self._now()).is_main
 
     def _is_own(self, address):
         if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:

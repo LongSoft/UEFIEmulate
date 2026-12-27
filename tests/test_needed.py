@@ -160,6 +160,18 @@ class Needed(drivers.Drivers):
         for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', None), alone=True):
             self.assertEqual((result.drivers, result.unmet, result.ending.kind), ([], [ONE], 'returned'))
 
+    def test_alone_with_what_the_emulator_gives(self):
+        """Under --alone the dependencies are asked for before any driver runs: no crash, and what the emulator gives or
+        a stand-in gives is there, and is the module's own"""
+        timer = '26BACCB3-6F42-11D4-BCE7-0080C73C8881'
+        for result in self.run_with('return 0;', push(timer), alone=True):
+            self.assertEqual((result.unmet, result.ending.kind), ([], 'returned'))
+        for result in self.run_with('return 0;', push(ONE), alone=True, stand_ins={ONE: 0}):
+            self.assertEqual((result.unmet, result.stand_ins, result.stand_ins_before), ([], [ONE], []))
+        for result in self.run_with('return 0;', push(ONE), (TWO, 'return 0;', None), alone=True, stand_ins={ONE: 0},
+                                    first=[TWO]):
+            self.assertEqual((result.unmet, result.stand_ins, result.stand_ins_before), ([], [ONE], []))
+
     def test_first(self):
         """Also with what it depends on itself, and only once"""
         for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', push(TWO)),
