@@ -5,7 +5,7 @@ import dataclasses
 import struct
 import uuid
 
-from uefiemulate import loader, phase, volumes
+from uefiemulate import hobs, loader, phase, volumes
 from uefiemulate.flash import Flash  # noqa: F401, as programs that use this module look for it here
 from uefiemulate.machine import PAGE, Ending, NoMemory
 from uefiemulate.phase import (ALREADY_STARTED, DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES,
@@ -16,12 +16,7 @@ LAST, CALLBACK = 0x80000000, 0x20  # Flags of a descriptor. Without the second o
 INTERRUPTS = 256
 MOST_NOTIFICATIONS = 1000  # Nobody has so many, unless each one asks for the next
 
-# The list of HOBs. Its first one says where memory is
 HOBS_SIZE = 0x10000
-HOB_HEADER, HANDOFF = struct.Struct('<2HI'), struct.Struct('<2HI2I5Q')
-HOB_ALIGNMENT, HANDOFF_KIND, END_KIND, HANDOFF_REVISION = 8, 1, 0xFFFF, 9
-BOOT_MODE_OFFSET, FREE_END_OFFSET, HOB_END_OFFSET = 12, 40, 48
-
 FILE_HEADER, SECTION_HEADER, PEIM, PE32, TE = 24, 4, 6, 0x10, 0x12
 # Attributes in the information about a file, above the power of 2 of its alignment
 FIXED_FILE, MAPPED_FILE = 0x100, 0x200
@@ -74,7 +69,7 @@ class Pei(phase.Phase):
         installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.stand_ins, self.missing,
                       dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode, installed,
-                      self._left_hobs())
+                      self.hobs.contents())
 
     def _start(self, module, data, file):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""
@@ -142,12 +137,7 @@ class Pei(phase.Phase):
         # The PEI core always has these two, one for each file system
         for system in (volumes.FFS2, volumes.FFS3):
             self._make_ppi(system, self._table(VOLUME_SERVICES, end=VOLUME_PPI_END))
-        self.hobs = machine.allocate(HOBS_SIZE)
-        self.hobs_end = self.hobs + HANDOFF.size
-        end = self.hobs + HOBS_SIZE
-        machine.write(self.hobs, HANDOFF.pack(HANDOFF_KIND, HANDOFF.size, 0, HANDOFF_REVISION, self.boot_mode, end,
-                                              self.hobs, end, self.hobs_end + HOB_HEADER.size, self.hobs_end))
-        machine.write(self.hobs_end, HOB_HEADER.pack(END_KIND, HOB_HEADER.size, 0))
+        self.hobs = hobs.Hobs(machine, HOBS_SIZE, self.boot_mode)
 
     # PPIs and notifications
 
@@ -275,36 +265,19 @@ class Pei(phase.Phase):
     def _set_boot_mode(self, _, mode):
         self.lines.append('the boot mode becomes %Xh' % mode)
         self.boot_mode = mode
-        self.machine.put(self.hobs + BOOT_MODE_OFFSET, mode, 4)
+        self.hobs.set_boot_mode(mode)
 
     def _get_hobs(self, _, result):
-        self.machine.put(result, self.hobs)
+        self.machine.put(result, self.hobs.start)
 
     def _create_hob(self, _, kind, size, result):
-        size = -(-size // HOB_ALIGNMENT) * HOB_ALIGNMENT
-        address, end = self.hobs_end, self.hobs_end + size
-        if size < HOB_HEADER.size or size > 0xFFFF:
+        if not hobs.HOB_HEADER.size <= hobs.whole(size) <= hobs.LARGEST:
             return self._error(INVALID_PARAMETER)
-        if end + HOB_HEADER.size > self.hobs + HOBS_SIZE:
+        address = self.hobs.new(kind, size)
+        if address is None:
             return self._error(OUT_OF_RESOURCES)
-        self.machine.write(address, HOB_HEADER.pack(kind, size, 0))
-        self.machine.write(end, HOB_HEADER.pack(END_KIND, HOB_HEADER.size, 0))
-        self.machine.put(self.hobs + FREE_END_OFFSET, end + HOB_HEADER.size, 8)
-        self.machine.put(self.hobs + HOB_END_OFFSET, end, 8)
-        self.hobs_end = end
         self.machine.put(result, address)
         return SUCCESS
-
-    def _left_hobs(self):
-        """[(type, content)] of the HOBs that the module made, up to one whose size it damaged"""
-        found, at = [], self.hobs + HANDOFF.size
-        while at < self.hobs_end:
-            kind, size, _ = HOB_HEADER.unpack(self.machine.read(at, HOB_HEADER.size))
-            if size < HOB_HEADER.size or at + size > self.hobs_end:
-                break
-            found.append((kind, self.machine.read(at + HOB_HEADER.size, size - HOB_HEADER.size)))
-            at += size
-        return found
 
     def _allocate(self, size, result, result_size):
         try:

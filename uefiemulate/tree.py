@@ -48,7 +48,7 @@ class File:
     def __init__(self, item, sections, content, volume):
         self.guid, self.name, self.kind = item.get('guid', ''), _printable(item.get('text', '')), item.get('number')
         self.sections, self.volume, self.reference = sections, volume, utef.reference_to(item)
-        self.content = content
+        self.content, self._header = content, item['header']
         self.module = next((one.module for one in self._all(sections) if one.module is not None), None)
 
     def _all(self, sections):
@@ -59,6 +59,10 @@ class File:
     def bodies(self, kind):
         """What the sections of a kind have, also those in packed ones"""
         return [one.body for one in self._all(self.sections) if one.kind == kind]
+
+    @property
+    def body(self):
+        return self.content[self._header:]
 
     @property
     def raw(self):

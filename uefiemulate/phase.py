@@ -9,7 +9,7 @@ from uefiemulate.flash import FOUR_GB, Flash
 from uefiemulate.machine import PAGE, Machine, with_patience
 
 SUCCESS, INVALID_PARAMETER, UNSUPPORTED, BUFFER_TOO_SMALL, NOT_READY, OUT_OF_RESOURCES = 0, 2, 3, 5, 6, 9
-DAMAGED, NOT_FOUND, ACCESS_DENIED, ALREADY_STARTED = 10, 14, 15, 20
+DAMAGED, NOT_FOUND, ACCESS_DENIED, ALREADY_STARTED, SECURITY_VIOLATION = 10, 14, 15, 20, 26
 POST_CODES = 0x80  # The port
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4

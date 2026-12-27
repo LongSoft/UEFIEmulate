@@ -6,24 +6,20 @@ import struct
 import uuid
 import zlib
 
-from uefiemulate import handles, loader, phase
+from uefiemulate import events, handles, loader, phase, provided, runtime, tables
 from uefiemulate.machine import KIND, PAGE, Ending, NoMemory
-from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, GUID_SIZE, INVALID_PARAMETER,
-                               NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
+from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, NOT_FOUND,
+                               OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
-SYSTEM, BOOT, RUNTIME = b'IBI SYST', b'BOOTSERV', b'RUNTSERV'  # The signatures of the tables
-REVISION, TABLE_HEADER, CRC_OFFSET = 2 << 16 | 70, struct.Struct('<8s4I'), 16
-VENDOR = 'UEFIEmulate'
-LOADED_IMAGE, DEVICE_PATH = '5B1B31A1-9562-11D2-8E3F-00A0C969723B', '09576E91-6D3F-11D2-8E39-00A0C969723B'
+BOOT, RUNTIME = b'BOOTSERV', b'RUNTSERV'  # The signatures of the tables
 LOADED_IMAGE_REVISION = 0x1000
 LOW_MEMORY, LOW_MEMORY_SIZE = 0x60000, 0x40000  # Where the other processors of a real machine would start
-STACK_AND_FUNCTIONS = ((0x10000, 0x41), (0x100000, 0x100))  # What the emulator has below the heap, in pages
 HANDLES_SIZE, HANDLE_SIZE = 0x100000, 16
 RESERVED_KIND, CODE_KIND, FREE_KIND = 0, 3, 7  # Of memory
 ANYWHERE, BELOW, AT = 0, 1, 2  # Where pages have to be
-CACHEABLE, DESCRIPTOR_SIZE, DESCRIPTOR_VERSION = 0xF, 48, 1  # Of the memory map
+CACHEABLE = 0xF  # In each way that there is
 ALL_HANDLES, BY_NOTIFY, BY_PROTOCOL = 0, 1, 2
-PATH_END, MEDIA_PATH, FILE_IN_A_VOLUME = 0x7F, 4, 6
+PATH_END = 0x7F
 WATCHED_FUNCTIONS = 32  # So many places of an interface can be functions
 MOST_NODES = 1000  # In a device path
 
@@ -47,22 +43,25 @@ class Options(phase.Options):
 
 
 class Driver:
-    """A module in memory. `name` is the GUID of its file, or '' for the module that the user named"""
-    def __init__(self, name, module, handle):
-        self.name, self.entry, self.handle = name, module.entry, handle
+    """A module in memory. `name` is the GUID of its file, or '' for the module that the user named. That one can have
+    no `file` in the tree"""
+    def __init__(self, name, module, handle, file):
+        self.name, self.entry, self.handle, self.file = name, module.entry, handle, file
         self.start, self.end = module.base, module.base + len(module.content)
 
     def holds(self, address):
         return self.start <= address < self.end
 
 
-class Dxe(phase.Phase):
+class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phase.Phase):
     INTERFACE = 'protocol'
+    STACK_AND_FUNCTIONS = ((0x10000, 0x41), (0x100000, 0x100))  # What the machine has below the heap, in pages
 
     def __init__(self, image, options, log, tree=None):
         """The files of the tree are the drivers that the module can depend on"""
         super().__init__(image, options, log)
         self.tree = tree
+        self.signals = [events.groups(name) for name in options.events]
 
     def _try(self, data, seconds):
         module = loader.load(data)
@@ -71,15 +70,19 @@ class Dxe(phase.Phase):
         self.pools, self.map_key, self.count = {}, 0, 0
         self.installed, self.found, self.calls, self.watched = [], [], collections.Counter(), {}
         self.guids = {}
+        self._start_events()
+        self._start_runtime()
         self.main = self._place(module, data)
         try:
-            self._make_tables()
+            self._start_tables(self._service_table(BOOT, BOOT_SERVICES),
+                               self._service_table(RUNTIME, RUNTIME_SERVICES))
+            self._start_volumes()
             ending = self._start()
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
-        return Result(ending, [], self.statuses, self.codes, self.used, self.installed, self.found, dict(self.calls),
-                      self.missing, [], [], [], [], self.stand_ins, dict(self.machine.made_up),
-                      self.machine.ignored_writes)
+        return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
+                      dict(self.calls), self.missing, [], self._waits_for(), self.variable_uses, [], self.stand_ins,
+                      dict(self.machine.made_up), self.machine.ignored_writes)
 
     def _start(self):
         files = self.tree.files if self.tree else ()
@@ -87,14 +90,18 @@ class Dxe(phase.Phase):
             file = next((file for file in files if file.guid == guid and file.module), None)
             if file is None:
                 raise ValueError('%s has no module that could run first' % guid)
-            self._run(self._load(guid, file.module))
-        return self._run(self.main)
+            self._run(self._load(guid, file.module, file))
+        ending = self._run(self.main)
+        if ending.kind != 'returned' or ending.value & self._error(0):
+            return ending  # The core forgets a driver that returns an error
+        return self._signal_all() or ending
 
     def _run(self, driver):
         """Runs the entry of a driver"""
-        self.running = driver
+        self.running, self.level = driver, events.APPLICATION
         self._install_image(driver)
-        return self.machine.call(driver.entry, driver.handle, self.system)
+        ending = self.machine.call(driver.entry, driver.handle, self.system)
+        return self._call_due() or ending if ending.kind == 'returned' else ending
 
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
@@ -111,22 +118,23 @@ class Dxe(phase.Phase):
         self.flash.map(self.machine)
         self.low = self.machine.add_region(LOW_MEMORY, LOW_MEMORY_SIZE)
         self.handle_places = self.machine.allocate(HANDLES_SIZE)
+        file = next((file for file in self.tree.files if file.module == data), None) if self.tree else None
         taken = []
         if module.is_fixed or self.options.address is not None:
             module = loader.load(data, self.options.address)
             taken.append(self._map_module(module))
-            driver = self._driver('', module)
+            driver = self._driver('', module, file)
         else:
-            driver = self._load('', data)
+            driver = self._load('', data, file)
         self._map_registers(taken)
         return driver
 
-    def _load(self, name, data):
+    def _load(self, name, data, file):
         """Puts a driver into memory"""
-        return self._driver(name, self._put_into_memory(data))
+        return self._driver(name, self._put_into_memory(data), file)
 
-    def _driver(self, name, module):
-        self.drivers.append(Driver(name, module, self._new_handle()))
+    def _driver(self, name, module, file):
+        self.drivers.append(Driver(name, module, self._new_handle(), file))
         return self.drivers[-1]
 
     def _new_handle(self):
@@ -153,42 +161,13 @@ class Dxe(phase.Phase):
             self.guids[guid] = self._put_new(uuid.UUID(guid).bytes_le)
         return self.guids[guid]
 
-    def _make_tables(self):
-        self.vendor = self._put_new(VENDOR.encode('utf-16-le') + b'\0\0')
-        self.boot = self._service_table(BOOT, BOOT_SERVICES)
-        self.runtime = self._service_table(RUNTIME, RUNTIME_SERVICES)
-        self.system = self.machine.allocate(PAGE)
-        self.tables = []  # The (GUID, address) of each configuration table
-        self.table_list = self.machine.allocate(PAGE)
-        self._write_system_table()
-
-    def _service_table(self, signature, services):
-        size = TABLE_HEADER.size + self.machine.registers.size * len(services)
-        address = self._table(services, TABLE_HEADER.pack(signature, REVISION, size, 0, 0))
-        self._seal(address, size)
-        return address
-
-    def _seal(self, table, size):
-        """Writes the sum of a table into its header"""
-        self.machine.put(table + CRC_OFFSET, 0, 4)
-        self.machine.put(table + CRC_OFFSET, zlib.crc32(self.machine.read(table, size)), 4)
-
-    def _write_system_table(self):
-        consoles = (0,) * 6
-        fields = self._structure(self.vendor, (REVISION, 4), *consoles, self.runtime, self.boot, len(self.tables),
-                                 self.table_list)
-        size = TABLE_HEADER.size + len(fields)
-        self.machine.write(self.system, TABLE_HEADER.pack(SYSTEM, REVISION, size, 0, 0) + fields)
-        self._seal(self.system, size)
-
     def _install_image(self, driver):
         """The protocol by which a driver finds itself"""
-        node = struct.pack('<2BH', MEDIA_PATH, FILE_IN_A_VOLUME, 4 + GUID_SIZE) + uuid.UUID(driver.name).bytes_le \
-            if driver.name else b''
-        path = self._put_new(node + struct.pack('<2BH', PATH_END, 0xFF, 4))
-        fields = self._structure((LOADED_IMAGE_REVISION, 4), 0, self.system, 0, path, 0, (0, 4), 0, driver.start,
+        path = self._put_new(provided.path_to(provided.FILE_NODE, driver.file.guid if driver.file else ''))
+        device = self.volume_handles[driver.file.volume] if driver.file else 0
+        fields = self._structure((LOADED_IMAGE_REVISION, 4), 0, self.system, device, path, 0, (0, 4), 0, driver.start,
                                  (driver.end - driver.start, 8), (CODE_KIND, 4), (KIND, 4), 0)
-        self.handles.add(driver.handle, LOADED_IMAGE, self._put_new(fields), None)
+        self.handles.add(driver.handle, provided.LOADED_IMAGE, self._put_new(fields), None)
 
     # Who does what
 
@@ -305,7 +284,7 @@ class Dxe(phase.Phase):
 
     def _memory_areas(self):
         """[(address, pages, kind)] of all memory, in its order"""
-        own = [(address, pages, RESERVED_KIND) for address, pages in STACK_AND_FUNCTIONS]
+        own = [(address, pages, RESERVED_KIND) for address, pages in self.STACK_AND_FUNCTIONS]
         given = [(address, pages, FREE_KIND if kind is None else kind)
                  for region in (self.low, self.machine.heap) for address, pages, kind in region.areas()]
         return sorted(own + given)
@@ -313,10 +292,10 @@ class Dxe(phase.Phase):
     def _get_memory_map(self, size, result, key, one, version):
         if not size:
             return self._error(INVALID_PARAMETER)
-        data = b''.join(struct.pack('<I4x4Q', kind, address, 0, pages, CACHEABLE).ljust(DESCRIPTOR_SIZE, b'\0')
+        data = b''.join(struct.pack('<I4x4Q', kind, address, 0, pages, CACHEABLE).ljust(provided.DESCRIPTOR_SIZE, b'\0')
                         for address, pages, kind in self._memory_areas())
-        for pointer, value, width in ((key, self.map_key, None), (one, DESCRIPTOR_SIZE, None),
-                                      (version, DESCRIPTOR_VERSION, 4)):
+        for pointer, value, width in ((key, self.map_key, None), (one, provided.DESCRIPTOR_SIZE, None),
+                                      (version, provided.DESCRIPTOR_VERSION, 4)):
             if pointer:
                 self.machine.put(pointer, value, width)
         return self._fill(size, result, data)
@@ -335,9 +314,12 @@ class Dxe(phase.Phase):
     # Protocols
 
     def _interfaces(self, guid):
-        """All that a protocol has. If the user wants a stand-in for it, that is there from the first look on"""
-        if not self.handles.of(guid) and guid in self.options.stand_ins:
-            self.handles.add(self._new_handle(), guid, self._stand_in_table(guid), None)
+        """All that a protocol has. One that the user wants a stand-in for, or that the emulator has itself, is there
+        from the first look on"""
+        if not self.handles.of(guid):
+            address = self._stand_in_table(guid) if guid in self.options.stand_ins else self._provide(guid)
+            if address is not None:
+                self._announce(self.handles.add(self._new_handle(), guid, address, None))
         return self.handles.of(guid)
 
     def _add(self, handle, guid, address, owner):
@@ -345,7 +327,7 @@ class Dxe(phase.Phase):
         self.lines.append('%s installs %s' % (owner.name or 'the module' if owner else 'the emulator', guid))
         if owner is self.main:
             self.installed.append(guid)
-        return interface
+        self._announce(interface)
 
     def _install(self, place, guid, kind, address):
         if not place or not guid or kind:
@@ -366,7 +348,7 @@ class Dxe(phase.Phase):
         for guid, address in wanted:
             self._add(handle, guid, address, owner)
         self.machine.put(place, handle)
-        return SUCCESS
+        return self._run_due()
 
     def _pairs(self, arguments):
         """[(GUID, address)] of a function that takes any number of them behind its first argument"""
@@ -389,7 +371,8 @@ class Dxe(phase.Phase):
         if not interface or interface.address != old:
             return self._error(NOT_FOUND)
         interface.address, interface.owner = new, self._caller()
-        return SUCCESS
+        self._announce(interface)
+        return self._run_due()
 
     def _uninstall(self, handle, guid, address):
         if handle not in self.handles or not guid:
@@ -477,10 +460,13 @@ class Dxe(phase.Phase):
         self.machine.put(count, len(found))
         return self._give_pool(self._structure(*(self._guid_place(one.guid) for one in found)), result)
 
-    def _find_handles(self, how, guid, _key):
+    def _find_handles(self, how, guid, key):
         """The handles that a search gives, or None for a wrong one"""
         if how == ALL_HANDLES:
             return self.handles.all()
+        if how == BY_NOTIFY and key in self.registrations:
+            new = self._next_new(key)
+            return [new.handle] if new else []
         if how != BY_PROTOCOL or not guid:
             return None
         guid = self._guid(guid)
@@ -503,11 +489,17 @@ class Dxe(phase.Phase):
         self.machine.put(result, 0)
         return self._give_pool(self._structure(*found), result) if found else self._error(NOT_FOUND)
 
-    def _locate(self, guid, _registration, result):
+    def _locate(self, guid, registration, result):
         if not guid or not result:
             return self._error(INVALID_PARAMETER)
         guid = self._guid(guid)
-        found = self._interfaces(guid)
+        if registration in self.registrations:
+            new = self._next_new(registration)
+            if not new:
+                return self._error(NOT_FOUND)
+            found = [new]
+        else:
+            found = self._interfaces(guid)
         if not found:
             self.machine.put(result, 0)
             self._note_missing(guid)
@@ -533,7 +525,7 @@ class Dxe(phase.Phase):
         guid, wanted = self._guid(guid), self._path_nodes(self.machine.number(path))
         best, best_nodes = None, []
         for one in self._interfaces(guid):
-            own = self.handles.get(one.handle, DEVICE_PATH)
+            own = self.handles.get(one.handle, provided.DEVICE_PATH)
             nodes = self._path_nodes(own.address) if own else None
             if nodes is not None and wanted[:len(nodes)] == nodes and (best is None or len(nodes) > len(best_nodes)):
                 best, best_nodes = one, nodes
@@ -570,16 +562,20 @@ class Dxe(phase.Phase):
 
 
 BOOT_SERVICES = (
-    Service('RaiseTPL', 'n'), Service('RestoreTPL', 'n'), Service('AllocatePages', '44nn', Dxe._allocate_pages),
+    Service('RaiseTPL', 'n', Dxe._raise_level), Service('RestoreTPL', 'n', Dxe._restore_level),
+    Service('AllocatePages', '44nn', Dxe._allocate_pages),
     Service('FreePages', '8n', Dxe._free_pages), Service('GetMemoryMap', 'nnnnn', Dxe._get_memory_map),
     Service('AllocatePool', '4nn', Dxe._allocate_pool), Service('FreePool', 'n', Dxe._free_pool),
-    Service('CreateEvent'), Service('SetTimer'), Service('WaitForEvent'), Service('SignalEvent'),
-    Service('CloseEvent'), Service('CheckEvent'), Service('InstallProtocolInterface', 'nn4n', Dxe._install),
+    Service('CreateEvent', '4nnnn', Dxe._create_event), Service('SetTimer', 'n48', Dxe._set_timer),
+    Service('WaitForEvent', 'nnn', Dxe._wait), Service('SignalEvent', 'n', Dxe._signal_event),
+    Service('CloseEvent', 'n', Dxe._close_event), Service('CheckEvent', 'n', Dxe._check),
+    Service('InstallProtocolInterface', 'nn4n', Dxe._install),
     Service('ReinstallProtocolInterface', 'nnnn', Dxe._reinstall),
     Service('UninstallProtocolInterface', 'nnn', Dxe._uninstall),
     Service('HandleProtocol', 'nnn', Dxe._handle_protocol), Service('Reserved', make=lambda _: 0),
-    Service('RegisterProtocolNotify'), Service('LocateHandle', '4nnnn', Dxe._locate_handle),
-    Service('LocateDevicePath', 'nnn', Dxe._locate_device_path), Service('InstallConfigurationTable'),
+    Service('RegisterProtocolNotify', 'nnn', Dxe._notify), Service('LocateHandle', '4nnnn', Dxe._locate_handle),
+    Service('LocateDevicePath', 'nnn', Dxe._locate_device_path),
+    Service('InstallConfigurationTable', 'nn', Dxe._install_table),
     Service('LoadImage'), Service('StartImage'), Service('Exit', 'nnnn', Dxe._exit), Service('UnloadImage'),
     Service('ExitBootServices'), Service('GetNextMonotonicCount', 'n', Dxe._count_up),
     Service('Stall', 'n', Dxe._nothing_to_do), Service('SetWatchdogTimer', 'n', Dxe._nothing_to_do),
@@ -590,8 +586,5 @@ BOOT_SERVICES = (
     Service('InstallMultipleProtocolInterfaces', None, Dxe._install_several),
     Service('UninstallMultipleProtocolInterfaces', None, Dxe._uninstall_several),
     Service('CalculateCrc32', 'nnn', Dxe._crc), Service('CopyMem', 'nnn', Dxe._copy),
-    Service('SetMem', 'nn1', Dxe._set), Service('CreateEventEx'))
-RUNTIME_SERVICES = tuple(Service(name) for name in (
-    'GetTime', 'SetTime', 'GetWakeupTime', 'SetWakeupTime', 'SetVirtualAddressMap', 'ConvertPointer', 'GetVariable',
-    'GetNextVariableName', 'SetVariable', 'GetNextHighMonotonicCount', 'ResetSystem', 'UpdateCapsule',
-    'QueryCapsuleCapabilities', 'QueryVariableInfo'))
+    Service('SetMem', 'nn1', Dxe._set), Service('CreateEventEx', '4nnnnn', Dxe._create_event_in))
+RUNTIME_SERVICES = runtime.services(Dxe._reset)

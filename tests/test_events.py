@@ -1,0 +1,252 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import unittest
+
+import drivers
+from drivers import ONE, THREE, TWO
+
+EVENTS = '''
+enum { TIMER = 0x80000000u, RUNTIME = 0x40000000, ON_WAIT = 0x100, ON_SIGNAL = 0x200, ON_EXIT_BOOT = 0x201 };
+enum { APPLICATION = 4, CALLBACK = 8, NOTIFY = 16, HIGH = 31 };
+enum { CANCEL, PERIODIC, RELATIVE };
+static const Guid END_OF_DXE = { 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };
+static const Guid READY = { 0x7CE88FB3, 0x4BD7, 0x4679, { 0x87, 0xA8, 0xA8, 0xD8, 0xDE, 0xE5, 0x0D, 0x2B } };
+static int count, order[8];
+static System* the_system;
+static void note(void* event, void* context) { (void)event; order[count++ & 7] = (int)(size)context; }
+static void signal(void* event, void* context) { (void)context; count++; the_system->boot->signal(event); }
+'''
+
+
+class Events(drivers.Drivers):
+    def test_order(self):
+        """The higher level first, those of one level in their order, and none before its level allows it"""
+        self.check('''
+    void *one, *two, *three;
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, note, (void*)1, &one) == 0);
+    CHECK(boot->event(ON_SIGNAL, NOTIFY, note, (void*)2, &two) == 0);
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, note, (void*)3, &three) == 0);
+    CHECK(boot->raise_tpl(HIGH) == APPLICATION);
+    CHECK(boot->signal(three) == 0 && boot->signal(one) == 0 && boot->signal(two) == 0 && boot->signal(one) == 0);
+    CHECK(count == 0);
+    boot->restore_tpl(CALLBACK);
+    CHECK(count == 1 && order[0] == 2);
+    boot->restore_tpl(APPLICATION);
+    CHECK(count == 3 && order[1] == 3 && order[2] == 1);
+    CHECK(boot->signal(one) == 0 && count == 4);
+    return 0;''', EVENTS)
+
+    def test_nested(self):
+        """A notification can be interrupted by one of a higher level only"""
+        more = EVENTS + '''
+static void* high;
+static void* low;
+static void work(void* event, void* context)
+{
+    (void)event; (void)context;
+    order[count++] = 1;
+    the_system->boot->signal(low);
+    the_system->boot->signal(high);
+    order[count++] = 4;
+}'''
+        self.check('''
+    void* one;
+    the_system = system;
+    boot->event(ON_SIGNAL, CALLBACK, work, 0, &one);
+    boot->event(ON_SIGNAL, NOTIFY, note, (void*)2, &high);
+    boot->event(ON_SIGNAL, CALLBACK, note, (void*)3, &low);
+    boot->signal(one);
+    CHECK(count == 4 && order[0] == 1 && order[1] == 2 && order[2] == 4 && order[3] == 3);
+    return 0;''', more)
+
+    def test_check(self):
+        for result in self.check('''
+    void *plain, *quiet, *own, *timer;
+    CHECK(boot->event(0, 0, 0, 0, &plain) == 0 && boot->check(plain) == ERROR(NOT_READY));
+    CHECK(boot->signal(plain) == 0 && boot->check(plain) == 0 && boot->check(plain) == ERROR(NOT_READY));
+    CHECK(boot->event(ON_WAIT, CALLBACK, note, 0, &quiet) == 0);
+    CHECK(boot->check(quiet) == ERROR(NOT_READY) && count == 1);
+    the_system = system;
+    CHECK(boot->event(ON_WAIT, CALLBACK, signal, 0, &own) == 0 && boot->check(own) == 0 && count == 2);
+    CHECK(boot->event(TIMER, 0, 0, 0, &timer) == 0 && boot->check(timer) == ERROR(NOT_READY));
+    CHECK(boot->set_timer(plain, RELATIVE, 5) == ERROR(INVALID) && boot->set_timer(timer, 3, 5) == ERROR(INVALID));
+    CHECK(boot->set_timer(timer, RELATIVE, 5) == 0 && boot->check(timer) == 0);
+    CHECK(boot->check(timer) == ERROR(NOT_READY) && boot->set_timer(timer, PERIODIC, 5) == 0);
+    CHECK(boot->check(timer) == 0 && boot->check(timer) == 0 && boot->set_timer(timer, CANCEL, 0) == 0);
+    CHECK(boot->check(timer) == ERROR(NOT_READY));
+    return 0;''', EVENTS):
+            self.assertEqual(result.made_up, {'time of a timer': 3})
+
+    def test_wait(self):
+        self.check('''
+    void *list[2], *silent;
+    size index = 9;
+    boot->event(0, 0, 0, 0, &list[0]);
+    boot->event(TIMER, 0, 0, 0, &list[1]);
+    boot->event(ON_SIGNAL, CALLBACK, note, 0, &silent);
+    boot->set_timer(list[1], RELATIVE, 100);
+    CHECK(boot->wait(2, list, &index) == 0 && index == 1);
+    boot->signal(list[0]);
+    CHECK(boot->wait(2, list, &index) == 0 && index == 0 && boot->wait(0, list, &index) == ERROR(INVALID));
+    list[1] = silent;
+    CHECK(boot->wait(2, list, &index) == ERROR(INVALID) && index == 1);
+    boot->raise_tpl(CALLBACK);
+    CHECK(boot->wait(2, list, &index) == ERROR(UNSUPPORTED));
+    return 0;''', EVENTS)
+
+    def test_endless_wait(self):
+        for result in self.results('''
+    void* never;
+    size index;
+    boot->event(0, 0, 0, 0, &never);
+    boot->wait(1, &never, &index);
+    return 0;''', EVENTS):
+            self.assertEqual(result.ending.kind, 'waits')
+            self.assertIn('event', result.ending.reason)
+
+    def test_wrong_events(self):
+        self.check('''
+    void* one;
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, 0, 0, &one) == ERROR(INVALID));
+    CHECK(boot->event(ON_SIGNAL, APPLICATION, note, 0, &one) == ERROR(INVALID));
+    CHECK(boot->event(ON_SIGNAL | ON_WAIT, CALLBACK, note, 0, &one) == ERROR(INVALID));
+    CHECK(boot->event(0x1000, CALLBACK, note, 0, &one) == ERROR(INVALID));
+    CHECK(boot->event(0, 0, 0, 0, 0) == ERROR(INVALID));
+    CHECK(boot->event_ex(ON_EXIT_BOOT, CALLBACK, note, 0, &READY, &one) == ERROR(INVALID));
+    CHECK(boot->signal((void*)5) == ERROR(INVALID) && boot->close_event((void*)5) == ERROR(INVALID));
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, note, 0, &one) == 0 && boot->check(one) == ERROR(INVALID));
+    CHECK(boot->close_event(one) == 0 && boot->signal(one) == ERROR(INVALID));
+    return 0;''', EVENTS)
+
+    def test_closed_event(self):
+        """It isn't notified any more, also if that was due"""
+        self.check('''
+    void* one;
+    boot->event(ON_SIGNAL, CALLBACK, note, 0, &one);
+    boot->raise_tpl(HIGH);
+    boot->signal(one);
+    boot->close_event(one);
+    boot->restore_tpl(APPLICATION);
+    CHECK(count == 0);
+    return 0;''', EVENTS)
+
+    def test_group(self):
+        """A signal for one is a signal for all"""
+        self.check('''
+    void *one, *two, *three;
+    boot->event_ex(ON_SIGNAL, CALLBACK, note, (void*)1, &ONE, &one);
+    boot->event_ex(ON_SIGNAL, NOTIFY, note, (void*)2, &ONE, &two);
+    boot->event_ex(ON_SIGNAL, NOTIFY, note, (void*)3, &TWO, &three);
+    CHECK(boot->signal(one) == 0 && count == 2 && order[0] == 2 && order[1] == 1);
+    return 0;''', EVENTS)
+
+    def test_levels(self):
+        """Another level than the one that a notification began with is over with it"""
+        more = EVENTS + 'static void raise(void* event, void* c)\n' \
+                        '{ (void)event; (void)c; the_system->boot->raise_tpl(HIGH); }'
+        self.check('''
+    void* one;
+    the_system = system;
+    boot->event(ON_SIGNAL, CALLBACK, raise, 0, &one);
+    boot->signal(one);
+    CHECK(boot->raise_tpl(HIGH) == APPLICATION);
+    return 0;''', more)
+
+
+class Protocols(drivers.Drivers):
+    MORE = EVENTS + '''
+static void* registration;
+static void* found[4];
+static void take(void* event, void* context)
+{
+    (void)event; (void)context;
+    void* it;
+    while (the_system->boot->locate(&ONE, registration, &it) == 0)
+        found[count++] = it;
+}
+static int first, second;'''
+
+    def test_later_protocol(self):
+        for result in self.check('''
+    void *event, *handle = 0, *other = 0, *third = 0;
+    size bytes = sizeof(third);
+    the_system = system;
+    boot->install(&handle, &ONE, 0, &first);
+    boot->event(ON_SIGNAL, CALLBACK, take, 0, &event);
+    CHECK(boot->notify(&ONE, event, &registration) == 0 && registration && count == 0);
+    boot->install(&other, &ONE, 0, &second);
+    CHECK(count == 1 && found[0] == &second);
+    boot->reinstall(other, &ONE, &second, &first);
+    CHECK(count == 2 && found[1] == &first);
+    boot->close_event(event);
+    boot->event(ON_SIGNAL, CALLBACK, note, 0, &event);
+    boot->notify(&ONE, event, &registration);
+    boot->install(&third, &ONE, 0, &second);
+    CHECK(boot->handles(BY_NOTIFY, 0, registration, &bytes, &other) == 0 && other == third);
+    CHECK(boot->handles(BY_NOTIFY, 0, registration, &bytes, &other) == ERROR(NOT_FOUND));
+    CHECK(boot->notify(0, event, &registration) == ERROR(INVALID));
+    CHECK(boot->notify(&ONE, 0, &registration) == ERROR(INVALID));
+    return 0;''', self.MORE):
+            self.assertEqual([(name, ending[:2]) for name, ending in result.notifications],
+                             [(ONE, ('returned', 0))] * 3)
+            self.assertEqual(result.waits_for, [])
+
+    def test_present_protocol(self):
+        """As drivers do it: they signal the event themselves once, and look for the protocol without a registration"""
+        for result in self.check('''
+    void *event, *handle = 0;
+    boot->install(&handle, &ONE, 0, &first);
+    boot->event(ON_SIGNAL, CALLBACK, note, 0, &event);
+    boot->notify(&ONE, event, &registration);
+    CHECK(boot->signal(event) == 0 && count == 1);
+    return 0;''', self.MORE):
+            self.assertEqual([name for name, _ in result.notifications], ['SignalEvent'])
+            self.assertEqual(result.waits_for, [])
+
+
+class After(drivers.Drivers):
+    """What the emulator signals when the entry is over"""
+    BODY = '''
+    void* event;
+    boot->event_ex(ON_SIGNAL, CALLBACK, note, 0, &READY, &event);
+    boot->event_ex(ON_SIGNAL, CALLBACK, note, 0, &END_OF_DXE, &event);
+    boot->event(ON_EXIT_BOOT, CALLBACK, note, 0, &event);
+    boot->event_ex(ON_SIGNAL, CALLBACK, note, 0, &THREE, &event);
+    boot->event(ON_SIGNAL, CALLBACK, note, 0, &event);
+    boot->notify(&TWO, event, &event);
+    boot->event(TIMER | ON_SIGNAL, CALLBACK, note, 0, &event);
+    boot->set_timer(event, PERIODIC, 100);
+    return 0;'''
+
+    def test_none(self):
+        for result in self.check(self.BODY, EVENTS):
+            self.assertEqual(result.notifications, [])
+            self.assertEqual(result.waits_for,
+                             ['ready-to-boot', 'end-of-dxe', 'exit-boot-services', THREE, TWO, 'timer'])
+
+    def test_some(self):
+        for result in self.check(self.BODY, EVENTS, events=('end-of-dxe', 'ready-to-boot')):
+            self.assertEqual([name for name, _ in result.notifications], ['end-of-dxe', 'ready-to-boot'])
+            self.assertEqual(result.waits_for, ['exit-boot-services', THREE, TWO, 'timer'])
+
+    def test_own_group(self):
+        for result in self.check(self.BODY, EVENTS, events=(THREE,)):
+            self.assertEqual([name for name, _ in result.notifications], [THREE])
+
+    def test_fault(self):
+        """The ending is that of the last thing that ran"""
+        more = EVENTS + 'static void bad(void* event, void* c)\n' \
+                        '{ (void)event; (void)c; *(volatile int*)8 = 1; }'
+        for result in self.results('''
+    void* event;
+    return boot->event_ex(ON_SIGNAL, CALLBACK, bad, 0, &READY, &event);''', more, events=('ready-to-boot',)):
+            self.assertEqual(result.ending.kind, 'fault')
+            self.assertEqual([(name, ending.kind) for name, ending in result.notifications],
+                             [('ready-to-boot', 'fault')])
+
+    def test_unknown_event(self):
+        with self.assertRaises(ValueError):
+            self.results('return 0;', events=('noon',))
+
+
+if __name__ == '__main__':
+    unittest.main()
