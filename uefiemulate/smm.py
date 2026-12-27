@@ -1,0 +1,407 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""Runs single SMM drivers, with the services tables of UEFI and that of SMM.
+Tables, protocols and rules by the UEFI Platform Initialization specification, volume 4"""
+import collections
+import contextlib
+import struct
+import uuid
+
+from uefiemulate import dxe, events, handles, needed, provided, runtime
+from uefiemulate.machine import PAGE
+from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED,
+                               Service)
+from uefiemulate.tables import HOB_LIST, HOBS_SIZE, REVISION, TABLE_HEADER
+
+SMRAM, SMRAM_SIZE = 0x20000000, 0x1000000
+SMST, TABLE_SIZE = b'SMST', 12  # The signature of the table, and where its size is
+IS_OPEN, CACHEABLE = 1, 8  # What is said about SMRAM
+MOST_TABLES = PAGE // (GUID_SIZE + 8)
+
+ACCESS, CONTROL = 'C2702B74-800C-4131-8746-8FB5B89CE4AC', '843DC720-AB1E-42CB-9357-8A0078F3561B'
+PROCESSOR, INPUT_OUTPUT = 'EB346B97-975F-4A9F-8B22-F8E92BB3D569', '3242A9D8-CE70-4AA0-955D-5E7B140DE4D2'
+VARIABLES, STATUS_CODES = 'ED32D533-99E6-4209-9CC0-2D72CDD998A7', '6AFD2B77-98C1-4ACD-A6F9-8A9439DE0FB1'
+SOFTWARE, SLEEP = '18A3C6DC-5EEA-48C8-A1C1-B53389F98999', '456D2859-A84B-4E47-A2EE-3276D886997D'
+TIMER, USB = '4CEC368E-8E8E-4D71-8BE1-958C45FC8A53', 'EE9B8D90-C5A6-40A2-BDE2-52558D33CCA1'
+GPI, STANDBY = '25566B03-B577-4CBF-958C-ED663EA24380', '7300C4A1-43F2-4017-A51B-C81A7F40585B'
+POWER, IO_TRAP = '1B1183FA-1823-46A7-8872-9C578755409D', '58DC368D-7BFA-4E77-ABBC-0E29418DF930'
+
+# What a driver registers for with each protocol: the kind, and how large the numbers of its context are. n is as large
+# as a pointer. The first one is the name of the handler
+Source = collections.namedtuple('Source', 'kind numbers')
+SOURCES = {SOFTWARE: Source('software', 'n'), SLEEP: Source('sleep', '44'), TIMER: Source('timer', '88'),
+           USB: Source('usb', '4n'), GPI: Source('gpi', '8'), STANDBY: Source('standby-button', '4'),
+           POWER: Source('power-button', '4'), IO_TRAP: Source('io-trap', '224')}
+BY_GUID, ANY = 'guid', 'any'  # The kinds of handlers that the table takes
+LAST_NUMBER, SUPPORTED_GPIS = 0xFF, 32
+FREE_PORTS, FREE_PORTS_END = 0x2000, 0x3000  # Where the emulator chooses ports for a driver
+INTERVALS = 640000000, 320000000, 160000000, 640000, 320000, 160000, 15000  # Of timers, in 100 ns
+
+INTERRUPT_PENDING, QUIESCED = 0, 1  # Statuses of handlers, with bits of their own above
+ONE_PROCESSOR, STATE_SIZE = 1, 0x400
+SEGMENT_NAMES = 'ES CS SS DS FS GS LDTR_SEL TR_SEL DR7 DR6'.split()
+REGISTER_NAMES = {4: 'GDTBASE', 5: 'IDTBASE', 6: 'LDTBASE', 7: 'GDTLIMIT', 8: 'IDTLIMIT', 9: 'LDTLIMIT', 10: 'LDTINFO',
+                  **dict(enumerate(SEGMENT_NAMES, 20)), **{30 + i: 'R%d' % (8 + i) for i in range(8)},
+                  **dict(enumerate('RAX RBX RCX RDX RSP RBP RSI RDI RIP'.split(), 38)), 51: 'RFLAGS', 52: 'CR0',
+                  53: 'CR3', 54: 'CR4'}
+IS_64_BIT, PROCESSOR_ID = 513, 514  # Registers that no processor has
+
+# A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
+# None for the second, and else the first number of the context, which is all that the module said about it, as bytes
+Handler = collections.namedtuple('Handler', 'kind name function context')
+Result = collections.namedtuple('Result', (*dxe.Result._fields, 'handlers'))
+Options = dxe.Options
+
+
+class Listener:
+    """A function that wants to hear of a protocol of SMM"""
+    def __init__(self, function):
+        self.function, self.was_told = function, False
+
+
+class Notice:
+    """Tells a Listener of one interface. That comes before all events, and before the function that installs is
+    through"""
+    kind, level, running_level, has_status = 0, events.HIGHEST + 1, events.HIGHEST, True
+
+    def __init__(self, listener, *arguments):
+        self.function, self.arguments = listener.function, arguments
+        listener.was_told = True
+
+
+class Smm(dxe.Dxe):
+    """SMM has protocols and memory of its own. While a service works on those, they are in the place of the others"""
+    PHASE = needed.SMM
+
+    def _run_all(self, data, seconds):
+        self.is_inside, self.is_locked = False, False
+        self.handlers = {}  # {handle: Handler}
+        self.saved = {}  # {number of a register that the processor saved: value}
+        self.intervals, self.next_port = 0, FREE_PORTS
+        result = super()._run_all(data, seconds)
+        return Result(*result, [one for one in self.handlers.values() if self._in_main(one.function)])
+
+    def _place(self, module, data):
+        smram = self.machine.add_region(SMRAM, SMRAM_SIZE)
+        self.inside = {'handles': handles.Handles(), 'registrations': {}, 'regions': (smram,), 'pools': {}, 'guids': {}}
+        self.smram = smram
+        return super()._place(module, data)
+
+    @contextlib.contextmanager
+    def _in_smm(self):
+        if self.is_inside:
+            yield
+            return
+        outside, heap = {name: getattr(self, name) for name in self.inside}, self.machine.heap
+        vars(self).update(self.inside)
+        self.machine.heap, self.is_inside = self.smram, True
+        try:
+            yield
+        finally:
+            vars(self).update(outside)
+            self.machine.heap, self.is_inside = heap, False
+
+    def _load(self, name, data, file, phase):
+        with self._in_smm() if phase == needed.SMM else contextlib.nullcontext():
+            return super()._load(name, data, file, phase)
+
+    def _is_there(self, guid, phase):
+        if super()._is_there(guid, phase):
+            return True
+        if phase != needed.SMM:
+            return False
+        with self._in_smm():
+            return bool(self._interfaces(guid))
+
+    def _start(self, started):
+        with self._in_smm():
+            self._start_smm_table()
+        return super()._start(started)
+
+    # The table
+
+    def _start_smm_table(self):
+        size = self.machine.registers.size
+        self.smm_tables, self.smm_table_list = {}, self.machine.allocate(PAGE)
+        self.smm_tables[HOB_LIST] = self._put_new(self._outer_hobs())
+        state = self._put_new(bytes(STATE_SIZE))
+        header = TABLE_HEADER.pack(SMST, REVISION, 0, 0, 0) + self._structure(self.vendor, (REVISION, 4))
+        numbers = self._structure(0, ONE_PROCESSOR, self._put_new(self._structure(STATE_SIZE)),
+                                  self._put_new(self._structure(state)), 0, self.smm_table_list)
+        header += bytes(-len(header) % size)
+        before, behind = ([self._function(service) for service in services] for services in (FIRST_SERVICES,
+                                                                                            LAST_SERVICES))
+        content = header + self._structure(*before) + numbers + self._structure(*behind)
+        self.smm_table = self._put_new(content)
+        self.table_count = self.smm_table + len(header) + (len(before) + 4) * size
+        self.machine.put(self.smm_table + TABLE_SIZE, len(content), 4)
+        self._write_smm_tables()
+
+    def _outer_hobs(self):
+        return self.machine.read(self.hobs.start, min(self.hobs.end + 8 - self.hobs.start, HOBS_SIZE))
+
+    def _write_smm_tables(self):
+        self.machine.write(self.smm_table_list, b''.join(
+            uuid.UUID(guid).bytes_le + self._structure(address) for guid, address in self.smm_tables.items()))
+        self.machine.put(self.table_count, len(self.smm_tables))
+        self._seal(self.smm_table, self.machine.number(self.smm_table + TABLE_SIZE, 4))
+
+    def _install_smm_table(self, _table, guid, address, _size):
+        if not guid:
+            return self._error(INVALID_PARAMETER)
+        guid = self._guid(guid)
+        if address:
+            if guid not in self.smm_tables and len(self.smm_tables) >= MOST_TABLES:
+                return self._error(OUT_OF_RESOURCES)
+            self.smm_tables[guid] = address
+        elif self.smm_tables.pop(guid, None) is None:
+            return self._error(NOT_FOUND)
+        self._write_smm_tables()
+        return SUCCESS
+
+    def _start_processor(self, *_):
+        return self._error(INVALID_PARAMETER)  # There is no other one
+
+    # Who may do what
+
+    def _is_in_smm(self, _this, result):
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.put(result, self._caller().phase == needed.SMM, 1)
+        return SUCCESS
+
+    def _get_smm_table(self, _this, result):
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        if self._caller().phase != needed.SMM:
+            return self._error(UNSUPPORTED)
+        self.machine.put(result, self.smm_table)
+        return SUCCESS
+
+    def _note_use(self, name):
+        super()._note_use(name)
+        if self.is_locked and name in BOOT_NAMES and self._caller().phase == needed.SMM:
+            self.machine.stop('fault', 0, 'it calls %s, but the boot services are gone after ready-to-lock' % name)
+
+    def _let_happen(self, guid):
+        ending = super()._let_happen(guid)
+        if ending or guid not in HEARD_INSIDE:
+            return ending
+        with self._in_smm():
+            self._add(self._new_handle(), HEARD_INSIDE[guid], 0, None)
+        ending = self._call_due()
+        self.is_locked = self.is_locked or guid == events.READY_TO_LOCK
+        return ending
+
+    # Protocols
+
+    def _provide(self, guid):
+        if not self.is_inside:
+            services, end = OUTSIDE.get(guid, (None, b''))
+            return self._table(services, end=end) if services else super()._provide(guid)
+        return self._table(INSIDE[guid]) if guid in INSIDE else None
+
+    def _announce(self, interface):
+        if not self.is_inside:
+            super()._announce(interface)
+            return
+        cause = events.NAMES.get(interface.guid, interface.guid)
+        for one in list(self.registrations.values()):
+            if one.guid == interface.guid:
+                one.new.append(interface)
+                self.due.append((Notice(one.event, self._guid_place(interface.guid), interface.address,
+                                        interface.handle), cause))
+
+    def _listen(self, guid, function, result):
+        """Without a function it takes back what `result` points to"""
+        if not guid or not result:
+            return self._error(INVALID_PARAMETER)
+        guid, key = self._guid(guid), self.machine.number(result)
+        if not function:
+            if key not in self.registrations or self.registrations[key].guid != guid:
+                return self._error(NOT_FOUND)
+            del self.registrations[key]
+            return SUCCESS
+        key = self._new_handle()
+        self.registrations[key] = events.Registration(guid, Listener(function))
+        self.machine.put(result, key)
+        self._interfaces(guid)  # One that the emulator has for it comes now
+        return self._run_due()
+
+    def _waits_for(self):
+        found = super()._waits_for()
+        with self._in_smm():
+            found += [events.NAMES.get(one.guid, one.guid) for one in self.registrations.values()
+                      if not one.event.was_told and self._in_main(one.event.function) and not self.handles.of(one.guid)]
+        return list(dict.fromkeys(found))
+
+    # Handlers
+
+    def _add_handler(self, result, *about):
+        handle = self._new_handle()
+        self.handlers[handle] = Handler(*about)
+        self.machine.put(result, handle)
+        return SUCCESS
+
+    def _register(self, function, guid, result):
+        if not function or not result:
+            return self._error(INVALID_PARAMETER)
+        return self._add_handler(result, BY_GUID if guid else ANY, self._guid(guid) if guid else None, function, b'')
+
+    def _register_for(self, source, function, context, result):
+        if not function or not context or not result:
+            return self._error(INVALID_PARAMETER)
+        widths = [self.machine.registers.size if width == 'n' else int(width) for width in source.numbers]
+        name = self.machine.number(context, widths[0])
+        if source.kind == 'software':
+            name = self._software_number(name)
+            if name is None:
+                return self._error(INVALID_PARAMETER)
+        elif source.kind == 'io-trap' and not name:
+            if self.next_port >= FREE_PORTS_END:
+                return self._error(OUT_OF_RESOURCES)
+            name, self.next_port = self.next_port, self.next_port + max(1, self.machine.number(context + 2, 2))
+        self.machine.put(context, name, widths[0])
+        size = len(self._structure(*((0, width) for width in widths)))
+        return self._add_handler(result, source.kind, name, function, self.machine.read(context, size))
+
+    def _software_number(self, wanted):
+        """A free one if the driver doesn't care, or None for one that it can't have"""
+        taken = {one.name for one in self.handlers.values() if one.kind == 'software'}
+        if wanted == (1 << self.machine.bits) - 1:
+            return next((number for number in range(LAST_NUMBER, -1, -1) if number not in taken), None)
+        return wanted if wanted <= LAST_NUMBER and wanted not in taken else None
+
+    def _remove_handler(self, kinds, handle):
+        if handle not in self.handlers or self.handlers[handle].kind not in kinds:
+            return self._error(INVALID_PARAMETER)
+        del self.handlers[handle]
+        return SUCCESS
+
+    def _manage(self, guid, *arguments):
+        """Calls the handlers for a GUID until one says that it was meant, or all of those for none"""
+        kind, name = (BY_GUID, self._guid(guid)) if guid else (ANY, None)
+        found = [handle for handle, one in self.handlers.items() if (one.kind, one.name) == (kind, name)]
+        own = 1 << self.machine.bits - 3  # The bit of the statuses that only this specification has
+        warning, error = own | INTERRUPT_PENDING, self._error(own | INTERRUPT_PENDING)
+
+        def ask(status):
+            while found and found[0] not in self.handlers:
+                found.pop(0)
+            if not found:
+                return status
+
+            def after(value):
+                if guid and value in (SUCCESS, error):
+                    return value
+                if value in (SUCCESS, own | QUIESCED):
+                    return ask(SUCCESS)
+                return ask(warning if value == warning and status != SUCCESS else status)
+            handle = found.pop(0)
+            return self.machine.invoke(self.handlers[handle].function, (handle, *arguments), after)
+        return ask(self._error(NOT_FOUND))
+
+    def _shorter_interval(self, _this, result):
+        """The first one if there is none before it, and none behind the last"""
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        with self._in_smm():
+            self.intervals = self.intervals or self._put_new(struct.pack('<%dQ' % len(INTERVALS), *INTERVALS))
+        end = self.intervals + 8 * len(INTERVALS)
+        last = self.machine.number(result)
+        following = last + 8 if self.intervals <= last < end else self.intervals
+        self.machine.put(result, following if following < end else 0)
+        return SUCCESS
+
+    # Hardware
+
+    def _is_register(self, width, register, processor, buffer):
+        """The status, which is an error if there is no such thing"""
+        if processor >= ONE_PROCESSOR or not buffer:
+            return self._error(INVALID_PARAMETER)
+        if register not in REGISTER_NAMES and register not in (IS_64_BIT, PROCESSOR_ID):
+            return self._error(NOT_FOUND)
+        widths = {IS_64_BIT: (1,), PROCESSOR_ID: (8,)}.get(register, (2, 4, 8))
+        return SUCCESS if width in widths else self._error(INVALID_PARAMETER)
+
+    def _read_state(self, _this, width, register, processor, buffer):
+        status = self._is_register(width, register, processor, buffer)
+        if status == SUCCESS:
+            if register == IS_64_BIT:
+                value = self.machine.bits
+            elif register == PROCESSOR_ID:
+                value = 0
+            else:
+                value = self.saved.get(register, 0)
+                if register not in self.saved:
+                    self.machine.make_up('saved register ' + REGISTER_NAMES[register])
+            self.machine.put(buffer, value & (1 << 8 * width) - 1, width)
+        return status
+
+    def _write_state(self, _this, width, register, processor, buffer):
+        status = self._is_register(width, register, processor, buffer)
+        if status == SUCCESS and register in REGISTER_NAMES:
+            self.saved[register] = self.machine.number(buffer, width)
+        return status
+
+    def _describe_smram(self, _this, size, areas):
+        if not size:
+            return self._error(INVALID_PARAMETER)
+        return self._fill(size, areas, struct.pack('<4Q', SMRAM, SMRAM, SMRAM_SIZE, IS_OPEN | CACHEABLE))
+
+    def _trigger(self, _this, command, *_):
+        number = self.machine.number(command, 1) if command else 0
+        self.machine.make_up('software SMI %Xh' % number)
+        return SUCCESS
+
+    def _report_inside(self, _this, *about):
+        return self._report(*about)
+
+
+def _inner(name, kinds, work):
+    """A service that DXE has too, for the protocols or the memory of SMM"""
+    def work_inside(self, *arguments):
+        with self._in_smm():
+            return work(self, *arguments)
+    return Service(name, kinds, work_inside)
+
+
+def _registration(source, more=()):
+    """The services of a protocol by which drivers register"""
+    return (Service('Register ' + source.kind, 'nnnn', lambda self, _, *about: self._register_for(source, *about)),
+            Service('UnRegister ' + source.kind, 'nn', lambda self, _, handle: self._remove_handler((source.kind,),
+                                                                                                    handle)), *more)
+
+
+HEARD_INSIDE = {events.END_OF_DXE: events.SMM_END_OF_DXE, events.READY_TO_LOCK: events.SMM_READY_TO_LOCK}
+BOOT_NAMES = {service.name for service in dxe.BOOT_SERVICES}
+FIRST_SERVICES = (
+    Service('SmmInstallConfigurationTable', 'nnnn', Smm._install_smm_table), *provided.PROCESSOR_SERVICES,
+    _inner('SmmAllocatePool', '4nn', Smm._allocate_pool), _inner('SmmFreePool', 'n', Smm._free_pool),
+    _inner('SmmAllocatePages', '44nn', Smm._allocate_pages), _inner('SmmFreePages', '8n', Smm._free_pages),
+    Service('SmmStartupThisAp', 'nnn', Smm._start_processor))
+LAST_SERVICES = (
+    _inner('SmmInstallProtocolInterface', 'nn4n', Smm._install),
+    _inner('SmmUninstallProtocolInterface', 'nnn', Smm._uninstall),
+    _inner('SmmHandleProtocol', 'nnn', Smm._handle_protocol),
+    _inner('SmmRegisterProtocolNotify', 'nnn', Smm._listen),
+    _inner('SmmLocateHandle', '4nnnn', Smm._locate_handle), _inner('SmmLocateProtocol', 'nnn', Smm._locate),
+    Service('SmiManage', 'nnnn', Smm._manage), Service('SmiHandlerRegister', 'nnn', Smm._register),
+    Service('SmiHandlerUnRegister', 'n', lambda self, handle: self._remove_handler((BY_GUID, ANY), handle)))
+VARIABLE_NAMES = 'GetVariable', 'GetNextVariableName', 'SetVariable', 'QueryVariableInfo'
+VARIABLE_SERVICES = {service.name: service for service in runtime.services(None)}
+MORE = {SOFTWARE: (Service('MaximumSwiValue', make=lambda _: LAST_NUMBER),),
+        TIMER: (Service('GetNextShorterInterval', 'nn', Smm._shorter_interval),),
+        GPI: (Service('NumSupportedGpis', make=lambda _: SUPPORTED_GPIS),)}
+INSIDE = {  # {GUID: services} of the protocols that the emulator has in SMM
+    PROCESSOR: (Service('ReadSaveState', 'nn4nn', Smm._read_state), Service('WriteSaveState', 'nn4nn',
+                                                                            Smm._write_state)),
+    INPUT_OUTPUT: provided.PROCESSOR_SERVICES,
+    VARIABLES: tuple(VARIABLE_SERVICES[name] for name in VARIABLE_NAMES),
+    STATUS_CODES: (Service('SmmReportStatusCode', 'n444nn', Smm._report_inside),),
+    **{guid: _registration(source, MORE.get(guid, ())) for guid, source in SOURCES.items()}}
+OUTSIDE = {  # And outside of it, with what is behind them
+    ACCESS: ((Service('SmmOpen', 'n', lambda *_: SUCCESS), Service('SmmClose', 'n', lambda *_: SUCCESS),
+              Service('SmmLock', 'n', lambda *_: SUCCESS), Service('SmmCapabilities', 'nnn', Smm._describe_smram)),
+             b'\0\1'),  # Not locked, and open
+    CONTROL: ((Service('Trigger', 'nnn1n', Smm._trigger), Service('Clear', 'n1', lambda *_: SUCCESS),
+               Service('MinimumTriggerPeriod', make=lambda _: 0)), b'')}

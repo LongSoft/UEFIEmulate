@@ -49,9 +49,9 @@ class Options(phase.Options):
 
 class Driver:
     """A module in memory. `name` is the GUID of its file, or '' for the module that the user named, and for what that
-    one loads itself. There may be no `file` for it in the tree"""
-    def __init__(self, name, module, handle, file):
-        self.name, self.entry, self.handle, self.file = name, module.entry, handle, file
+    one loads itself. There may be no `file` for it in the tree. The `phase` is the one that it runs in"""
+    def __init__(self, name, module, handle, file, phase):
+        self.name, self.entry, self.handle, self.file, self.phase = name, module.entry, handle, file, phase
         self.is_main, self.kinds = not name, IMAGE_KINDS.get(module.subsystem, DRIVER_KINDS)
         self.before = None  # How deep in others it runs, and the registers before it, if another one started it
         self.start, self.end = module.base, module.base + len(module.content)
@@ -83,7 +83,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             try:
                 return self._run_all(data, seconds)
             except needed.TooLong as error:
-                self.left_out[error.file] = error.driver
+                self.left_out[error.key] = error.driver
 
     def _run_all(self, data, seconds):
         started, module = time.monotonic(), loader.load(data)
@@ -115,9 +115,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             file = self._file(guid) if self.tree else None
             if file is None:
                 raise ValueError('%s has no module that could run first' % guid)
-            self._run_file(file, '')
+            self._run_file(file, '', self._phase_of(file))
         if not self.options.alone:
-            self._meet(self.main.file)
+            self._meet(self.main.file, self.PHASE)
         self.unmet = self._unmet(self.main.file)
         # A second try would need this time again
         self.machine.seconds = max(self.machine.seconds, min(time.monotonic() - started, self.options.seconds))
@@ -148,24 +148,25 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self.flash.map(self.machine)
         self._describe_hardware()
         self.low = self.machine.add_region(LOW_MEMORY, LOW_MEMORY_SIZE)
+        self.regions = self.machine.heap, self.low  # Where the services for memory take it
         self.handle_places = self.machine.allocate(HANDLES_SIZE)
         file = next((file for file in self.tree.files if file.module == data), None) if self.tree else None
         taken = []
         if module.is_fixed or self.options.address is not None:
             module = loader.load(data, self.options.address)
             taken.append(self._map_module(module))
-            driver = self._driver('', module, file)
+            driver = self._driver('', module, file, self.PHASE)
         else:
-            driver = self._load('', data, file)
+            driver = self._load('', data, file, self.PHASE)
         self._map_registers(taken)
         return driver
 
-    def _load(self, name, data, file):
+    def _load(self, name, data, file, phase):
         """Puts a driver into memory"""
-        return self._driver(name, self._put_into_memory(data), file)
+        return self._driver(name, self._put_into_memory(data), file, phase)
 
-    def _driver(self, name, module, file):
-        self.drivers.append(Driver(name, module, self._new_handle(), file))
+    def _driver(self, name, module, file, phase):
+        self.drivers.append(Driver(name, module, self._new_handle(), file, phase))
         return self.drivers[-1]
 
     def _new_handle(self):
@@ -259,12 +260,13 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._error(INVALID_PARAMETER)
         wanted = self.machine.number(result, 8)
         if how == AT:
-            regions, where = (self.machine.heap, self.low), {'at': wanted}
+            where = {'at': wanted}
             if wanted % PAGE:
                 return self._error(NOT_FOUND)
         else:
-            regions, where = (self.machine.heap, self.low), {'last': wanted} if how == BELOW else {}
-        address = next((a for a in (region.take(pages, kind, **where) for region in regions) if a is not None), None)
+            where = {'last': wanted} if how == BELOW else {}
+        found = (region.take(pages, kind, **where) for region in self.regions)
+        address = next((address for address in found if address is not None), None)
         if address is None:
             return self._error(NOT_FOUND if how == AT else OUT_OF_RESOURCES)
         self.map_key += 1
@@ -273,7 +275,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
 
     def _free(self, address, pages):
         """Empties them, as the next one who gets them could wonder about what is there"""
-        for region in (self.machine.heap, self.low):
+        for region in self.regions:
             if region.start <= address < region.end and region.free(address, pages):
                 self.machine.write(address, bytes(pages * PAGE))
                 self.map_key += 1
@@ -586,7 +588,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         try:
             if loader.load(data).bits != self.machine.bits:
                 return self._error(UNSUPPORTED)
-            driver = self._load(caller.name, data, file or caller.file)
+            driver = self._load(caller.name, data, file or caller.file, needed.DXE)
         except loader.DamagedModule:
             return self._error(UNSUPPORTED)
         except NoMemory:

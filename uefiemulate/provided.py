@@ -235,8 +235,8 @@ PROCESSOR_SERVICES = (
     Service('Mem.Write', 'n48nn', lambda phase, _, *more: phase._move(phase._write_memory_block, *more)),
     Service('Io.Read', 'n48nn', lambda phase, _, *more: phase._move(phase._read_port_block, *more)),
     Service('Io.Write', 'n48nn', lambda phase, _, *more: phase._move(phase._write_port_block, *more)))
-SMM_BASE_SERVICES = (Service('InSmm', 'nn', Provided._is_in_smm),
-                     Service('GetSmstLocation', 'nn', Provided._get_smm_table))
+SMM_BASE_SERVICES = (Service('InSmm', 'nn', lambda phase, *arguments: phase._is_in_smm(*arguments)),
+                     Service('GetSmstLocation', 'nn', lambda phase, *arguments: phase._get_smm_table(*arguments)))
 STATUS_CODE_SERVICES = (Service('ReportStatusCode', '444nn', Provided._report),)
 BLOCK_SERVICES = (
     Service('GetBlockAttributes', 'nn', Provided._volume_block_attributes), Service('SetBlockAttributes'),

@@ -228,6 +228,18 @@ class After(drivers.Drivers):
             self.assertEqual([name for name, _ in result.notifications], ['end-of-dxe', 'ready-to-boot'])
             self.assertEqual(result.waits_for, ['exit-boot-services', THREE, TWO, 'timer'])
 
+    def test_ready_to_lock(self):
+        """This one is a protocol, but drivers wait for it like for an event"""
+        body = '''
+    static const Guid LOCK = { 0x60FF8964, 0xE906, 0x41D0, { 0xAF, 0xED, 0xF2, 0x41, 0xE9, 0x74, 0xE0, 0x8E } };
+    void *event = 0, *key = 0;
+    return boot->event(ON_SIGNAL, CALLBACK, on_event, 0, &event) || boot->notify(&LOCK, event, &key);'''
+        more = EVENTS + 'static void on_event(void* event, void* context) { }'
+        for result in self.check(body, more, events=('ready-to-lock',)):
+            self.assertEqual(([name for name, _ in result.notifications], result.waits_for), (['ready-to-lock'], []))
+        for result in self.check(body, more):
+            self.assertEqual((result.notifications, result.waits_for), ([], ['ready-to-lock']))
+
     def test_own_group(self):
         for result in self.check(self.BODY, EVENTS, events=(THREE,)):
             self.assertEqual([name for name, _ in result.notifications], [THREE])

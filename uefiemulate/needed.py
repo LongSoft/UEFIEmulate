@@ -9,10 +9,11 @@ from uefiemulate.tree import COMBINED_SMM_DRIVER, DXE_DEPEX, DXE_DRIVER, SMM_DEP
 
 A_PRIORI = 'FC510EE7-FFDC-11D4-BD41-0080C73C8881'  # The file with the list of drivers that run before all others
 GUID_SIZE = 16
-# The kind of expression that a phase looks at, and the kinds of files that it runs
-Phase = collections.namedtuple('Phase', 'depex files')
+# The kind of expression that a phase looks at, the kinds of files that it runs, and the phases whose protocols its
+# drivers can depend on too
+Phase = collections.namedtuple('Phase', 'depex files others', defaults=((),))
 DXE = Phase(DXE_DEPEX, (DXE_DRIVER, COMBINED_SMM_DRIVER))
-SMM = Phase(SMM_DEPEX, (SMM_DRIVER, COMBINED_SMM_DRIVER))
+SMM = Phase(SMM_DEPEX, (SMM_DRIVER, COMBINED_SMM_DRIVER), (DXE,))
 
 # A driver that ran, or that should have. wanted_for is the GUID of the protocol, or '' if it had to come in any case
 Driver = collections.namedtuple('Driver', 'guid name wanted_for ending reference', defaults=(None,))
@@ -20,9 +21,9 @@ Driver = collections.namedtuple('Driver', 'guid name wanted_for ending reference
 
 class TooLong(Exception):
     """A driver needs more time than it gets. What it did so far can't stay"""
-    def __init__(self, file, driver):
-        super().__init__(file, driver)
-        self.file, self.driver = file, driver
+    def __init__(self, key, driver):
+        super().__init__(key, driver)
+        self.key, self.driver = key, driver
 
 
 def expression(file, phase=DXE, log=None):
@@ -68,91 +69,97 @@ def candidates(files, guid, installed, first=(), phase=DXE):
 
 
 class Needed:
-    """The part of a phase that does this. left_out has {File: Driver} of those that took too long before"""
+    """The part of a phase that does this. left_out has {(File, Phase): Driver} of those that took too long before"""
     def _start_needed(self):
-        self.ran = {}  # {File: Driver, or None as long as it isn't through}
+        self.ran = {}  # {(File, Phase): Driver, or None as long as it isn't through}
         self.others = []  # The Drivers in their order
-        self.searched = set()  # The GUIDs that somebody looks for, or did
+        self.searched = set()  # The (GUID, Phase) that somebody looks for, or did
         self.a_priori = a_priori(self.tree.files) if self.tree else []
 
-    def _is_there(self, guid):
+    def _is_there(self, guid, _phase):
+        """Whether drivers of a phase can get this protocol"""
         return bool(self._interfaces(guid))
 
-    def _meet(self, file):
-        """Gets what a File depends on, as far as that is possible"""
-        data = expression(file, self.PHASE, self.lines.append)
+    def _meet(self, file, phase):
+        """Gets what a File depends on in a phase, as far as that is possible"""
+        data = expression(file, phase, self.lines.append)
         if data is None:
             return
         first = depex.after(data)
         if first:
-            self._run_file(self._file(first), '')
+            self._run_file(self._file(first), '', phase)
         for guid in depex.guids(data):
-            if depex.is_met(data, _There(self)):
+            if depex.is_met(data, _There(self, phase)):
                 break
-            self._find(guid, file)
+            self._find(guid, file, phase)
 
     def _unmet(self, file):
         """The GUIDs that a File depends on and that aren't there, if it can't start without them"""
         data = expression(file, self.PHASE)
-        if data is None or file.guid in self.a_priori or depex.is_met(data, _There(self)):
+        if data is None or file.guid in self.a_priori or depex.is_met(data, _There(self, self.PHASE)):
             return []
-        return [guid for guid in depex.guids(data) if not self._is_there(guid)]
+        return [guid for guid in depex.guids(data) if not self._is_there(guid, self.PHASE)]
 
     def _file(self, guid):
         """The first File with code that has this GUID, or None"""
         return next((file for file in self.tree.files if file.guid == guid and file.module), None)
 
-    def _find(self, guid, wanted_by):
+    def _phase_of(self, file):
+        """The one that a File runs in if nobody says which"""
+        return next((phase for phase in (self.PHASE, *self.PHASE.others) if file.kind in phase.files), self.PHASE)
+
+    def _find(self, guid, wanted_by, phase):
         """Runs one driver after another until one has installed a protocol. For a driver that runs a priori, those in
         front of it in the list have to do"""
-        if self._is_there(guid):
+        if self._is_there(guid, phase):
             return
         files = self.tree.files
         if wanted_by.guid in self.a_priori:
             before = self.a_priori[:self.a_priori.index(wanted_by.guid)]
             files = [file for file in files if file.guid in before]
-        elif guid in self.searched:
+        elif (guid, phase) in self.searched:
             return
         else:
-            self.searched.add(guid)
-        files = [file for file in candidates(files, guid, _There(self), self.a_priori, self.PHASE)
-                 if file not in self.ran]
-        for number, file in enumerate(files):
-            if self._is_there(guid):
+            self.searched.add((guid, phase))
+        found = [(file, one) for one in (*phase.others, phase)
+                 for file in candidates(files, guid, _There(self, one), self.a_priori, one)]
+        for number, (file, one) in enumerate(pair for pair in found if pair not in self.ran):
+            if self._is_there(guid, phase):
                 return
             if number >= self.options.most_candidates:
-                self._note_driver(file, Driver(file.guid, file.name, guid, Ending(
+                self._note_driver((file, one), Driver(file.guid, file.name, guid, Ending(
                     'limit', 0, 0, 'more than %d drivers could install it' % self.options.most_candidates),
                     file.reference))
                 continue
-            self._run_file(file, guid)
+            self._run_file(file, guid, one)
 
-    def _note_driver(self, file, driver):
-        self.ran[file] = driver
+    def _note_driver(self, key, driver):
+        self.ran[key] = driver
         self.others.append(driver)
 
-    def _run_file(self, file, wanted_for):
+    def _run_file(self, file, wanted_for, phase):
         """Runs a driver, and before it those that it depends on itself. It runs too if something is missing then"""
-        if file is None or file in self.ran or file is self.main.file:
+        key = file, phase
+        if file is None or key in self.ran or file is self.main.file and phase == self.PHASE:
             return
-        if file in self.left_out:
-            self._note_driver(file, self.left_out[file])
+        if key in self.left_out:
+            self._note_driver(key, self.left_out[key])
             return
-        self.ran[file] = None
+        self.ran[key] = None
         if not self.options.alone:
-            self._meet(file)
-        ending = self._run_limited(file)
+            self._meet(file, phase)
+        ending = self._run_limited(file, phase)
         driver = Driver(file.guid, file.name, wanted_for, ending, file.reference)
         if ending.kind == 'limit':
-            raise TooLong(file, driver)
-        self._note_driver(file, driver)
+            raise TooLong(key, driver)
+        self._note_driver(key, driver)
 
-    def _run_limited(self, file):
+    def _run_limited(self, file, phase):
         seconds, self.machine.seconds = self.machine.seconds, self.options.needed_seconds
         try:
             if loader.load(file.module).bits != self.machine.bits:
                 return Ending('fault', 0, 0, 'it is for another kind of processor')
-            return self._run(self._load(file.guid, file.module, file))
+            return self._run(self._load(file.guid, file.module, file, phase))
         except loader.DamagedModule as error:
             return Ending('fault', 0, 0, str(error))
         finally:
@@ -160,9 +167,9 @@ class Needed:
 
 
 class _There:
-    """The protocols that a phase has, for expressions"""
-    def __init__(self, phase):
-        self._phase = phase
+    """The protocols that the drivers of a phase can get, for expressions"""
+    def __init__(self, runner, phase):
+        self._runner, self._phase = runner, phase
 
     def __contains__(self, guid):
-        return self._phase._is_there(guid)
+        return self._runner._is_there(guid, self._phase)

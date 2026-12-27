@@ -7,6 +7,7 @@ import zlib
 from uefiemulate import volumes
 
 RAW, FREEFORM, SEC_CORE, PEIM, DXE_DRIVER, VOLUME, PAD = 0x01, 0x02, 0x03, 0x06, 0x07, 0x0B, 0xF0
+SMM_DRIVER, COMBINED_SMM_DRIVER, SMM_DEPEX = 0x0A, 0x0C, 0x1C
 GUID_DEFINED, PE32, TE, DXE_DEPEX, NAME, VOLUME_SECTION, RAW_SECTION = 0x02, 0x10, 0x12, 0x13, 0x15, 0x17, 0x19
 ZLIB = '5A115A11-0000-4000-8000-000000000000'  # How the tests pack data
 LARGE = 0x01  # The attribute of a file with a long size

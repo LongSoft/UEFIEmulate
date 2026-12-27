@@ -1,0 +1,392 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import os
+
+import drivers
+import images
+import trees
+from drivers import ONE, THREE, TWO, error
+from test_needed import AND, END, push
+from uefiemulate import smm, tree
+from uefiemulate.smm import Handler
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smm.h')) as header:
+    HEADER = header.read()
+READY_TO_LOCK, END_OF_DXE = '47B7FA8C-F4BD-4AF6-8200-333086F0D2C8', '24E70042-D5C5-4260-8C39-0AD3AA32E93D'
+FOUR, FIVE = drivers.FOUR, '55550000-0000-4000-8000-000000000000'
+SMRAM, SMRAM_END = 0x20000000, 0x21000000
+
+
+def build(body, more='', bits=64):
+    """A driver as drivers.build() makes one, which has the table `smm` too"""
+    return drivers.build('#line 1\nSmm* smm = smm_table(system);\n(void)smm;\n#line 1\n' + body, HEADER + more, bits)
+
+
+def file(guid, kind, module, dxe=None, inside=None):
+    """What it depends on in each phase"""
+    needs = (images.DXE_DEPEX, dxe), (images.SMM_DEPEX, inside)
+    parts = [images.section(number, data + END) for number, data in needs if data]
+    return images.file(guid, kind, images.sections(*parts, images.section(images.PE32, module)))
+
+
+class Runs(drivers.Drivers):
+    def run_one(self, module, image=b'', **options):
+        self.log = []
+        found = tree.read(*trees.tree(image)) if image else None
+        runner = smm.Smm(image, smm.Options(**options), self.log.append, found)
+        self.addCleanup(runner.close)
+        return runner, runner.run(module)
+
+    def results(self, body, more='', image=b'', **options):
+        return [self.run_one(build(body, more, bits), image, **options)[1] for bits in self.BITS]
+
+
+class Smm(Runs):
+    def test_table(self):
+        self.check('''
+    static const Guid HOBS = { 0x7739F24C, 0x93D7, 0x11D4, { 0x9A, 0x3A, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D } };
+    u8 is_inside = 0;
+    Base* base = 0;
+    CHECK(boot->locate(&SMM_BASE, 0, (void**)&base) == 0 && base->in_smm(base, &is_inside) == 0 && is_inside == 1);
+    CHECK(base->in_smm(base, 0) == ERROR(INVALID) && base->table(base, 0) == ERROR(INVALID));
+    CHECK(smm && smm->header.signature == 0x54534D53 && IN_SMM(smm) && IN_SMM(entry) && !IN_SMM(system));
+    CHECK(smm->processor == 0 && smm->processors == 1 && smm->state_sizes[0] >= 0x200 && IN_SMM(smm->states[0]));
+    CHECK(smm->table_count == 1 && same(&smm->tables[0].guid, &HOBS, 16) && *(u16*)smm->tables[0].table == 1);
+    CHECK(IN_SMM(smm->tables[0].table));
+    CHECK(smm->table(smm, &ONE, &base, 4) == 0 && smm->table_count == 2 && smm->tables[1].table == &base);
+    CHECK(smm->table(smm, &ONE, 0, 0) == 0 && smm->table_count == 1);
+    CHECK(smm->table(smm, &ONE, 0, 0) == ERROR(NOT_FOUND) && smm->table(smm, 0, 0, 0) == ERROR(INVALID));
+    CHECK(system->table_count == 2);
+    return 0;''')
+
+    def test_memory(self):
+        self.check('''
+    void *a = 0, *b = 0, *c = 0;
+    u64 page = 0, second = 0;
+    CHECK(smm->pool(6, 100, &a) == 0 && IN_SMM(a) && smm->pool(6, 100, &b) == 0 && a != b);
+    CHECK(boot->pool(4, 100, &c) == 0 && !IN_SMM(c));
+    CHECK(smm->free_pool(c) == ERROR(INVALID) && boot->free_pool(a) == ERROR(INVALID));
+    CHECK(smm->free_pool(a) == 0 && smm->free_pool(a) == ERROR(INVALID) && boot->free_pool(c) == 0);
+    CHECK(smm->pages(ANYWHERE, 6, 2, &page) == 0 && IN_SMM(page));
+    CHECK(boot->free_pages(page, 2) == ERROR(NOT_FOUND) && smm->free_pages(page, 2) == 0);
+    second = page;
+    CHECK(smm->pages(AT, 6, 2, &second) == 0 && second == page);
+    second = 0x10000000;
+    CHECK(smm->pages(BELOW, 6, 1, &second) == ERROR(RESOURCES) && smm->pages(AT, 6, 1, &second) == ERROR(NOT_FOUND));
+    CHECK(smm->pages(ANYWHERE, 6, 0x1000, &page) == ERROR(RESOURCES));
+    return 0;''')
+
+    def test_protocols(self):
+        """What is installed in SMM isn't there outside, and the other way round"""
+        for result in self.check('''
+    void *handle = 0, *other = 0, *it = 0, *found[4];
+    size bytes = sizeof(found);
+    CHECK(smm->install(&handle, &ONE, 0, &bytes) == 0 && handle && boot->install(&other, &TWO, 0, &handle) == 0);
+    CHECK(smm->locate(&ONE, 0, &it) == 0 && it == &bytes && smm->get(handle, &ONE, &it) == 0 && it == &bytes);
+    CHECK(boot->locate(&ONE, 0, &it) == ERROR(NOT_FOUND) && boot->get(handle, &ONE, &it) == ERROR(INVALID));
+    CHECK(smm->locate(&TWO, 0, &it) == ERROR(NOT_FOUND) && boot->locate(&TWO, 0, &it) == 0 && it == &handle);
+    CHECK(smm->install(&handle, &ONE, 0, 0) == ERROR(INVALID) && smm->install(&handle, &TWO, 0, 0) == 0);
+    CHECK(smm->handles(BY_PROTOCOL, &ONE, 0, &bytes, found) == 0 && bytes == sizeof(void*) && found[0] == handle);
+    CHECK(smm->uninstall(handle, &ONE, 0) == ERROR(NOT_FOUND) && smm->uninstall(handle, &ONE, &bytes) == 0);
+    CHECK(smm->locate(&ONE, 0, &it) == ERROR(NOT_FOUND));
+    return 0;'''):
+            self.assertEqual(result.installed, [ONE, TWO, TWO])
+            self.assertEqual(result.missing, [ONE, TWO])
+
+    def test_notifications(self):
+        """They run before the function that installs is through, also one inside another"""
+        for bits, result in zip(self.BITS, self.check('''
+    void *key = 0, *other = 0, *handle = 0, *it = 0;
+    table = smm;
+    CHECK(smm->install(&handle, &THREE, 0, 0) == 0);
+    CHECK(smm->notify(&ONE, on_one, &key) == 0 && key && smm->notify(&TWO, on_two, &other) == 0 && other != key);
+    CHECK(smm->notify(&THREE, on_two, &other) == 0 && smm->notify(&FOUR, on_two, &other) == 0 && !count);
+    CHECK(boot->install(&handle, &ONE, 0, 0) == ERROR(INVALID) && !count);
+    handle = 0;
+    CHECK(smm->install(&handle, &ONE, 0, &key) == 0 && count == 0x12 && last == handle);
+    CHECK(smm->locate(&ONE, key, &it) == 0 && it == &key && smm->locate(&ONE, key, &it) == ERROR(NOT_FOUND));
+    CHECK(smm->notify(&TWO, 0, &key) == ERROR(NOT_FOUND) && smm->notify(&ONE, 0, &key) == 0);
+    handle = 0;
+    CHECK(smm->install(&handle, &ONE, 0, 0) == 0 && count == 0x12 && smm->notify(0, on_one, &key) == ERROR(INVALID));
+    return 0;''', '''
+static Smm* table;
+static size count;
+static void* last;
+static size on_two(const Guid* guid, void* interface, void* handle)
+{
+    if (same(guid, &TWO, 16) && interface == &count && IN_SMM(guid))
+        count = count << 4 | 2;
+    return ERROR(NOT_FOUND);
+}
+static size on_one(const Guid* guid, void* interface, void* handle)
+{
+    void* mine = 0;
+    count = same(guid, &ONE, 16) && interface;
+    last = handle;
+    return table->install(&mine, &TWO, 0, &count);
+}''')):
+            self.assertEqual([(name, ending[:2]) for name, ending in result.notifications],
+                             [(TWO, ('returned', error(14, bits))), (ONE, ('returned', 0))])
+            self.assertEqual(result.waits_for, [FOUR])
+
+    def test_handlers(self):
+        for result in self.check('''
+    void *one = 0, *two = 0, *three = 0;
+    CHECK(smm->handler(on_smi, &ONE, &one) == 0 && one && smm->handler(on_smi, 0, &two) == 0 && two != one);
+    CHECK(smm->handler(on_smi, &TWO, &three) == 0 && smm->remove_handler(three) == 0);
+    CHECK(smm->remove_handler(three) == ERROR(INVALID) && smm->handler(0, &ONE, &three) == ERROR(INVALID));
+    CHECK(smm->handler(on_smi, &ONE, 0) == ERROR(INVALID));
+    return 0;''', '''
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) { return 0; }'''):
+            self.assertEqual([(one.kind, one.name) for one in result.handlers], [('guid', ONE), ('any', None)])
+            self.assertTrue(all(SMRAM <= one.function < SMRAM_END for one in result.handlers))
+
+    def test_manage(self):
+        """One handler after another gets its turn, until one of them was meant"""
+        self.check('''
+    void* handle = 0;
+    size bytes = 4;
+    u32 data = 0;
+    static const size SUCCESS[] = { 0 }, QUIESCED[] = { OWN | 1 }, WAITING[] = { OWN }, FAILED[] = { ERROR(OWN) };
+    CHECK(smm->manage(&ONE, 0, &data, &bytes) == ERROR(NOT_FOUND) && smm->manage(0, 0, 0, 0) == ERROR(NOT_FOUND));
+    CHECK(smm->handler(on_smi, &ONE, &first) == 0 && !calls);
+    CHECK(smm->manage(&ONE, WAITING, &data, &bytes) == *WAITING && calls == 1 && data == 4 && bytes == 5);
+    CHECK(smm->manage(&TWO, WAITING, &data, &bytes) == ERROR(NOT_FOUND) && smm->manage(0, 0, 0, 0) == ERROR(NOT_FOUND));
+    CHECK(smm->handler(on_smi, &ONE, &handle) == 0 && smm->handler(on_smi, 0, &handle) == 0);
+    CHECK(smm->manage(&ONE, SUCCESS, &data, &bytes) == 0 && calls == 2);
+    CHECK(smm->manage(&ONE, QUIESCED, &data, &bytes) == 0 && calls == 4);
+    CHECK(smm->manage(&ONE, FAILED, &data, &bytes) == *FAILED && calls == 5);
+    CHECK(smm->manage(&ONE, WAITING, &data, &bytes) == *WAITING && calls == 7);
+    CHECK(smm->handler(on_smi, 0, &handle) == 0 && smm->manage(0, SUCCESS, &data, &bytes) == 0 && calls == 9);
+    CHECK(smm->manage(0, 0, &data, &bytes) == 0 && calls == 11 && smm->manage(&ONE, SUCCESS, &data, &bytes) == 0);
+    CHECK(smm->manage(0, 0, &data, &bytes) == 0 && calls == 14);
+    return 0;''', '''
+#define OWN ((size)1 << (sizeof(size) * 8 - 3))
+static void* first;
+static int calls;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    calls++;
+    if (handle == first)
+        *(u32*)buffer = (u32)(*bytes)++;
+    return context ? *(const size*)context : calls & 1 ? 0 : OWN;
+}''')
+
+    def test_sources(self):
+        """The protocols for each kind of SMI. The number of a software SMI is unique"""
+        more = '''
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) { return 0; }
+static Source* source(Smm* smm, const Guid* guid)
+{
+    void* it = 0;
+    return smm->locate(guid, 0, &it) ? 0 : it;
+}'''
+        for bits, result in zip(self.BITS, self.check('''
+    void *handle = 0, *first = 0;
+    size number = 0x42;
+    struct { u32 kind, phase; } sleep = { 3, 0 };
+    struct { u64 period, step; } timer = { 640000, 320000 };
+    struct { u32 kind; void* device; } usb = { 1, 0 };
+    struct { u16 address, bytes; u32 kind; } trap = { 0x70, 2, 2 };
+    u64 gpi = 5;
+    u32 phase = 1;
+    Source* it = source(smm, &SOFTWARE);
+    CHECK(it && it->more == 0xFF && it->add(it, on_smi, &number, &first) == 0 && first);
+    CHECK(it->add(it, on_smi, &number, &handle) == ERROR(INVALID));
+    number = ~(size)0;
+    CHECK(it->add(it, on_smi, &number, &handle) == 0 && number < 0x100 && number != 0x42);
+    number = 0x100;
+    CHECK(it->add(it, on_smi, &number, &handle) == ERROR(INVALID) && it->add(it, on_smi, 0, &handle) == ERROR(INVALID));
+    CHECK(it->add(it, 0, &number, &handle) == ERROR(INVALID) && it->remove(it, first) == 0);
+    CHECK(it->remove(it, first) == ERROR(INVALID));
+    CHECK((it = source(smm, &SLEEP)) && it->add(it, on_smi, &sleep, &handle) == 0);
+    CHECK((it = source(smm, &TIMER)) && it->add(it, on_smi, &timer, &handle) == 0);
+    CHECK((it = source(smm, &USB)) && it->add(it, on_smi, &usb, &handle) == 0);
+    CHECK((it = source(smm, &GPI)) && it->add(it, on_smi, &gpi, &handle) == 0);
+    CHECK((it = source(smm, &STANDBY)) && it->add(it, on_smi, &phase, &handle) == 0);
+    CHECK((it = source(smm, &POWER)) && it->add(it, on_smi, &phase, &handle) == 0);
+    CHECK((it = source(smm, &IO_TRAP)) && it->add(it, on_smi, &trap, &handle) == 0 && !(trap.address = 0));
+    CHECK(it->add(it, on_smi, &trap, &handle) == 0 && trap.address);
+    CHECK(boot->locate(&SOFTWARE, 0, &first) == ERROR(NOT_FOUND));
+    return 0;''', more)):
+            self.assertEqual([(one.kind, one.name) for one in result.handlers], [
+                ('software', 0xFF), ('sleep', 3), ('timer', 640000), ('usb', 1), ('gpi', 5), ('standby-button', 1),
+                ('power-button', 1), ('io-trap', 0x70), ('io-trap', 0x2000)])
+            self.assertEqual(result.handlers[1], Handler('sleep', 3, result.handlers[0].function,
+                                                         bytes([3, 0, 0, 0, 0, 0, 0, 0])))
+            self.assertEqual(len(result.handlers[3].context), 8 if bits == 32 else 16)
+
+    def test_shorter_interval(self):
+        self.check('''
+    static const Guid GUID = { 0x4CEC368E, 0x8E8E, 0x4D71, { 0x8B, 0xE1, 0x95, 0x8C, 0x45, 0xFC, 0x8A, 0x53 } };
+    struct Timer { void *add, *remove; size (*next)(struct Timer*, u64** step); } *it = 0;
+    u64* step = 0;
+    u64 last = ~0ull;
+    int count = 0;
+    CHECK(smm->locate(&GUID, 0, (void**)&it) == 0);
+    for (; it->next(it, &step) == 0 && step && count < 100; count++) {
+        CHECK(*step < last && *step);
+        last = *step;
+    }
+    CHECK(count && count < 100 && !step);
+    return 0;''')
+
+    def test_hardware(self):
+        """The state that the processor saved, the memory of SMM, and the way in"""
+        for result in self.check('''
+    static const Guid STATE = { 0xEB346B97, 0x975F, 0x4A9F, { 0x8B, 0x22, 0xF8, 0xE9, 0x2B, 0xB3, 0xD5, 0x69 } };
+    static const Guid ACCESS = { 0xC2702B74, 0x800C, 0x4131, { 0x87, 0x46, 0x8F, 0xB5, 0xB8, 0x9C, 0xE4, 0xAC } };
+    static const Guid CONTROL = { 0x843DC720, 0xAB1E, 0x42CB, { 0x93, 0x57, 0x8A, 0x00, 0x78, 0xF3, 0x56, 0x1B } };
+    struct State {
+        size (*read)(struct State*, size width, u32 which, size processor, void* value);
+        size (*write)(struct State*, size width, u32 which, size processor, const void* value);
+    } *state = 0;
+    struct Memory {
+        void *open, *close, *lock;
+        size (*areas)(struct Memory*, size* bytes, u64* areas);
+        u8 is_locked, is_open;
+    } *memory = 0;
+    struct { size (*trigger)(void*, u8* command, u8* data, u8 is_periodic, size interval); void* clear; } *control = 0;
+    u64 value = 7, area[8] = { 0 };
+    u8 command = 0x42;
+    size bytes = 0;
+    CHECK(smm->locate(&STATE, 0, (void**)&state) == 0 && state->read(state, 4, 38, 0, &value) == 0 && value == 0);
+    value = 0x1234;
+    CHECK(state->write(state, 8, 39, 0, &value) == 0 && (value = 0) == 0);
+    CHECK(state->read(state, 8, 39, 0, &value) == 0 && value == 0x1234 && state->read(state, 8, 39, 0, 0));
+    CHECK(state->read(state, 3, 38, 0, &value) == ERROR(INVALID) && state->read(state, 4, 38, 1, &value));
+    CHECK(state->read(state, 4, 99, 0, &value) == ERROR(NOT_FOUND));
+    CHECK(boot->locate(&ACCESS, 0, (void**)&memory) == 0 && !memory->is_locked && memory->is_open);
+    CHECK(memory->areas(memory, &bytes, 0) == ERROR(TOO_SMALL) && bytes && bytes <= sizeof(area));
+    CHECK(memory->areas(memory, &bytes, area) == 0 && area[0] == 0x20000000 && area[1] == area[0]);
+    CHECK(area[2] == 0x1000000 && boot->locate(&CONTROL, 0, (void**)&control) == 0);
+    CHECK(control->trigger(control, &command, 0, 0, 0) == 0);
+    return 0;'''):
+            self.assertIn('software SMI 42h', result.made_up)
+            self.assertIn('saved register RAX', result.made_up)
+            self.assertNotIn('saved register RBX', result.made_up)
+
+    def test_registers(self):
+        for result in self.check('''
+    static const Guid IO = { 0x3242A9D8, 0xCE70, 0x4AA0, { 0x95, 0x5D, 0x5E, 0x7B, 0x14, 0x0D, 0xE4, 0xD2 } };
+    Accesses* it = 0;
+    u32 value = 0;
+    u16 port = 0x1234;
+    CHECK(smm->memory.read(&smm->memory, 2, (size)&port & ~(size)3, 1, &value) == 0);
+    CHECK(smm->ports.read(&smm->memory, 1, 0x500, 1, &value) == 0 && (u16)value == 0x5678);
+    CHECK(smm->locate(&IO, 0, (void**)&it) == 0 && it->read(it, 1, (size)&port, 1, &value) == 0 && (u16)value == port);
+    return 0;'''.replace('it->read(', 'it[0].read('), ports={0x500: 0x5678}):
+            self.assertFalse(result.made_up)
+
+    def test_variables(self):
+        for result in self.check('''
+    static const Guid GUID = { 0xED32D533, 0x99E6, 0x4209, { 0x9C, 0xC0, 0x2D, 0x72, 0xCD, 0xD9, 0x98, 0xA7 } };
+    static const u16 a[] = { 65, 0 }, b[] = { 66, 0 };
+    struct {
+        size (*get)(const u16*, const Guid*, u32*, size*, void*);
+        size (*next)(size*, u16*, Guid*);
+        size (*set)(const u16*, const Guid*, u32, size, const void*);
+        size (*room)(u32, u64*, u64*, u64*);
+    } *it = 0;
+    u8 data[4] = { 0 };
+    size bytes = 4;
+    CHECK(smm->locate(&GUID, 0, (void**)&it) == 0 && it->get(a, &ONE, 0, &bytes, data) == 0 && bytes == 2);
+    CHECK(data[1] == 9 && it->set(b, &ONE, 7, 1, data + 1) == 0 && (bytes = 4));
+    CHECK(system->runtime->variable(b, &ONE, 0, &bytes, data) == 0 && bytes == 1 && data[0] == 9);
+    return 0;''', variables={(ONE, 'A'): (7, b'\x08\x09')}):
+            self.assertEqual(result.variables, [(ONE, 'A', 'read'), (ONE, 'B', 'written'), (ONE, 'B', 'read')])
+
+    def test_status_codes(self):
+        for result in self.check('''
+    static const Guid GUID = { 0x6AFD2B77, 0x98C1, 0x4ACD, { 0xA6, 0xF9, 0x8A, 0x94, 0x39, 0xDE, 0x0F, 0xB1 } };
+    struct Codes { size (*report)(struct Codes*, u32, u32, u32, const Guid*, void*); } *it = 0;
+    return smm->locate(&GUID, 0, (void**)&it) || it->report(it, 2, 0x1234, 0, 0, 0);'''):
+            self.assertEqual(result.statuses, [(2, 0x1234)])
+
+    def test_ready_to_lock(self):
+        """The boot services are gone behind it, but not yet while drivers hear of it"""
+        more = '''
+static System* all;
+static size on_end(const Guid* guid, void* interface, void* handle) { all->boot->stall(1); return 0; }
+static size on_lock(const Guid* guid, void* interface, void* handle) { all->boot->stall(1); return 0; }
+static void on_boot(void* event, void* context) { all->boot->stall(1); }'''
+        body = '''
+    void* key = 0;
+    all = system;
+    CHECK(smm->notify(&END_OF_DXE, on_end, &key) == 0 && smm->notify(&READY_TO_LOCK, on_lock, &key) == 0);
+    CHECK(boot->event_ex(0x200, 8, on_boot, 0, &READY_TO_BOOT, &key) == 0);
+    return 0;'''
+        for result in self.results(body, more, events=('end-of-dxe', 'ready-to-lock')):
+            self.assertEqual([(name, ending.kind) for name, ending in result.notifications],
+                             [('smm-end-of-dxe', 'returned'), ('smm-ready-to-lock', 'returned')])
+            self.assertEqual(result.ending[:2], ('returned', 0))
+            self.assertEqual(result.waits_for, ['ready-to-boot'])
+        for result in self.results(body, more, events=('ready-to-lock', 'ready-to-boot')):
+            self.assertEqual(result.ending.kind, 'fault')
+            self.assertIn('Stall', result.ending.reason)
+            self.assertIn('ready-to-lock', result.ending.reason)
+            self.assertEqual(result.waits_for, ['smm-end-of-dxe'])
+
+    def test_events_from_outside(self):
+        """An event of the boot services is for code outside of SMM, but one can ask for it from inside"""
+        for result in self.results('''
+    void* event = 0;
+    return boot->event_ex(0x200, 8, on_event, 0, &GROUP, &event);''', '''
+static void on_event(void* event, void* context) { }
+static const Guid GROUP = { 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };''',
+                                   events=('end-of-dxe',)):
+            self.assertEqual([name for name, _ in result.notifications], ['end-of-dxe'])
+
+
+INSIDE = '''
+    void *handle = 0, *base = 0;
+    u8 is_inside = 9;
+    if (boot->locate(&SMM_BASE, 0, &base) || ((Base*)base)->in_smm(base, &is_inside) || is_inside != %d)
+        return ERROR(INVALID);
+    return %s->install(&handle, &%s, 0, 0);'''
+
+
+class Needed(Runs):
+    def run_with(self, body, expression, *files, **options):
+        """Runs a driver out of an image that has others: (GUID, kind, body, what it depends on)"""
+        found = []
+        for bits in self.BITS:
+            module = build(body, bits=bits)
+            image = images.volume([file(ONE, images.SMM_DRIVER, module, inside=expression), *(
+                file(guid, kind, build(text, bits=bits), **needs) for guid, kind, text, needs in files)], 0x80000)
+            found.append(self.run_one(module, image, **options)[1])
+        return found
+
+    def test_both_phases(self):
+        """What a driver depends on can come from inside and from outside of SMM"""
+        for result in self.run_with(
+                'void* it; CHECK(!smm->locate(&TWO, 0, &it) && !boot->locate(&THREE, 0, &it)); return 0;',
+                push(TWO) + push(THREE) + AND, (TWO, images.SMM_DRIVER, INSIDE % (1, 'smm', 'TWO'), {}),
+                (THREE, images.DXE_DRIVER, INSIDE % (0, 'boot', 'THREE'), {})):
+            self.assertEqual(result.ending[:2], ('returned', 0))
+            self.assertEqual([(one.guid, one.wanted_for, one.ending[:2]) for one in result.drivers],
+                             [(TWO, TWO, ('returned', 0)), (THREE, THREE, ('returned', 0))])
+            self.assertFalse(result.unmet)
+            self.assertEqual([one for one in result.found if one[1]], [(TWO, TWO), (THREE, THREE)])
+
+    def test_outside_does_not_see_inside(self):
+        """A DXE driver can't depend on a protocol of SMM"""
+        for result in self.run_with(
+                'return 0;', push(TWO) + push(THREE) + AND, (TWO, images.SMM_DRIVER, INSIDE % (1, 'smm', 'TWO'), {}),
+                (THREE, images.DXE_DRIVER, INSIDE % (0, 'boot', 'THREE'), {'dxe': push(FOUR)}),
+                (FOUR, images.SMM_DRIVER, INSIDE % (1, 'smm', 'FOUR'), {})):
+            self.assertEqual([one.guid for one in result.drivers], [TWO, THREE])
+
+    def test_combined(self):
+        """A driver for both phases runs in each one that it is needed for"""
+        body = '''
+    void *handle = 0, *base = 0;
+    u8 is_inside = 9;
+    if (boot->locate(&SMM_BASE, 0, &base) || ((Base*)base)->in_smm(base, &is_inside))
+        return ERROR(INVALID);
+    return is_inside ? smm->install(&handle, &TWO, 0, 0) : boot->install(&handle, &THREE, 0, 0);'''
+        for result in self.run_with('return 0;', push(THREE) + push(TWO) + AND,
+                                    (FIVE, images.COMBINED_SMM_DRIVER, body, {})):
+            self.assertEqual([(one.guid, one.wanted_for, one.ending[:2]) for one in result.drivers],
+                             [(FIVE, THREE, ('returned', 0)), (FIVE, TWO, ('returned', 0))])
+            self.assertFalse(result.unmet)
+

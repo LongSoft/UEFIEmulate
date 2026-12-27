@@ -15,12 +15,17 @@ END_OF_DXE = '02CE967A-DD7E-4FFC-9EE7-810CF0470880'
 READY_TO_BOOT, AFTER_READY_TO_BOOT = '7CE88FB3-4BD7-4679-87A8-A8D8DEE50D2B', '3A2A00AD-98B9-4CDF-A478-702777F1C10B'
 BEFORE_EXIT_BOOT, EXIT_BOOT = '8BE0E274-3970-4B44-80C5-1AB9502F3BFC', '27ABF055-B1B8-4C26-8048-748F37BAA2DF'
 ADDRESS_CHANGE = '13FA7698-C831-49C7-87EA-8F43FCC25196'
+READY_TO_LOCK = '60FF8964-E906-41D0-AFED-F241E974E08E'
+SMM_END_OF_DXE, SMM_READY_TO_LOCK = '24E70042-D5C5-4260-8C39-0AD3AA32E93D', '47B7FA8C-F4BD-4AF6-8200-333086F0D2C8'
+PROTOCOLS = READY_TO_LOCK, SMM_END_OF_DXE, SMM_READY_TO_LOCK  # No groups of events, but drivers wait for them like that
 # What the user can let happen when the entry is over, with the groups that hear of it one after another
-MOMENTS = {'end-of-dxe': (END_OF_DXE,), 'ready-to-boot': (READY_TO_BOOT, AFTER_READY_TO_BOOT),
+MOMENTS = {'end-of-dxe': (END_OF_DXE,), 'ready-to-lock': (READY_TO_LOCK,),
+           'ready-to-boot': (READY_TO_BOOT, AFTER_READY_TO_BOOT),
            'exit-boot-services': (BEFORE_EXIT_BOOT, EXIT_BOOT), 'virtual-address-change': (ADDRESS_CHANGE,)}
 NAMES = {END_OF_DXE: 'end-of-dxe', READY_TO_BOOT: 'ready-to-boot', AFTER_READY_TO_BOOT: 'after-ready-to-boot',
          BEFORE_EXIT_BOOT: 'before-exit-boot-services', EXIT_BOOT: 'exit-boot-services',
-         ADDRESS_CHANGE: 'virtual-address-change'}
+         ADDRESS_CHANGE: 'virtual-address-change', READY_TO_LOCK: 'ready-to-lock',
+         SMM_END_OF_DXE: 'smm-end-of-dxe', SMM_READY_TO_LOCK: 'smm-ready-to-lock'}
 GUID = re.compile(r'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
 OWN_SIGNAL, CHECK, WAIT, A_TIMER = 'SignalEvent', 'CheckEvent', 'WaitForEvent', 'timer'  # Causes of notifications
 
@@ -37,6 +42,7 @@ class Event:
         self.address, self.kind, self.level = address, kind, level
         self.function, self.context, self.group = function, context, group
         self.is_signaled, self.timer, self.was_told = False, CANCEL, False
+        self.arguments, self.running_level, self.has_status = (address, context), level, False
 
 
 class Registration:
@@ -72,13 +78,13 @@ class Events:
         if due is None:
             return then()
         event, cause = due
-        before, self.level = self.level, event.level
+        before, self.level = self.level, event.running_level
 
-        def after(_):
+        def after(value):
             self.level = before
-            self._note_ending(event, cause, Ending('returned', 0, event.function, ''))
+            self._note_ending(event, cause, Ending('returned', value if event.has_status else 0, event.function, ''))
             return self._run_due(then)
-        return self.machine.invoke(event.function, (event.address, event.context), after)
+        return self.machine.invoke(event.function, event.arguments, after)
 
     def _call_due(self):
         """Runs what is due while no code of a driver runs. Returns the Ending of one of the module's that didn't
@@ -89,11 +95,11 @@ class Events:
             if due is None:
                 return None
             event, cause = due
-            self.level = event.level
-            ending = self.machine.call(event.function, event.address, event.context)
+            self.level = event.running_level
+            ending = self.machine.call(event.function, *event.arguments)
             self.level = APPLICATION
-            if ending.kind == 'returned':
-                ending = ending._replace(value=0)  # A notification has no status
+            if ending.kind == 'returned' and not event.has_status:
+                ending = ending._replace(value=0)
             self._note_ending(event, cause, ending)
             if ending.kind != 'returned':
                 if self._in_main(event.function):
@@ -121,11 +127,17 @@ class Events:
         """What the user wants to happen after the entry. Returns the Ending of a notification that didn't return"""
         for guids in self.signals:
             for guid in guids:
-                self._signal_group(guid, NAMES.get(guid, guid))
-                ending = self._call_due()
+                ending = self._let_happen(guid)
                 if ending:
                     return ending
         return None
+
+    def _let_happen(self, guid):
+        if guid in PROTOCOLS:
+            self._add(self._new_handle(), guid, 0, None)
+        else:
+            self._signal_group(guid, NAMES.get(guid, guid))
+        return self._call_due()
 
     def _waits_for(self):
         """What would have to happen before notifications of the module come that didn't come yet"""
@@ -134,7 +146,7 @@ class Events:
             if not event.kind & ON_SIGNAL or event.was_told or not self._in_main(event.function):
                 continue
             guids = [one.guid for one in self.registrations.values() if one.event is event]
-            found += [guid for guid in guids if not self.handles.of(guid)]
+            found += [NAMES.get(guid, guid) for guid in guids if not self.handles.of(guid)]
             if event.group:
                 found.append(NAMES.get(event.group, event.group))
             if event.timer != CANCEL:
@@ -266,7 +278,7 @@ class Events:
         for one in list(self.registrations.values()):
             if one.guid == interface.guid:
                 one.new.append(interface)
-                self._signal(one.event, interface.guid)
+                self._signal(one.event, NAMES.get(interface.guid, interface.guid))
 
     def _next_new(self, key):
         """The next interface that came since somebody registered, or None"""
