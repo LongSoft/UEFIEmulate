@@ -195,8 +195,10 @@ def tree_of(image, a):
         if not a.tree_data:
             raise Unusable('--tree needs the data file too, with --tree-data')
         found = tree.read(read(a.tree), read(a.tree_data))
-        if image and found.image != report.described(image):
-            raise Unusable('%s is about another image' % a.tree)
+        if image:
+            known = report.described(image)  # Only these fields are compared: a reader skips the others
+            if {key: (found.image or {}).get(key) for key in known} != known:
+                raise Unusable('%s is about another image' % a.tree)
         return found
     program = a.uefiextract or os.environ.get(PROGRAM_VARIABLE) or next(filter(None, map(shutil.which, PROGRAM)), None)
     if not program and needs_drivers(a):

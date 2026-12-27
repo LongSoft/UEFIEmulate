@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -219,6 +220,18 @@ class Command(unittest.TestCase):
             code, _, errors = self.run_it(ONE, *arguments)
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
+
+    def test_tree_with_a_field_of_its_image_that_is_not_known(self):
+        """A reader skips the fields that it doesn't know, also in the image of a tree"""
+        image = self.packed_image()
+        content, data = trees.tree(image)
+        first, rest = content.split(b'\n', 1)
+        start = json.loads(first)
+        start['image']['name'] = 'unknown'
+        stream = self.file('image.utef', json.dumps(start).encode('utf-8') + b'\n' + rest)
+        code, _, errors = self.run_it(ONE, '--image', self.file('image.bin', image), '--tree', stream,
+                                      '--tree-data', self.file('image.utef.data', data))
+        self.assertEqual((code, errors), (0, ''))
 
     def test_data_that_stays_packed(self):
         """It is named, as the module may be in it, and all else goes on"""
