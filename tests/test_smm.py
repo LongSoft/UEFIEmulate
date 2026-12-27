@@ -7,7 +7,7 @@ import images
 import trees
 from drivers import ONE, THREE, TWO, error
 from test_needed import AND, END, push
-from uefiemulate import machine, smm, tree
+from uefiemulate import machine, report, smm, tree
 from uefiemulate.smm import Handler
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smm.h')) as header:
@@ -451,6 +451,41 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.buffer, b'\xff\xfe\xfd')
                 self.assertEqual({one.place for one in smi.outside}, {'buffer'})
                 self.assertIn('write', {one.kind for one in smi.outside})
+
+    def test_handler_that_the_module_ran_before(self):
+        """The module calls the handler itself before any SMI: the engine keeps the code it translated for that run, and
+        the hooks of the SMI have to see that code too"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    volatile u8* data = buffer;
+    *(volatile u32*)0x13000000 = 7;  /* In the heap, outside of SMRAM and far from the buffer */
+    for (size i = 0; i < *bytes; i++)
+        data[i] ^= 0xFF;
+    return 0;
+}'''
+        body = '''
+    void* handle = 0;
+    u8 local[3] = { 0, 1, 2 };
+    size bytes = 3;
+    size (*volatile direct)(void*, const void*, void*, size*) = on_smi;
+    table = smm;
+    CHECK(smm->handler(on_smi, &ONE, &handle) == 0);
+    CHECK(direct(handle, 0, local, &bytes) == 0 && local[0] == 0xFF);
+    return 0;'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(body, more, bits).smi(ONE, b'\x00\x01\x02')
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual(smi.buffer, b'\xff\xfe\xfd')
+                self.assertNotIn(None, {one.place for one in smi.outside})  # The write of the first block has a place
+
+    def test_report_of_an_access_whose_place_is_unknown(self):
+        """An access that the emulator did not place still gets its line, and the report does not stop"""
+        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', [smm.Access('read', 0x1000, 4, None, 1)], {})
+        lines = report.smi_lines(called, ONE, 32, False)
+        self.assertIn('Outside: read 4 bytes at 1000h, from unknown code', lines)
 
     def test_follows_a_pointer_in_the_buffer(self):
         """The pointer came from outside, and so does what it points to"""

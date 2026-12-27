@@ -395,6 +395,7 @@ class Machine:
                                   lambda _uc, _access, address, size, *_: on_access('read', address, size)),
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE,
                                   lambda _uc, _access, address, size, *_: on_access('write', address, size))]
+        self.uc.ctl_flush_tb()  # Code that the engine translated before, without this hook, would not be told of
 
         def stop():
             for hook in hooks:

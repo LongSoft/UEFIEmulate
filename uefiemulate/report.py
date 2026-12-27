@@ -30,7 +30,10 @@ def smi_lines(called, which, bits, given):
     if given:
         lines.append('Buffer after the call: %s' % called.buffer.hex())
     for one in called.outside:
-        where = 'the buffer' if one.place == smm.BUFFER else 'code at %Xh' % one.place
+        if one.place == smm.BUFFER:
+            where = 'the buffer'
+        else:
+            where = 'code at %Xh' % one.place if one.place is not None else 'unknown code'
         if one.kind == 'run':
             text = 'runs code at %Xh, from %s' % (one.address, where)
         else:
