@@ -8,7 +8,9 @@ import re
 
 FORMAT, VERSION = 'utef', 1
 LARGEST = (1 << 53) - 1
-PATH = re.compile(r'0(?:\.(?:0|[1-9][0-9]*))*')
+PATH = re.compile(r'0(?:\.(?:0|[1-9][0-9]{0,11}))*')  # A row has up to 12 digits, as no image has more items
+GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
+NUMBERED = ('file', 'section')  # The types of items that have a number
 ABOUT_AN_IMAGE = ('tree', 'findings', 'outcome')
 UNICODE_REPLACEMENT = '\ufffd'
 
@@ -151,9 +153,14 @@ def _check_item(item, above, image_size, data_size):
         _field(item, name, int)
     if 'tail' in item:
         _field(item, 'tail', int)
-    if 'guid' in item:
-        _field(item, 'guid', str)
-    _field(item, 'type', str)
+    if 'text' in item and type(item['text']) is not str:
+        raise Refused('the item %s has a text that is no text' % item['path'][:80])
+    kind = _field(item, 'type', str)
+    if kind == 'file' or 'guid' in item:
+        if not GUID.fullmatch(_field(item, 'guid', str)):
+            raise Refused('the item %s has a GUID that is no GUID' % item['path'][:80])
+    if kind in NUMBERED:
+        _field(item, 'number', int)
     at, size = item['at'], size_of(item)
     if above is None:
         first, room, place = 0, image_size, ((at, size),)

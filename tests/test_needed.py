@@ -250,12 +250,34 @@ class Needed(drivers.Drivers):
         self.assertEqual([(kind, reason) for _, (kind, _, _, reason) in result.notifications],
                          [('limit', 'it was still running after 0.5 s')])
 
+    def test_chain_too_long(self):
+        """Drivers that each need the next one run up to a depth. Those deeper are not run, and it is said"""
+        def guid(n):
+            return '%08X-0000-4000-8000-000000000000' % (0xA0000000 + n)
+        module = drivers.build('void* h = 0; return boot->install(&h, &G, 0, 0);',
+                               'static const Guid G = { 0xDEADBEEF, 0, 0x4000, { 0x80 } };')
+        base, main = uuid.UUID('DEADBEEF-0000-4000-8000-000000000000').bytes_le, drivers.build('return 0;')
+        count = 150  # Each one installs the protocol of its number and needs the protocol of the next
+        files = [file(ONE, main, push(guid(0)))] + [
+            file(guid(n + 5000), module.replace(base, uuid.UUID(guid(n)).bytes_le), push(guid(n + 1)))
+            for n in range(count)]
+        result = self.run_one(main, images.volume(files, 0x1000000))[1]
+        self.assertEqual(result.ending[:2], ('returned', 0))
+        reasons = [driver.ending.reason for driver in result.drivers]
+        self.assertEqual(sum('nested more than 100 deep' in reason for reason in reasons), 1, reasons[-3:])
+
     def test_stand_in_asked_for_by_a_driver_before(self):
         main = drivers.build('return 0;', PORTS)
         other = drivers.build('void* it = 0; boot->locate(&THREE, 0, &it); void* h = 0;'
                               ' return boot->install(&h, &TWO, 0, 0);', PORTS)
         result = self.pair(main, other, stand_ins={THREE: 0})
         self.assertEqual((result.stand_ins, result.stand_ins_before), ([], [THREE]))
+
+    def test_interface_that_is_no_pointer(self):
+        """Another driver installs a value that is no pointer, and the module's own lookup still works"""
+        other = drivers.build('void* h = 0; return boot->install(&h, &TWO, 0, (void*)0x7);', PORTS)
+        main = drivers.build('void* it = 0; return boot->locate(&TWO, 0, &it);', PORTS)
+        self.assertEqual(self.pair(main, other).ending[:2], ('returned', 0))
 
 
 if __name__ == '__main__':

@@ -93,11 +93,11 @@ class Reading(unittest.TestCase):
             utef.read(content, data)
         return str(caught.exception)
 
-    def changed(self, number, **fields):
+    def changed(self, index, **fields):
         """The tree with other fields in a line. None takes one out"""
         lines = copy.deepcopy(self.lines)
-        lines[number].update(fields)
-        lines[number] = {name: value for name, value in lines[number].items() if value is not None}
+        lines[index].update(fields)
+        lines[index] = {name: value for name, value in lines[index].items() if value is not None}
         return b''.join(json.dumps(line).encode() + b'\n' for line in lines)
 
     def test_other_data_file(self):
@@ -122,6 +122,17 @@ class Reading(unittest.TestCase):
         for wrong in (None, 5, {}, {'size': 4096}, {'size': '4096', 'sha256': 'ab'}):
             with self.subTest(image=wrong):
                 self.refused(self.changed(0, image=wrong))
+
+    def test_texts_guids_and_numbers(self):
+        """A text is text, a GUID is one, and a file or section has a number"""
+        for at, name, wrong in ((7, 'text', 5), (7, 'text', ['ExampleDxe']), (2, 'guid', 'abc'), (3, 'guid', None),
+                                (3, 'number', None), (3, 'number', 'x'), (4, 'number', None)):
+            with self.subTest(at=at, name=name, wrong=wrong):
+                self.assertIn(name, self.refused(self.changed(at, **{name: wrong})).lower())
+
+    def test_long_paths(self):
+        self.refused(self.changed(7, path='0.' + '9' * 5000))
+        self.refused(self.changed(7, path='0.' + '1' * 13))
 
     def test_numbers(self):
         for wrong in (b'-0', b'1e3', b'NaN', b'9007199254740992', b'9' * 5000):

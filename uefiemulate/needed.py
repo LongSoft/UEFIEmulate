@@ -9,6 +9,7 @@ from uefiemulate.tree import COMBINED_SMM_DRIVER, DXE_DEPEX, DXE_DRIVER, SMM_DEP
 
 A_PRIORI = 'FC510EE7-FFDC-11D4-BD41-0080C73C8881'  # The file with the list of drivers that run before all others
 GUID_SIZE = 16
+MOST_NESTED_DRIVERS = 100  # Drivers that each need the next one, one behind the other. Deeper, they are not run
 # The kind of expression that a phase looks at, the kinds of files that it runs, and the phases whose protocols its
 # drivers can depend on too
 Phase = collections.namedtuple('Phase', 'depex files others', defaults=((),))
@@ -74,6 +75,7 @@ class Needed:
         self.ran = {}  # {(File, Phase): Driver, or None as long as it isn't through}
         self.others = []  # The Drivers in their order
         self.searched = set()  # The (GUID, Phase) that somebody looks for, or did
+        self.nested = 0  # How many drivers are being checked for their dependencies now, one behind the other
         self.a_priori = a_priori(self.tree.files) if self.tree else []
 
     def _is_there(self, guid, _phase):
@@ -145,10 +147,18 @@ class Needed:
         if key in self.left_out:
             self._note_driver(key, self.left_out[key])
             return
+        if self.nested >= MOST_NESTED_DRIVERS:
+            self._note_driver(key, Driver(file.guid, file.name, wanted_for, Ending(
+                'limit', 0, 0, 'its dependencies are nested more than %d deep' % MOST_NESTED_DRIVERS), file.reference))
+            return
         self.ran[key] = None
-        if not self.options.alone:
-            self._meet(file, phase)
-        ending = self._run_limited(file, phase)
+        self.nested += 1
+        try:
+            if not self.options.alone:
+                self._meet(file, phase)
+            ending = self._run_limited(file, phase)
+        finally:
+            self.nested -= 1
         driver = Driver(file.guid, file.name, wanted_for, ending, file.reference)
         if ending.kind == 'limit':
             raise TooLong(key, driver)

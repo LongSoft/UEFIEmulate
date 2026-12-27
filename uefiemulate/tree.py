@@ -11,6 +11,7 @@ DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12
 PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
 DEPEXES = {PEIM: PEI_DEPEX, DXE_DRIVER: DXE_DEPEX, SMM_DRIVER: SMM_DEPEX, COMBINED_SMM_DRIVER: SMM_DEPEX}
 SECONDS = 600  # A large image takes a few
+MOST_NESTED_SECTIONS = 64  # Sections in sections. Those deeper make the tree unusable, as they are no real firmware
 IMAGE, STREAM_DATA = 'bios.bin', 'bios.utef.data'
 
 # files are in the order of the image. problems are sentences about what UEFIExtract couldn't read. image is the
@@ -80,7 +81,7 @@ class File:
 
 
 def _printable(text):
-    return ''.join(letter if letter.isprintable() else utef.UNICODE_REPLACEMENT for letter in text)
+    return ''.join(letter if letter.isprintable() else utef.UNICODE_REPLACEMENT for letter in str(text))
 
 
 def read(content, data):
@@ -108,9 +109,11 @@ def _tree(stream, data):
     def content(item):
         return bytes(data[item['at']:item['at'] + utef.size_of(item)])
 
-    def sections(path):
-        return [Section(one, data, [*sections(one['path']), *(content(i) for i in inside[one['path']]
-                                                              if i['type'] == 'executable-image')])
+    def sections(path, depth=0):
+        if depth > MOST_NESTED_SECTIONS:
+            raise NoTree('sections are nested more than %d deep' % MOST_NESTED_SECTIONS)
+        return [Section(one, data, [*sections(one['path'], depth + 1), *(content(i) for i in inside[one['path']]
+                                                                        if i['type'] == 'executable-image')])
                 for one in inside[path] if one['type'] == 'section']
 
     files, volumes, places, known = [], [], {}, collections.defaultdict(list)

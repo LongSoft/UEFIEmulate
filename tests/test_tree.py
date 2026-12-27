@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import glob
+import json
 import os
 import stat
 import sys
@@ -91,6 +92,51 @@ class Tree(unittest.TestCase):
 
     def test_names_for_a_terminal(self):
         self.assertEqual(read(driver(ONE, b'MZ', images.name('A\x1b[2J\x07B'))).files[0].name, 'A\ufffd[2J\ufffdB')
+
+
+def nested_sections(count):
+    """The UTEF and data of a file with that many sections in each other"""
+    size = 4 * (count + 2)
+    data = bytes(size)
+    items = [{'kind': 'item', 'path': '0', 'type': 'image', 'at': 0, 'header': 0, 'body': size,
+              'place': [{'at': 0, 'size': size}]},
+             {'kind': 'item', 'path': '0.0', 'type': 'volume', 'at': 0, 'header': 0, 'body': size,
+              'place': [{'at': 0, 'size': size}]},
+             {'kind': 'item', 'path': '0.0.0', 'type': 'file', 'guid': ONE, 'number': 7, 'at': 0, 'header': 0,
+              'body': size, 'place': [{'at': 0, 'size': size}]}]
+    path = '0.0.0'
+    for k in range(count):
+        path += '.0'
+        items.append({'kind': 'item', 'path': path, 'type': 'section', 'number': 2, 'at': 4 * k, 'header': 4,
+                      'body': size - 4 * k - 4, 'place': [{'at': 4 * k, 'size': size - 4 * k}]})
+    start = {'kind': 'start', 'format': 'utef', 'version': 1, 'content': 'tree', 'image': trees.described(data),
+             'data': trees.described(data)}
+    return utef.write(start, items, {'kind': 'end', 'exit': 'done', 'exit_code': 0}), data
+
+
+class Damaged(unittest.TestCase):
+    """A tree as UEFIExtract writes it, with one line changed"""
+    def read(self, change):
+        content, data = trees.tree(images.volume([driver(ONE, b'MZ one', images.name('X'))], 0x10000))
+        lines = [json.loads(line) for line in content.splitlines()]
+        change(next(line for line in lines if line.get('type') == 'file'))
+        return tree.read(b''.join(json.dumps(line).encode() + b'\n' for line in lines), data)
+
+    def test_text_and_guid_of_a_file(self):
+        for name, value in (('text', 5), ('text', ['X']), ('guid', 'abc'), ('guid', None), ('number', None)):
+            with self.subTest(name=name, value=value), self.assertRaises(tree.NoTree):
+                self.read(lambda line, name=name, value=value: line.__setitem__(name, value))
+
+    def test_path_with_many_digits(self):
+        with self.assertRaises(tree.NoTree):
+            self.read(lambda line: line.__setitem__('path', '0.' + '9' * 5000))
+
+    def test_sections_in_each_other(self):
+        """Sections nested deeper than real firmware has are refused, and not walked through until the stack runs out"""
+        self.assertEqual(len(tree.read(*nested_sections(60)).files), 1)
+        with self.assertRaises(tree.NoTree) as caught:
+            tree.read(*nested_sections(1100))
+        self.assertIn('nested', str(caught.exception))
 
 
 class Extracting(unittest.TestCase):

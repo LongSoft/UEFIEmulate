@@ -8,7 +8,7 @@ import uuid
 import zlib
 
 from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, Ending, NoMemory
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, BadPointer, Ending, NoMemory
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, NOT_FOUND,
                                OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
@@ -270,9 +270,18 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             place = interface.address + number * size
             if place % PAGE + size > PAGE and place // PAGE * PAGE + PAGE >= owner.end:
                 break  # Nothing has to be behind the last page of a driver
-            address = self.machine.number(place)
+            address = self._pointer_at(place)
+            if address is None:
+                break  # Nothing is there that could be a function, so the ones behind it aren't either
             if owner.holds(address):
                 self._watch_function(address, interface.guid, number)
+
+    def _pointer_at(self, place):
+        """The pointer that is there, or None if that is no memory: a driver can install what is no pointer"""
+        try:
+            return self.machine.number(place)
+        except BadPointer:
+            return None
 
     def _watch_function(self, address, guid, number):
         """Tables can lie next to each other, so a function counts for the one that it is nearest to"""
