@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""What all phases of a firmware share: the machine with its flash and registers, tables of services, and stand-ins"""
+import collections
+import dataclasses
+import uuid
+
+from uefiemulate import loader
+from uefiemulate.flash import FOUR_GB, Flash
+from uefiemulate.machine import PAGE, Machine, with_patience
+
+SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, DAMAGED, NOT_FOUND = 0, 2, 3, 9, 10, 14
+POST_CODES = 0x80  # The port
+REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
+STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
+WIDTHS = (1, 2, 4, 8)
+GUID_SIZE = 16
+LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers of registers end there
+
+# kinds are those of Arguments.take(). work is None for what the emulator doesn't do, and make gives the address of what
+# is at this place of the table if that is no function
+Service = collections.namedtuple('Service', 'name kinds work make', defaults=('', None, None))
+
+
+@dataclasses.dataclass
+class Options:
+    """A module that takes long starts again with more time, up to `seconds`. So a function among these values can be
+    called for a run that doesn't count"""
+    ports: dict = dataclasses.field(default_factory=dict)  # {number: value}, as the next two
+    msrs: dict = dataclasses.field(default_factory=dict)
+    memory: dict = dataclasses.field(default_factory=dict)
+    # {GUID of an interface: the status that its functions give, or answer(number of the function, arguments)}
+    stand_ins: dict = dataclasses.field(default_factory=dict)
+    seconds: float = 60  # For the entry, and for each notification
+    address: int = None  # Where the module is, if not where the emulator puts it
+
+
+class Phase:
+    INTERFACE = 'interface'  # What the phase calls that by which modules find each other
+
+    def __init__(self, image, options, log):
+        for name, limit in LIMITS.items():
+            too_large = [number for number in getattr(options, name) if number >= limit]
+            if too_large:
+                raise ValueError('%Xh is too large, as the %s end at %Xh' % (too_large[0], name, limit - 1))
+        self.flash, self.options, self.log = Flash(image), options, log
+        self.machine = None
+
+    def close(self):
+        if self.machine:
+            self.machine.close()
+        self.machine = None
+
+    def run(self, data):
+        """Runs the entry of a module, and then the notifications that it asked for"""
+        result = with_patience(self.options.seconds, lambda seconds: self._try(data, seconds))
+        for line in self.lines:
+            self.log(line)
+        return result
+
+    def _try(self, data, seconds):
+        raise NotImplementedError
+
+    def _make_machine(self, bits, seconds):
+        """A new one, on which nothing happened yet"""
+        self.close()
+        self.lines = []
+        self.machine = Machine(bits, self.lines.append)
+        self.machine.seconds = seconds
+        self.machine.msrs.update(self.options.msrs)
+        self.machine.memory.update(self.options.memory)
+        self.machine.ports.update(self.options.ports)
+        self.machine.listeners[POST_CODES] = self._note_code
+        self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
+
+    # What is where
+
+    def _map_module(self, module):
+        """Puts a module where it wants to be. Returns the (start, end) of its pages"""
+        first = module.base // PAGE * PAGE
+        content = bytes(module.base - first) + module.content
+        self.machine.map('module', first, content)
+        self.machine.watch(first, len(content))
+        return first, first + -(-len(content) // PAGE) * PAGE
+
+    def _map_registers(self, taken):
+        """Puts registers around the flash and what else is `taken`, and where the user described some"""
+        machine, start = self.machine, REGISTERS
+        for first, end in sorted([(self.flash.base, FOUR_GB), *taken]):
+            if start < first:
+                machine.device('registers', start, first)
+            start = max(start, end)
+        self.flash.map_registers(machine)
+        others = {address // PAGE * PAGE for address in self.options.memory if not machine.is_device(address)}
+        for page in sorted(others):
+            machine.device('a register', page, page + PAGE)
+
+    def _put_into_memory(self, data):
+        address = self.machine.allocate(len(loader.load(data).content))
+        module = loader.load(data, address)
+        self.machine.write(address, module.content)
+        self.machine.watch(address, len(module.content))
+        self.lines.append('the module runs in memory, at %Xh' % address)
+        return module
+
+    # Tables
+
+    def _function(self, service):
+        """The address of a function that does the work of a service"""
+        def work(machine, arguments):
+            self.used[service.name] = self.used.get(service.name, 0) + 1
+            if service.work is None:
+                machine.make_up('service ' + service.name)
+                return self._error(UNSUPPORTED)
+            return service.work(self, *arguments.take(service.kinds))
+        return self.machine.function(service.name, work)
+
+    def _table(self, services, header=b'', end=b''):
+        """The address of a table with these services between the header and the end"""
+        size = self.machine.registers.size
+        table = self.machine.allocate(len(header) + size * len(services) + len(end))
+        self.machine.write(table, header)
+        self.machine.write(table + len(header) + size * len(services), end)
+        for i, service in enumerate(services):
+            value = service.make(self) if service.make else self._function(service)
+            self.machine.put(table + len(header) + i * size, value)
+        return table
+
+    def _stand_in_table(self, guid):
+        """The address of an interface whose functions give what the user wants"""
+        size, answer = self.machine.registers.size, self.options.stand_ins.get(guid, SUCCESS)
+        interface = self.machine.allocate(STAND_IN_FUNCTIONS * size)
+        for i in range(STAND_IN_FUNCTIONS):
+            name = 'function %d of the stand-in for %s' % (i, guid)
+
+            def work(_machine, arguments, name=name, number=i):
+                shown = ', '.join('%Xh' % arguments[k] for k in range(SHOWN_ARGUMENTS))
+                self.lines.append('%s is called with %s and so on' % (name, shown))
+                return answer(number, arguments) if callable(answer) else answer
+            self.machine.put(interface + i * size, self.machine.function(name, work))
+        self.lines.append('the %s %s is a stand-in' % (self.INTERFACE, guid))
+        self.stand_ins.append(guid)
+        return interface
+
+    def _error(self, number):
+        return 1 << self.machine.bits - 1 | number
+
+    def _guid(self, address):
+        return str(uuid.UUID(bytes_le=self.machine.read(address, GUID_SIZE))).upper()
+
+    # Services that more than one phase has
+
+    def _note_code(self, value):
+        if not self.codes or self.codes[-1] != (POST_CODES, value):
+            self.codes.append((POST_CODES, value))
+
+    def _copy(self, target, source, size):
+        self.machine.write(target, self.machine.read(source, size))
+
+    def _set(self, target, size, value):
+        self.machine.write(target, bytes([value]) * len(self.machine.read(target, size)))
+
+    def _reset(self, *_):
+        return self.machine.stop('reset', 0, 'it asked for a reset')
+
+    def _read_block(self, get, width, address, count, buffer):
+        """The numbers of a kind up to 3 are at one address after another. Those above repeat one of the two sides"""
+        size = WIDTHS[width & 3]
+        for i in range(count):
+            self.machine.check_time()
+            source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
+            self.machine.put(target, get(source, size), size)
+
+    def _write_block(self, put, width, address, count, buffer):
+        size = WIDTHS[width & 3]
+        for i in range(count):
+            self.machine.check_time()
+            target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
+            put(target, self.machine.number(source, size), size)
+
+    def _read_memory_block(self, *arguments):
+        self._read_block(self.machine.get, *arguments)
+
+    def _write_memory_block(self, *arguments):
+        self._write_block(self.machine.set, *arguments)
+
+    def _read_port_block(self, *arguments):
+        self._read_block(self.machine.get_port, *arguments)
+
+    def _write_port_block(self, *arguments):
+        self._write_block(lambda port, value, _: self.machine.set_port(port, value), *arguments)
+
+    def _note_configuration(self, address):
+        """Notes the use of a PCI register, by the address that the services for them take. It is always 0"""
+        register, function, device, bus = address.to_bytes(8, 'little')[:4]
+        self.machine.make_up('PCI register %Xh of %X:%Xh.%X' % (address >> 32 or register, bus, device, function))

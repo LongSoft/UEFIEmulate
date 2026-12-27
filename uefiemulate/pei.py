@@ -5,20 +5,17 @@ import dataclasses
 import struct
 import uuid
 
-from uefiemulate import loader, volumes
-from uefiemulate.flash import FOUR_GB, Flash
-from uefiemulate.machine import PAGE, Ending, Machine, NoMemory, with_patience
+from uefiemulate import loader, phase, volumes
+from uefiemulate.flash import Flash  # noqa: F401, as programs that use this module look for it here
+from uefiemulate.machine import PAGE, Ending, NoMemory
+from uefiemulate.phase import (DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, WIDTHS,
+                               Service)
 
 SIGNATURE, REVISION, TABLE_HEADER = b'PEI SERV', 0x10046, struct.Struct('<8s4I')
-SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, DAMAGED, NOT_FOUND = 0, 2, 3, 9, 10, 14
 ALREADY_STARTED = 20
 LAST, CALLBACK = 0x80000000, 0x20  # Flags of a descriptor. Without the second one a notification can wait
-POST_CODES = 0x80  # The port
-REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 INTERRUPTS = 256
 MOST_NOTIFICATIONS = 1000  # Nobody has so many, unless each one asks for the next
-STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
-WIDTHS = (1, 2, 4, 8)
 
 # The list of HOBs. Its first one says where memory is
 HOBS_SIZE = 0x10000
@@ -30,8 +27,6 @@ FILE_HEADER, SECTION_HEADER, PEIM, PE32, TE = 24, 4, 6, 0x10, 0x12
 # Attributes in the information about a file, above the power of 2 of its alignment
 FIXED_FILE, MAPPED_FILE = 0x100, 0x200
 FIXED = 4  # The same in the header of the file
-GUID_SIZE = 16
-LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers of registers end there
 VOLUME_PPI_END = struct.pack('<4sI', b'PFVI', 0x10030)  # The signature and the revision
 
 # The PPIs by which the PEI core hears of a volume, in their old and their new form
@@ -50,55 +45,23 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 
 
 @dataclasses.dataclass
-class Options:
-    """A module that takes long starts again with more time, up to `seconds`. So a function among these values can be
-    called for a run that doesn't count"""
+class Options(phase.Options):
     boot_mode: int = 0
-    ports: dict = dataclasses.field(default_factory=dict)  # {number: value}, as the next two
-    msrs: dict = dataclasses.field(default_factory=dict)
-    memory: dict = dataclasses.field(default_factory=dict)
-    # {GUID of a PPI: the status that its functions give, or answer(number of the function, arguments)}
-    stand_ins: dict = dataclasses.field(default_factory=dict)
-    seconds: float = 60  # For the entry, and for each notification
-    address: int = None  # Where the module is, if not where the emulator puts it
 
 
-class Pei:
+class Pei(phase.Phase):
+    INTERFACE = 'PPI'
+
     def __init__(self, image, options, log):
         if options.boot_mode >= 1 << 32:
             raise ValueError('the boot mode %Xh has more than 32 bits' % options.boot_mode)
-        for name, limit in LIMITS.items():
-            too_large = [number for number in getattr(options, name) if number >= limit]
-            if too_large:
-                raise ValueError('%Xh is too large, as the %s end at %Xh' % (too_large[0], name, limit - 1))
-        self.flash, self.options, self.log = Flash(image), options, log
-        self.machine = None
-
-    def close(self):
-        if self.machine:
-            self.machine.close()
-        self.machine = None
-
-    def run(self, data):
-        """Runs the entry of a module, and then the notifications that it asked for"""
-        result = with_patience(self.options.seconds, lambda seconds: self._try(data, seconds))
-        for line in self.lines:
-            self.log(line)
-        return result
+        super().__init__(image, options, log)
 
     def _try(self, data, seconds):
         module = loader.load(data)
-        self.close()
-        self.lines = []
-        self.machine = Machine(module.bits, self.lines.append)
-        self.machine.seconds = seconds
-        self.machine.msrs.update(self.options.msrs)
-        self.machine.memory.update(self.options.memory)
-        self.machine.ports.update(self.options.ports)
-        self.machine.listeners[POST_CODES] = self._note_code
+        self._make_machine(module.bits, seconds)
         self.boot_mode = self.options.boot_mode
         self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], [], set(), set()
-        self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
         self.endings, self.inside, self.starts_again = [], [], False
         module = self._place(module, data)
         file = self.flash.file_around(data) or self._make_file(module, data)
@@ -143,7 +106,7 @@ class Pei:
         before there is memory"""
         machine = self.machine
         self.flash.map(machine)
-        taken = [(self.flash.base, FOUR_GB)]
+        taken = []
         wanted = self.options.address
         if wanted is not None:
             module = loader.load(data, wanted)
@@ -151,30 +114,10 @@ class Pei:
             self.lines.append('the module runs in the flash, at %Xh' % module.file)
             machine.watch(module.base, len(module.content))
         elif module.is_fixed or wanted is not None:
-            first = module.base // PAGE * PAGE
-            content = bytes(module.base - first) + module.content
-            machine.map('module', first, content)
-            taken.append((first, first + -(-len(content) // PAGE) * PAGE))
-            machine.watch(first, len(content))
+            taken.append(self._map_module(module))
         else:
             module = self._put_into_memory(data)
-        start = REGISTERS
-        for first, end in sorted(taken):
-            if start < first:
-                machine.device('registers', start, first)
-            start = max(start, end)
-        self.flash.map_registers(machine)
-        others = {address // PAGE * PAGE for address in self.options.memory if not machine.is_device(address)}
-        for page in sorted(others):
-            machine.device('a register', page, page + PAGE)
-        return module
-
-    def _put_into_memory(self, data):
-        address = self.machine.allocate(len(loader.load(data).content))
-        module = loader.load(data, address)
-        self.machine.write(address, module.content)
-        self.machine.watch(address, len(module.content))
-        self.lines.append('the module runs in memory, at %Xh' % address)
+        self._map_registers(taken)
         return module
 
     def _make_file(self, module, data):
@@ -206,37 +149,6 @@ class Pei:
         machine.write(self.hobs, HANDOFF.pack(HANDOFF_KIND, HANDOFF.size, 0, HANDOFF_REVISION, self.boot_mode, end,
                                               self.hobs, end, self.hobs_end + HOB_HEADER.size, self.hobs_end))
         machine.write(self.hobs_end, HOB_HEADER.pack(END_KIND, HOB_HEADER.size, 0))
-
-    def _function(self, service):
-        """The address of a function that does the work of a service"""
-        def work(machine, arguments):
-            self.used[service.name] = self.used.get(service.name, 0) + 1
-            if service.work is None:
-                machine.make_up('service ' + service.name)
-                return self._error(UNSUPPORTED)
-            return service.work(self, *arguments.take(service.kinds))
-        return self.machine.function(service.name, work)
-
-    def _table(self, services, header=b'', end=b''):
-        """The address of a table with these services between the header and the end"""
-        size = self.machine.registers.size
-        table = self.machine.allocate(len(header) + size * len(services) + len(end))
-        self.machine.write(table, header)
-        self.machine.write(table + len(header) + size * len(services), end)
-        for i, service in enumerate(services):
-            value = service.make(self) if service.make else self._function(service)
-            self.machine.put(table + len(header) + i * size, value)
-        return table
-
-    def _error(self, number):
-        return 1 << self.machine.bits - 1 | number
-
-    def _guid(self, address):
-        return str(uuid.UUID(bytes_le=self.machine.read(address, GUID_SIZE))).upper()
-
-    def _note_code(self, value):
-        if not self.codes or self.codes[-1] != (POST_CODES, value):
-            self.codes.append((POST_CODES, value))
 
     # PPIs and notifications
 
@@ -296,19 +208,7 @@ class Pei:
 
     def _stand_in(self, guid):
         """A PPI whose functions give what the user wants"""
-        size, answer = self.machine.registers.size, self.options.stand_ins.get(guid, SUCCESS)
-        interface = self.machine.allocate(STAND_IN_FUNCTIONS * size)
-        for i in range(STAND_IN_FUNCTIONS):
-            name = 'function %d of the stand-in for %s' % (i, guid)
-
-            def work(_machine, arguments, name=name, number=i):
-                shown = ', '.join('%Xh' % arguments[k] for k in range(SHOWN_ARGUMENTS))
-                self.lines.append('%s is called with %s and so on' % (name, shown))
-                return answer(number, arguments) if callable(answer) else answer
-            self.machine.put(interface + i * size, self.machine.function(name, work))
-        self.lines.append('the PPI %s is a stand-in' % guid)
-        self.stand_ins.append(guid)
-        return self._make_ppi(guid, interface)
+        return self._make_ppi(guid, self._stand_in_table(guid))
 
     def _volume_ppis(self, guid):
         """One for each volume in the flash: its file system, address and size, and that it lies in no other volume"""
@@ -421,12 +321,6 @@ class Pei:
     def _allocate_pool(self, _, size, result):
         return self._allocate(size, result, None)
 
-    def _copy(self, target, source, size):
-        self.machine.write(target, self.machine.read(source, size))
-
-    def _set(self, target, size, value):
-        self.machine.write(target, bytes([value]) * len(self.machine.read(target, size)))
-
     # Volumes and files
 
     def _next_volume(self, _, instance, result):
@@ -521,65 +415,30 @@ class Pei:
         self.lines.append('status code %Xh of the type %Xh' % (value, kind))
         self.statuses.append((kind, value))
 
-    def _reset(self, *_):
-        return self.machine.stop('reset', 0, 'it asked for a reset')
-
     # Hardware, by the tables behind the services
 
-    def _read_block(self, get, width, address, count, buffer):
-        """The numbers of a kind up to 3 are at one address after another. Those above repeat one of the two sides"""
-        size = WIDTHS[width & 3]
-        for i in range(count):
-            self.machine.check_time()
-            source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
-            self.machine.put(target, get(source, size), size)
-
-    def _write_block(self, put, width, address, count, buffer):
-        size = WIDTHS[width & 3]
-        for i in range(count):
-            self.machine.check_time()
-            target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
-            put(target, self.machine.number(source, size), size)
-
-    def _read_memory_block(self, _, _table, *arguments):
-        self._read_block(self.machine.get, *arguments)
-
-    def _write_memory_block(self, _, _table, *arguments):
-        self._write_block(self.machine.set, *arguments)
-
-    def _read_port_block(self, _, _table, *arguments):
-        self._read_block(self.machine.get_port, *arguments)
-
-    def _write_port_block(self, _, _table, *arguments):
-        self._write_block(lambda port, value, _: self.machine.set_port(port, value), *arguments)
-
-    def _configuration(self, address):
-        """Notes the use of a register whose value nobody described, which is always 0"""
-        register, function, device, bus = address.to_bytes(8, 'little')[:4]
-        self.machine.make_up('PCI register %Xh of %X:%Xh.%X' % (address >> 32 or register, bus, device, function))
-
     def _read_configuration(self, _, _table, width, address, result):
-        self._configuration(address)
+        self._note_configuration(address)
         self.machine.put(result, 0, WIDTHS[width & 3])
 
     def _write_configuration(self, _, _table, _width, address, _value):
-        self._configuration(address)
+        self._note_configuration(address)
 
     def _change_configuration(self, _, _table, _width, address, _set, _cleared):
-        self._configuration(address)
+        self._note_configuration(address)
 
 
-# kinds are those of Arguments.take(). work is None for what the emulator doesn't do, and make gives the address of what
-# is at this place of the table if that is no function
-Service = collections.namedtuple('Service', 'name kinds work make', defaults=('', None, None))
+def _behind_tables(work):
+    """The same service for a table whose functions get the services and the table first"""
+    return lambda pei, _services, _table, *arguments: work(pei, *arguments)
 
 
 def _hardware_services():
     """Those of the tables for ports and memory, and for PCI. The first one has a function for each size of a number"""
-    services = [Service('Mem.Read', 'nn48nn', Pei._read_memory_block),
-                Service('Mem.Write', 'nn48nn', Pei._write_memory_block),
-                Service('Io.Read', 'nn48nn', Pei._read_port_block),
-                Service('Io.Write', 'nn48nn', Pei._write_port_block)]
+    services = [Service('Mem.Read', 'nn48nn', _behind_tables(Pei._read_memory_block)),
+                Service('Mem.Write', 'nn48nn', _behind_tables(Pei._write_memory_block)),
+                Service('Io.Read', 'nn48nn', _behind_tables(Pei._read_port_block)),
+                Service('Io.Write', 'nn48nn', _behind_tables(Pei._write_port_block))]
     for name, get, put in (('Io', 'get_port', 'set_port'), ('Mem', 'get', 'set')):
         for size in WIDTHS:
             def read(pei, _, _table, address, get=get, size=size):

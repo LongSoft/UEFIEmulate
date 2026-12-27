@@ -21,6 +21,15 @@ def flash(*files, size=0x10000, name=None):
     return first + images.volume(files, size, images.FFS2, name)
 
 
+class Interface(unittest.TestCase):
+    def test_names_that_others_use(self):
+        """A program that looks into the flash or sets the options needs only this module"""
+        self.assertEqual(pei.Flash(flash()).base, FOUR_GB - 0x12000)
+        options = pei.Options(msrs={0x13A: 1}, ports={0x408: 2}, stand_ins={ONE: 3}, seconds=4, boot_mode=5)
+        self.assertEqual((options.msrs, options.ports, options.stand_ins, options.seconds, options.boot_mode),
+                         ({0x13A: 1}, {0x408: 2}, {ONE: 3}, 4, 5))
+
+
 @unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
 class Pei(unittest.TestCase):
     BITS = (32, 64)
