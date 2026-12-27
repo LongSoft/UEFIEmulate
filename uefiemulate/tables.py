@@ -105,12 +105,15 @@ class Tables:
             self.hobs.add(hobs.RESOURCE_KIND, bytes(GUID_SIZE) + struct.pack('<2I2Q', 0, PRESENT_MEMORY, region.start,
                                                                              region.end - region.start))
         self.hobs.add(hobs.PROCESSOR_KIND, struct.pack('<2B6x', ADDRESS_BITS, PORT_BITS))
-        for volume in self.flash.order:
+        for volume in () if self.options.late_volumes else self.flash.order:
             self.hobs.add(hobs.VOLUME_KIND, struct.pack('<2Q', self.flash.base + volume,
                                                         volumes.volume_size(self.flash.image, volume)))
         content = settings(self.tree)
         if content and not self.hobs.add(hobs.GUID_KIND, content):
             self.lines.append('the settings of the image for PEI are too large for a HOB')
+        for guid, content in self.options.hobs:
+            if not self.hobs.add(hobs.GUID_KIND, uuid.UUID(guid).bytes_le + content):
+                raise ValueError('the HOB %s is too large' % guid)
         return self.hobs.start
 
     # The services of the DXE core

@@ -39,6 +39,8 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 class Options(phase.Options):
     variables: dict = dataclasses.field(default_factory=dict)  # {(GUID, name): (attributes, bytes)}
     events: tuple = ()  # The names of those that come after the entry
+    hobs: tuple = ()  # (GUID, bytes) of more HOBs
+    late_volumes: bool = False  # Whether PEI didn't tell of the volumes of the image
     first: tuple = ()  # The GUIDs of drivers that run before all others
     alone: bool = False  # Without the drivers that the module depends on
     needed_seconds: float = 50  # For each driver that the module depends on

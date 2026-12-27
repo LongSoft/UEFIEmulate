@@ -14,6 +14,7 @@ from uefiemulate.report import WRONG
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
 CODE_SECTIONS = (0x12, 0x10)  # TE and PE32
 PROGRAM, PROGRAM_VARIABLE = ('UEFIExtract', 'uefiextract'), 'UEFIEXTRACT'
+HOB = re.compile(r'(%s)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'))
 VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'), re.DOTALL)
 KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
@@ -75,6 +76,14 @@ def variable(text):
     return (found.group(1).upper(), found.group(2)), (KEPT_VARIABLE, bytes.fromhex(found.group(3)))
 
 
+def hob(text):
+    """(GUID, bytes) of a HOB"""
+    found = HOB.fullmatch(text)
+    if not found:
+        raise argparse.ArgumentTypeError('%r is not of the form GUID=HEX' % text)
+    return found.group(1).upper(), bytes.fromhex(found.group(2))
+
+
 def seconds(text):
     try:
         value = float(text)
@@ -101,6 +110,10 @@ def parser():
                      '%s, or the GUID of another group of events' % ', '.join(events.MOMENTS))
     one.add_argument('--variable', type=variable, action='append', default=[], metavar='GUID:NAME=HEX',
                      help='a UEFI variable that is there')
+    one.add_argument('--hob', type=hob, action='append', default=[], metavar='GUID=HEX',
+                     help='a HOB, by which PEI told the driver something')
+    one.add_argument('--late-volumes', action='store_true', help='leave the volumes of the image out of the HOBs, for '
+                     'a driver that only looks at volumes found after PEI')
     return top
 
 
@@ -211,7 +224,8 @@ def runner_of(a, found, log):
                'seconds': a.seconds, 'address': a.at}
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, **options), log)
-    options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone)
+    options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
+                   hobs=tuple(a.hob), late_volumes=a.late_volumes)
     return dxe.Dxe(found.image, dxe.Options(**options), log, found.files)
 
 

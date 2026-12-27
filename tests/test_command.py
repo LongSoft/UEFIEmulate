@@ -356,9 +356,33 @@ class Command(unittest.TestCase):
         code, lines = self.stream(path, kind='dxe')
         self.assertIn({'kind': 'variable', 'module': 1, 'guid': ONE, 'name': 'A:B', 'change': 'missing'}, lines)
 
+    def test_hobs(self):
+        """What PEI told the driver, by the table that has the list"""
+        body = '''
+    static const Guid HOBS = { 0x7739F24C, 0x93D7, 0x11D4, { 0x9A, 0x3A, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D } };
+    for (size i = 0; i < system->table_count; i++)
+        if (same(&system->tables[i].guid, &HOBS, 16))
+            for (u8* at = system->tables[i].table; *(u16*)at != 0xFFFF; at += *(u16*)(at + 2)) {
+                if (*(u16*)at == 5)
+                    return 5;
+                if (*(u16*)at == 4)
+                    return same(at + 8, &ONE, 16) ? at[24] << 8 | at[25] : 4;
+            }
+    return 0;'''
+        path = self.file('module.efi', drivers.build(body))
+        image = self.file('bios.bin', images.volume([], 0x2000))
+        hob = ('--hob', ONE.lower() + '=12ab')
+        for arguments, value in ((hob, '12ABh'), (('--image', image, '--alone'), '5h'),
+                                 (('--image', image, '--alone', '--late-volumes', *hob), '12ABh')):
+            with self.subTest(arguments=arguments):
+                code, out, errors = self.run_it(path, *arguments, kind='dxe')
+                self.assertEqual((code, errors), (0, ''))
+                self.assertIn('returned ' + value, out)
+
     def test_wrong_arguments_of_a_driver(self):
         path = self.file('module.efi', drivers.build('return 0;'))
         wrong = [(['--variable', text], 'GUID:NAME=HEX') for text in ('A=00', ONE + ':A=0', ONE + ':=00', ONE + ':A')]
+        wrong += [(['--hob', text], 'GUID=HEX') for text in (ONE, ONE + '=0', 'A=00')]
         for arguments, text in (*wrong, (['--event', 'noon'], 'end-of-dxe'), (['--first', 'x'], 'no GUID'),
                                 (['--first', ONE], '--image'), (['--boot-mode', '1'], '--boot-mode')):
             with self.subTest(arguments=arguments):

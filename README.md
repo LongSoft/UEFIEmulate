@@ -59,6 +59,8 @@ Only for `dxe`:
 | `--first GUID` | runs this driver of the image before all others. Can be given more than once |
 | `--event NAME` | what happens after the entry: `end-of-dxe`, `ready-to-boot`, `exit-boot-services`, `virtual-address-change`, or the GUID of another group of events. Can be given more than once, and they come in this order |
 | `--variable GUID:NAME=HEX` | a UEFI variable that is there. All others are missing |
+| `--hob GUID=HEX` | a HOB with this content, by which PEI told the driver something. Can be given more than once |
+| `--late-volumes` | leaves the volumes of the image out of the list of HOBs. Some drivers only check volumes that PEI didn't know |
 
 All numbers but the seconds are hexadecimal.
 

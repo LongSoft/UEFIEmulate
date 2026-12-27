@@ -129,6 +129,22 @@ static u8* hob(u8* at, u16 kind)
     CHECK(same((u8*)(size)*(u64*)(one + 8) + 0x28, "_FVH", 4));
     return 0;''', self.MORE, image)
 
+    def test_hobs_of_the_user(self):
+        """They come in their order, and without the volumes of the image if those are to be found later"""
+        image = images.volume([images.file(ONE, images.RAW, b'one')], 0x2000)
+        given = ((ONE, b'abc'), (TWO, b''), (ONE, b'd' * 9))
+        body = '''
+    u8* one = hob(find(system, &HOBS), 4);
+    CHECK(!!hob(find(system, &HOBS), 5) == %d);
+    CHECK(one && *(u16*)(one + 2) == 32 && same(one + 8, &ONE, 16) && same(one + 24, "abc", 4));
+    CHECK((one = hob(one + 32, 4)) && *(u16*)(one + 2) == 24 && same(one + 8, &TWO, 16));
+    CHECK((one = hob(one + 24, 4)) && *(u16*)(one + 2) == 40 && same(one + 24, "ddddddddd", 10));
+    return 0;'''
+        self.check(body % 1, self.MORE, image, hobs=given)
+        self.check(body % 0, self.MORE, image, hobs=given, late_volumes=True)
+        with self.assertRaisesRegex(ValueError, 'HOB.*too large'):
+            self.check('return 0;', hobs=((ONE, bytes(0x10000)),))
+
     def test_settings(self):
         """The part for PEI goes to its driver for DXE, with the empty space that it asks for. That is at another place
         in each version. If there are several, the platform's is the largest"""
