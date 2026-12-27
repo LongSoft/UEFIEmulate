@@ -96,6 +96,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self.installed, self.found, self.calls, self.watched = [], [], collections.Counter(), {}
         self.guids, self.unmet = {}, []
         self._checking = None  # Whether the module is the driver whose dependencies the core checks now, if one is
+        self._asking = False  # Whether the stack is being read now to tell who called a service
         self._start_events()
         self._start_runtime()
         self._start_needed()
@@ -223,8 +224,19 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     # Who does what
 
     def _caller(self):
-        """The driver that called the service that runs now"""
-        address = self.machine.number(self.machine.stack)
+        """The driver that called the service that runs now. A stack in register space gives no return address: each
+        read of it is made up, and that asks who runs again. Then, and when the stack cannot be read, the driver that
+        runs now is taken"""
+        stack = self.machine.stack
+        if self._asking or self.machine.is_device(stack):
+            return self.running[-1]
+        self._asking = True
+        try:
+            address = self.machine.number(stack)
+        except BadPointer:
+            return self.running[-1]
+        finally:
+            self._asking = False
         return next((driver for driver in self.drivers if driver.holds(address)), self.running[-1])
 
     def _is_main(self):

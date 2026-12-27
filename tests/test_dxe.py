@@ -320,6 +320,18 @@ class Calls(drivers.Drivers):
             self.assertEqual((result.found, result.installed), ([(ONE, THREE)], []))
             self.assertEqual(result.services, {'LocateProtocol': 1})
 
+    def test_stack_in_register_space(self):
+        """A stack in register space gives reads that are made up, and asking who called a service must not ask again
+        for each of them"""
+        bodies = {
+            32: '__asm__ volatile("movl %0, %%esp\\n call *%1\\n hlt" : : "r"((size)0x90000800), "r"((size)boot->restore_tpl)); return 0;',
+            64: '__asm__ volatile("movq %0, %%rsp\\n call *%1\\n hlt" : : "r"((size)0x90000800), "r"((size)boot->restore_tpl), "c"((size)4)); return 0;',
+        }
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                _, result = self.run_one(drivers.build(bodies[bits], '', bits), seconds=2)
+                self.assertEqual(result.ending.kind, 'fault')
+
 
 if __name__ == '__main__':
     unittest.main()
