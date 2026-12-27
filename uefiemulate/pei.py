@@ -8,11 +8,10 @@ import uuid
 from uefiemulate import loader, phase, volumes
 from uefiemulate.flash import Flash  # noqa: F401, as programs that use this module look for it here
 from uefiemulate.machine import PAGE, Ending, NoMemory
-from uefiemulate.phase import (DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, WIDTHS,
-                               Service)
+from uefiemulate.phase import (ALREADY_STARTED, DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES,
+                               SUCCESS, WIDTHS, Service)
 
 SIGNATURE, REVISION, TABLE_HEADER = b'PEI SERV', 0x10046, struct.Struct('<8s4I')
-ALREADY_STARTED = 20
 LAST, CALLBACK = 0x80000000, 0x20  # Flags of a descriptor. Without the second one a notification can wait
 INTERRUPTS = 256
 MOST_NOTIFICATIONS = 1000  # Nobody has so many, unless each one asks for the next

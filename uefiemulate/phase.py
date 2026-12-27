@@ -8,7 +8,8 @@ from uefiemulate import loader
 from uefiemulate.flash import FOUR_GB, Flash
 from uefiemulate.machine import PAGE, Machine, with_patience
 
-SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, DAMAGED, NOT_FOUND = 0, 2, 3, 9, 10, 14
+SUCCESS, INVALID_PARAMETER, UNSUPPORTED, BUFFER_TOO_SMALL, NOT_READY, OUT_OF_RESOURCES = 0, 2, 3, 5, 6, 9
+DAMAGED, NOT_FOUND, ACCESS_DENIED, ALREADY_STARTED = 10, 14, 15, 20
 POST_CODES = 0x80  # The port
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
@@ -16,8 +17,8 @@ WIDTHS = (1, 2, 4, 8)
 GUID_SIZE = 16
 LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers of registers end there
 
-# kinds are those of Arguments.take(). work is None for what the emulator doesn't do, and make gives the address of what
-# is at this place of the table if that is no function
+# kinds are those of Arguments.take(), or None for a function that takes any number of arguments. work is None for what
+# the emulator doesn't do, and make gives the address of what is at this place of the table if that is no function
 Service = collections.namedtuple('Service', 'name kinds work make', defaults=('', None, None))
 
 
@@ -107,12 +108,17 @@ class Phase:
     def _function(self, service):
         """The address of a function that does the work of a service"""
         def work(machine, arguments):
-            self.used[service.name] = self.used.get(service.name, 0) + 1
+            self._note_use(service.name)
             if service.work is None:
                 machine.make_up('service ' + service.name)
                 return self._error(UNSUPPORTED)
+            if service.kinds is None:
+                return service.work(self, arguments)
             return service.work(self, *arguments.take(service.kinds))
         return self.machine.function(service.name, work)
+
+    def _note_use(self, name):
+        self.used[name] = self.used.get(name, 0) + 1
 
     def _table(self, services, header=b'', end=b''):
         """The address of a table with these services between the header and the end"""

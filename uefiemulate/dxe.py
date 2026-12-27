@@ -1,0 +1,597 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""Runs a DXE driver with the services that the DXE core would give it"""
+import collections
+import dataclasses
+import struct
+import uuid
+import zlib
+
+from uefiemulate import handles, loader, phase
+from uefiemulate.machine import KIND, PAGE, Ending, NoMemory
+from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, GUID_SIZE, INVALID_PARAMETER,
+                               NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
+
+SYSTEM, BOOT, RUNTIME = b'IBI SYST', b'BOOTSERV', b'RUNTSERV'  # The signatures of the tables
+REVISION, TABLE_HEADER, CRC_OFFSET = 2 << 16 | 70, struct.Struct('<8s4I'), 16
+VENDOR = 'UEFIEmulate'
+LOADED_IMAGE, DEVICE_PATH = '5B1B31A1-9562-11D2-8E3F-00A0C969723B', '09576E91-6D3F-11D2-8E39-00A0C969723B'
+LOADED_IMAGE_REVISION = 0x1000
+LOW_MEMORY, LOW_MEMORY_SIZE = 0x60000, 0x40000  # Where the other processors of a real machine would start
+STACK_AND_FUNCTIONS = ((0x10000, 0x41), (0x100000, 0x100))  # What the emulator has below the heap, in pages
+HANDLES_SIZE, HANDLE_SIZE = 0x100000, 16
+RESERVED_KIND, CODE_KIND, FREE_KIND = 0, 3, 7  # Of memory
+ANYWHERE, BELOW, AT = 0, 1, 2  # Where pages have to be
+CACHEABLE, DESCRIPTOR_SIZE, DESCRIPTOR_VERSION = 0xF, 48, 1  # Of the memory map
+ALL_HANDLES, BY_NOTIFY, BY_PROTOCOL = 0, 1, 2
+PATH_END, MEDIA_PATH, FILE_IN_A_VOLUME = 0x7F, 4, 6
+WATCHED_FUNCTIONS = 32  # So many places of an interface can be functions
+MOST_NODES = 1000  # In a device path
+
+# ending is how the module ended, in its entry or in a notification, and notifications has the (name, ending) of each
+# one that ran. installed are the GUIDs of its protocols, and found has the (GUID, provider) of those that it got, where
+# the provider is the GUID of a driver or '' for the emulator. calls says how often it called each function of another
+# driver, as {(GUID, number): times}. missing are the GUIDs that it looked for in vain, unmet those that it depends on
+# and nobody has, and waits_for the names of events that never came. drivers are those that ran before it
+Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
+                                          'unmet waits_for variables drivers stand_ins made_up ignored_writes')
+
+
+@dataclasses.dataclass
+class Options(phase.Options):
+    variables: dict = dataclasses.field(default_factory=dict)  # {(GUID, name): (attributes, bytes)}
+    events: tuple = ()  # The names of those that come after the entry
+    first: tuple = ()  # The GUIDs of drivers that run before all others
+    alone: bool = False  # Without the drivers that the module depends on
+    needed_seconds: float = 50  # For each driver that the module depends on
+    most_candidates: int = 80  # So many drivers are tried for each protocol
+
+
+class Driver:
+    """A module in memory. `name` is the GUID of its file, or '' for the module that the user named"""
+    def __init__(self, name, module, handle):
+        self.name, self.entry, self.handle = name, module.entry, handle
+        self.start, self.end = module.base, module.base + len(module.content)
+
+    def holds(self, address):
+        return self.start <= address < self.end
+
+
+class Dxe(phase.Phase):
+    INTERFACE = 'protocol'
+
+    def __init__(self, image, options, log, tree=None):
+        """The files of the tree are the drivers that the module can depend on"""
+        super().__init__(image, options, log)
+        self.tree = tree
+
+    def _try(self, data, seconds):
+        module = loader.load(data)
+        self._make_machine(module.bits, seconds)
+        self.handles, self.drivers, self.running = handles.Handles(), [], None
+        self.pools, self.map_key, self.count = {}, 0, 0
+        self.installed, self.found, self.calls, self.watched = [], [], collections.Counter(), {}
+        self.guids = {}
+        self.main = self._place(module, data)
+        try:
+            self._make_tables()
+            ending = self._start()
+        except NoMemory as error:
+            ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
+        return Result(ending, [], self.statuses, self.codes, self.used, self.installed, self.found, dict(self.calls),
+                      self.missing, [], [], [], [], self.stand_ins, dict(self.machine.made_up),
+                      self.machine.ignored_writes)
+
+    def _start(self):
+        files = self.tree.files if self.tree else ()
+        for guid in self.options.first:
+            file = next((file for file in files if file.guid == guid and file.module), None)
+            if file is None:
+                raise ValueError('%s has no module that could run first' % guid)
+            self._run(self._load(guid, file.module))
+        return self._run(self.main)
+
+    def _run(self, driver):
+        """Runs the entry of a driver"""
+        self.running = driver
+        self._install_image(driver)
+        return self.machine.call(driver.entry, driver.handle, self.system)
+
+    def call(self, guid, number, *arguments):
+        """Runs a function of a protocol that the module installed, and gives its Ending"""
+        found = [one for one in self.handles.of(guid) if one.owner is self.main]
+        address = self.machine.number(found[0].address + number * self.machine.registers.size) if found else 0
+        if not self.main.holds(address):
+            raise ValueError('the module has no function %d in the protocol %s' % (number, guid))
+        return self.machine.call(address, *arguments)
+
+    # What is where
+
+    def _place(self, module, data):
+        """Puts the flash, the registers and the module where they belong"""
+        self.flash.map(self.machine)
+        self.low = self.machine.add_region(LOW_MEMORY, LOW_MEMORY_SIZE)
+        self.handle_places = self.machine.allocate(HANDLES_SIZE)
+        taken = []
+        if module.is_fixed or self.options.address is not None:
+            module = loader.load(data, self.options.address)
+            taken.append(self._map_module(module))
+            driver = self._driver('', module)
+        else:
+            driver = self._load('', data)
+        self._map_registers(taken)
+        return driver
+
+    def _load(self, name, data):
+        """Puts a driver into memory"""
+        return self._driver(name, self._put_into_memory(data))
+
+    def _driver(self, name, module):
+        self.drivers.append(Driver(name, module, self._new_handle()))
+        return self.drivers[-1]
+
+    def _new_handle(self):
+        self.handle_places += HANDLE_SIZE
+        return self.handle_places
+
+    def _structure(self, *fields):
+        """The bytes of a structure. A field is (value, size), or a number as large as a pointer"""
+        size, data = self.machine.registers.size, b''
+        for field in fields:
+            value, width = field if isinstance(field, tuple) else (field, size)
+            data += bytes(-len(data) % width) + (value & (1 << 8 * width) - 1).to_bytes(width, 'little')
+        return data
+
+    def _put_new(self, data):
+        """The address of new memory with these bytes"""
+        address = self.machine.allocate(len(data))
+        self.machine.write(address, data)
+        return address
+
+    def _guid_place(self, guid):
+        """Where in memory a GUID is that modules get a pointer to"""
+        if guid not in self.guids:
+            self.guids[guid] = self._put_new(uuid.UUID(guid).bytes_le)
+        return self.guids[guid]
+
+    def _make_tables(self):
+        self.vendor = self._put_new(VENDOR.encode('utf-16-le') + b'\0\0')
+        self.boot = self._service_table(BOOT, BOOT_SERVICES)
+        self.runtime = self._service_table(RUNTIME, RUNTIME_SERVICES)
+        self.system = self.machine.allocate(PAGE)
+        self.tables = []  # The (GUID, address) of each configuration table
+        self.table_list = self.machine.allocate(PAGE)
+        self._write_system_table()
+
+    def _service_table(self, signature, services):
+        size = TABLE_HEADER.size + self.machine.registers.size * len(services)
+        address = self._table(services, TABLE_HEADER.pack(signature, REVISION, size, 0, 0))
+        self._seal(address, size)
+        return address
+
+    def _seal(self, table, size):
+        """Writes the sum of a table into its header"""
+        self.machine.put(table + CRC_OFFSET, 0, 4)
+        self.machine.put(table + CRC_OFFSET, zlib.crc32(self.machine.read(table, size)), 4)
+
+    def _write_system_table(self):
+        consoles = (0,) * 6
+        fields = self._structure(self.vendor, (REVISION, 4), *consoles, self.runtime, self.boot, len(self.tables),
+                                 self.table_list)
+        size = TABLE_HEADER.size + len(fields)
+        self.machine.write(self.system, TABLE_HEADER.pack(SYSTEM, REVISION, size, 0, 0) + fields)
+        self._seal(self.system, size)
+
+    def _install_image(self, driver):
+        """The protocol by which a driver finds itself"""
+        node = struct.pack('<2BH', MEDIA_PATH, FILE_IN_A_VOLUME, 4 + GUID_SIZE) + uuid.UUID(driver.name).bytes_le \
+            if driver.name else b''
+        path = self._put_new(node + struct.pack('<2BH', PATH_END, 0xFF, 4))
+        fields = self._structure((LOADED_IMAGE_REVISION, 4), 0, self.system, 0, path, 0, (0, 4), 0, driver.start,
+                                 (driver.end - driver.start, 8), (CODE_KIND, 4), (KIND, 4), 0)
+        self.handles.add(driver.handle, LOADED_IMAGE, self._put_new(fields), None)
+
+    # Who does what
+
+    def _caller(self):
+        """The driver that called the service that runs now"""
+        address = self.machine.number(self.machine.stack)
+        return next((driver for driver in self.drivers if driver.holds(address)), self.running)
+
+    def _is_main(self):
+        return self._caller() is self.main
+
+    def _note_use(self, name):
+        if self._is_main():
+            super()._note_use(name)
+
+    def _note_missing(self, guid):
+        if self._is_main() and guid not in self.missing:
+            self.missing.append(guid)
+
+    def _note_found(self, interface):
+        """Watches the functions of another driver's protocol that the module got"""
+        owner = interface.owner
+        if owner is self.main or not self._is_main():
+            return
+        entry = (interface.guid, owner.name if owner else '')
+        if entry not in self.found:
+            self.found.append(entry)
+        if owner is None or not interface.address:
+            return
+        size = self.machine.registers.size
+        for number in range(WATCHED_FUNCTIONS):
+            place = interface.address + number * size
+            if place % PAGE + size > PAGE and place // PAGE * PAGE + PAGE >= owner.end:
+                break  # Nothing has to be behind the last page of a driver
+            address = self.machine.number(place)
+            if owner.holds(address):
+                self._watch_function(address, interface.guid, number)
+
+    def _watch_function(self, address, guid, number):
+        """Tables can lie next to each other, so a function counts for the one that it is nearest to"""
+        if address not in self.watched:
+            self.machine.on_entry(address, lambda: self._note_call(address))
+        if address not in self.watched or number < self.watched[address][1]:
+            self.watched[address] = (guid, number)
+
+    def _note_call(self, address):
+        if self._is_main():
+            self.calls[self.watched[address]] += 1
+
+    # Memory
+
+    def _allocate_pages(self, how, kind, pages, result):
+        if not result or how > AT or not pages:
+            return self._error(INVALID_PARAMETER)
+        wanted = self.machine.number(result, 8)
+        if how == AT:
+            regions, where = (self.machine.heap, self.low), {'at': wanted}
+            if wanted % PAGE:
+                return self._error(NOT_FOUND)
+        else:
+            regions, where = (self.machine.heap, self.low), {'last': wanted} if how == BELOW else {}
+        address = next((a for a in (region.take(pages, kind, **where) for region in regions) if a is not None), None)
+        if address is None:
+            return self._error(NOT_FOUND if how == AT else OUT_OF_RESOURCES)
+        self.map_key += 1
+        self.machine.put(result, address, 8)
+        return SUCCESS
+
+    def _free(self, address, pages):
+        """Empties them, as the next one who gets them could wonder about what is there"""
+        for region in (self.machine.heap, self.low):
+            if region.start <= address < region.end and region.free(address, pages):
+                self.machine.write(address, bytes(pages * PAGE))
+                self.map_key += 1
+                return SUCCESS
+        return self._error(NOT_FOUND)
+
+    def _free_pages(self, address, pages):
+        if address % PAGE or not pages:
+            return self._error(INVALID_PARAMETER)
+        return self._free(address, pages)
+
+    def _new_pool(self, size, kind=KIND):
+        """The address of memory that a module can give back, or None"""
+        pages = max(1, -(-size // PAGE))
+        address = self.machine.heap.take(pages, kind)
+        if address is not None:
+            self.pools[address] = pages
+            self.map_key += 1
+        return address
+
+    def _allocate_pool(self, kind, size, result):
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        address = self._new_pool(size, kind)
+        if address is None:
+            return self._error(OUT_OF_RESOURCES)
+        self.machine.put(result, address)
+        return SUCCESS
+
+    def _free_pool(self, address):
+        if address not in self.pools:
+            return self._error(INVALID_PARAMETER)
+        return self._free(address, self.pools.pop(address))
+
+    def _give_pool(self, data, result):
+        """Writes the address of a new buffer with these bytes to `result`"""
+        address = self._new_pool(len(data))
+        if address is None:
+            return self._error(OUT_OF_RESOURCES)
+        self.machine.write(address, data)
+        self.machine.put(result, address)
+        return SUCCESS
+
+    def _memory_areas(self):
+        """[(address, pages, kind)] of all memory, in its order"""
+        own = [(address, pages, RESERVED_KIND) for address, pages in STACK_AND_FUNCTIONS]
+        given = [(address, pages, FREE_KIND if kind is None else kind)
+                 for region in (self.low, self.machine.heap) for address, pages, kind in region.areas()]
+        return sorted(own + given)
+
+    def _get_memory_map(self, size, result, key, one, version):
+        if not size:
+            return self._error(INVALID_PARAMETER)
+        data = b''.join(struct.pack('<I4x4Q', kind, address, 0, pages, CACHEABLE).ljust(DESCRIPTOR_SIZE, b'\0')
+                        for address, pages, kind in self._memory_areas())
+        for pointer, value, width in ((key, self.map_key, None), (one, DESCRIPTOR_SIZE, None),
+                                      (version, DESCRIPTOR_VERSION, 4)):
+            if pointer:
+                self.machine.put(pointer, value, width)
+        return self._fill(size, result, data)
+
+    def _fill(self, size, result, data):
+        """Writes the data to a buffer of the caller's if it has room, and the size that is needed in any case"""
+        room = self.machine.number(size)
+        self.machine.put(size, len(data))
+        if room < len(data):
+            return self._error(BUFFER_TOO_SMALL)
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.write(result, data)
+        return SUCCESS
+
+    # Protocols
+
+    def _interfaces(self, guid):
+        """All that a protocol has. If the user wants a stand-in for it, that is there from the first look on"""
+        if not self.handles.of(guid) and guid in self.options.stand_ins:
+            self.handles.add(self._new_handle(), guid, self._stand_in_table(guid), None)
+        return self.handles.of(guid)
+
+    def _add(self, handle, guid, address, owner):
+        interface = self.handles.add(handle, guid, address, owner)
+        self.lines.append('%s installs %s' % (owner.name or 'the module' if owner else 'the emulator', guid))
+        if owner is self.main:
+            self.installed.append(guid)
+        return interface
+
+    def _install(self, place, guid, kind, address):
+        if not place or not guid or kind:
+            return self._error(INVALID_PARAMETER)
+        return self._install_these(place, [(self._guid(guid), address)])
+
+    def _install_these(self, place, wanted):
+        """All of them on one handle, or none. A new one if there is none yet"""
+        handle = self.machine.number(place)
+        names = [guid for guid, _ in wanted]
+        if handle and handle not in self.handles or len(set(names)) < len(names) or any(
+                self.handles.get(handle, guid) for guid in names):
+            return self._error(INVALID_PARAMETER)
+        if not wanted:
+            return SUCCESS
+        handle = handle or self._new_handle()
+        owner = self._caller()
+        for guid, address in wanted:
+            self._add(handle, guid, address, owner)
+        self.machine.put(place, handle)
+        return SUCCESS
+
+    def _pairs(self, arguments):
+        """[(GUID, address)] of a function that takes any number of them behind its first argument"""
+        found, number = [], 1
+        while arguments[number]:
+            self.machine.check_time()
+            found.append((self._guid(arguments[number]), arguments[number + 1]))
+            number += 2
+        return found
+
+    def _install_several(self, arguments):
+        if not arguments[0]:
+            return self._error(INVALID_PARAMETER)
+        return self._install_these(arguments[0], self._pairs(arguments))
+
+    def _reinstall(self, handle, guid, old, new):
+        if handle not in self.handles or not guid:
+            return self._error(INVALID_PARAMETER)
+        interface = self.handles.get(handle, self._guid(guid))
+        if not interface or interface.address != old:
+            return self._error(NOT_FOUND)
+        interface.address, interface.owner = new, self._caller()
+        return SUCCESS
+
+    def _uninstall(self, handle, guid, address):
+        if handle not in self.handles or not guid:
+            return self._error(INVALID_PARAMETER)
+        interface = self.handles.get(handle, self._guid(guid))
+        if not interface or interface.address != address:
+            return self._error(NOT_FOUND)
+        if self._is_held(interface):
+            return self._error(ACCESS_DENIED)
+        self.handles.remove(interface)
+        return SUCCESS
+
+    @staticmethod
+    def _is_held(interface):
+        return any(attributes & handles.HOLDING for _, _, attributes in interface.opens)
+
+    def _uninstall_several(self, arguments):
+        found = [(self.handles.get(arguments[0], guid), address) for guid, address in self._pairs(arguments)]
+        if any(one is None or one.address != address or self._is_held(one) for one, address in found):
+            return self._error(INVALID_PARAMETER)
+        for one, _ in found:
+            self.handles.remove(one)
+        return SUCCESS
+
+    def _handle_protocol(self, handle, guid, result):
+        return self._open(handle, guid, result, self._caller().handle, 0, handles.BY_HANDLE)
+
+    def _open(self, handle, guid, result, agent, controller, attributes):
+        is_test = attributes == handles.TEST
+        if not guid or not result and not is_test or attributes not in handles.LEGAL or handle not in self.handles:
+            return self._error(INVALID_PARAMETER)
+        needs_agent = attributes & handles.HOLDING
+        needs_controller = attributes & (handles.BY_DRIVER | handles.BY_CHILD)
+        if needs_agent and agent not in self.handles or needs_controller and controller not in self.handles or (
+                attributes == handles.BY_CHILD and handle == controller):
+            return self._error(INVALID_PARAMETER)
+        guid = self._guid(guid)
+        interface = self.handles.get(handle, guid)
+        if not interface:
+            if not is_test:
+                self.machine.put(result, 0)
+            if not self.handles.of(guid):
+                self._note_missing(guid)
+            return self._error(UNSUPPORTED)
+        status = self._note_open(interface, agent, controller, attributes)
+        if status in (SUCCESS, ALREADY_STARTED) and not is_test:
+            self.machine.put(result, interface.address)
+            self._note_found(interface)
+        return self._error(status) if status else SUCCESS
+
+    @staticmethod
+    def _note_open(interface, agent, controller, attributes):
+        """Whether somebody else has it open in a way that doesn't allow this one"""
+        entry, others = (agent, controller, attributes), [a for _, _, a in interface.opens]
+        if attributes & (handles.BY_DRIVER | handles.EXCLUSIVE):
+            if attributes & handles.BY_DRIVER and entry in interface.opens:
+                return ALREADY_STARTED
+            if any(a & (handles.BY_DRIVER | handles.EXCLUSIVE) for a in others):
+                return ACCESS_DENIED
+        if agent:
+            interface.opens[entry] = interface.opens.get(entry, 0) + 1
+        return SUCCESS
+
+    def _close(self, handle, guid, agent, controller):
+        if handle not in self.handles or not guid or agent not in self.handles:
+            return self._error(INVALID_PARAMETER)
+        interface = self.handles.get(handle, self._guid(guid))
+        entries = [one for one in interface.opens if one[:2] == (agent, controller)] if interface else []
+        for entry in entries:
+            del interface.opens[entry]
+        return SUCCESS if entries else self._error(NOT_FOUND)
+
+    def _opened(self, handle, guid, result, count):
+        interface = self.handles.get(handle, self._guid(guid))
+        if not interface:
+            return self._error(NOT_FOUND)
+        self.machine.put(count, len(interface.opens))
+        return self._give_pool(b''.join(self._structure(agent, controller, (attributes, 4), (times, 4)) for (
+            agent, controller, attributes), times in interface.opens.items()), result)
+
+    def _protocols_on(self, handle, result, count):
+        if handle not in self.handles or not result or not count:
+            return self._error(INVALID_PARAMETER)
+        found = self.handles.on(handle)
+        self.machine.put(count, len(found))
+        return self._give_pool(self._structure(*(self._guid_place(one.guid) for one in found)), result)
+
+    def _find_handles(self, how, guid, _key):
+        """The handles that a search gives, or None for a wrong one"""
+        if how == ALL_HANDLES:
+            return self.handles.all()
+        if how != BY_PROTOCOL or not guid:
+            return None
+        guid = self._guid(guid)
+        found = self._interfaces(guid)
+        if not found:
+            self._note_missing(guid)
+        return [one.handle for one in found]
+
+    def _locate_handle(self, how, guid, key, size, result):
+        found = self._find_handles(how, guid, key)
+        if found is None or not size:
+            return self._error(INVALID_PARAMETER)
+        return self._fill(size, result, self._structure(*found)) if found else self._error(NOT_FOUND)
+
+    def _locate_handles(self, how, guid, key, count, result):
+        found = self._find_handles(how, guid, key)
+        if found is None or not count or not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.put(count, len(found))
+        self.machine.put(result, 0)
+        return self._give_pool(self._structure(*found), result) if found else self._error(NOT_FOUND)
+
+    def _locate(self, guid, _registration, result):
+        if not guid or not result:
+            return self._error(INVALID_PARAMETER)
+        guid = self._guid(guid)
+        found = self._interfaces(guid)
+        if not found:
+            self.machine.put(result, 0)
+            self._note_missing(guid)
+            return self._error(NOT_FOUND)
+        self.machine.put(result, found[0].address)
+        self._note_found(found[0])
+        return SUCCESS
+
+    def _path_nodes(self, address):
+        """The parts of a device path in front of its end"""
+        nodes = []
+        while len(nodes) < MOST_NODES:
+            kind, _, size = struct.unpack('<2BH', self.machine.read(address, 4))
+            if kind & 0x7F == PATH_END or size < 4:
+                break
+            nodes.append(self.machine.read(address, size))
+            address += size
+        return nodes
+
+    def _locate_device_path(self, guid, path, result):
+        if not guid or not path or not self.machine.number(path):
+            return self._error(INVALID_PARAMETER)
+        guid, wanted = self._guid(guid), self._path_nodes(self.machine.number(path))
+        best, best_nodes = None, []
+        for one in self._interfaces(guid):
+            own = self.handles.get(one.handle, DEVICE_PATH)
+            nodes = self._path_nodes(own.address) if own else None
+            if nodes is not None and wanted[:len(nodes)] == nodes and (best is None or len(nodes) > len(best_nodes)):
+                best, best_nodes = one, nodes
+        if best is None:
+            return self._error(NOT_FOUND)
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.put(result, best.handle)
+        self.machine.put(path, self.machine.number(path) + sum(map(len, best_nodes)))
+        return SUCCESS
+
+    # Modules, and all else
+
+    def _exit(self, handle, status, _size, _text):
+        if handle != self.running.handle:
+            return self._error(INVALID_PARAMETER)
+        return self.machine.stop('returned', status)
+
+    def _count_up(self, result):
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        self.count += 1
+        self.machine.put(result, self.count, 8)
+        return SUCCESS
+
+    def _crc(self, data, size, result):
+        if not data or not size or not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.put(result, zlib.crc32(self.machine.read(data, size)), 4)
+        return SUCCESS
+
+    def _nothing_to_do(self, *_):
+        return SUCCESS
+
+
+BOOT_SERVICES = (
+    Service('RaiseTPL', 'n'), Service('RestoreTPL', 'n'), Service('AllocatePages', '44nn', Dxe._allocate_pages),
+    Service('FreePages', '8n', Dxe._free_pages), Service('GetMemoryMap', 'nnnnn', Dxe._get_memory_map),
+    Service('AllocatePool', '4nn', Dxe._allocate_pool), Service('FreePool', 'n', Dxe._free_pool),
+    Service('CreateEvent'), Service('SetTimer'), Service('WaitForEvent'), Service('SignalEvent'),
+    Service('CloseEvent'), Service('CheckEvent'), Service('InstallProtocolInterface', 'nn4n', Dxe._install),
+    Service('ReinstallProtocolInterface', 'nnnn', Dxe._reinstall),
+    Service('UninstallProtocolInterface', 'nnn', Dxe._uninstall),
+    Service('HandleProtocol', 'nnn', Dxe._handle_protocol), Service('Reserved', make=lambda _: 0),
+    Service('RegisterProtocolNotify'), Service('LocateHandle', '4nnnn', Dxe._locate_handle),
+    Service('LocateDevicePath', 'nnn', Dxe._locate_device_path), Service('InstallConfigurationTable'),
+    Service('LoadImage'), Service('StartImage'), Service('Exit', 'nnnn', Dxe._exit), Service('UnloadImage'),
+    Service('ExitBootServices'), Service('GetNextMonotonicCount', 'n', Dxe._count_up),
+    Service('Stall', 'n', Dxe._nothing_to_do), Service('SetWatchdogTimer', 'n', Dxe._nothing_to_do),
+    Service('ConnectController'), Service('DisconnectController'), Service('OpenProtocol', 'nnnnn4', Dxe._open),
+    Service('CloseProtocol', 'nnnn', Dxe._close), Service('OpenProtocolInformation', 'nnnn', Dxe._opened),
+    Service('ProtocolsPerHandle', 'nnn', Dxe._protocols_on),
+    Service('LocateHandleBuffer', '4nnnn', Dxe._locate_handles), Service('LocateProtocol', 'nnn', Dxe._locate),
+    Service('InstallMultipleProtocolInterfaces', None, Dxe._install_several),
+    Service('UninstallMultipleProtocolInterfaces', None, Dxe._uninstall_several),
+    Service('CalculateCrc32', 'nnn', Dxe._crc), Service('CopyMem', 'nnn', Dxe._copy),
+    Service('SetMem', 'nn1', Dxe._set), Service('CreateEventEx'))
+RUNTIME_SERVICES = tuple(Service(name) for name in (
+    'GetTime', 'SetTime', 'GetWakeupTime', 'SetWakeupTime', 'SetVirtualAddressMap', 'ConvertPointer', 'GetVariable',
+    'GetNextVariableName', 'SetVariable', 'GetNextHighMonotonicCount', 'ResetSystem', 'UpdateCapsule',
+    'QueryCapsuleCapabilities', 'QueryVariableInfo'))

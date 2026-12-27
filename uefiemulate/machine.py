@@ -3,6 +3,7 @@
 doesn't is made up, and each such place is named in `made_up`"""
 import collections
 import gc
+import itertools
 import re
 import struct
 import threading
@@ -14,9 +15,11 @@ from unicorn import x86_const as x86
 PAGE = 0x1000
 MB = 0x100000
 # Where a module finds what the machine has of its own, all below the memory of its caller
-FUNCTIONS, FUNCTIONS_SIZE, FUNCTION_SIZE = 0x10000, 0x10000, 16
+FUNCTIONS, FUNCTIONS_SIZE, FUNCTION_SIZE = 0x10000, 0x40000, 16
 STACK, STACK_SIZE = 0x100000, MB
 HEAP, HEAP_SIZE = 0x4000000, 0x10000000
+KIND = 4  # Of memory that nobody said more about, by the numbers of the UEFI specification
+MOST_KINDS = 255
 LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
 END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
 RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
@@ -117,6 +120,51 @@ class _TimeOver(Exception):
     """The time of a call ended while the emulator worked for it"""
 
 
+class Region:
+    """Memory that is given out in pages, each for a kind of use"""
+    def __init__(self, start, size):
+        self.start, self.end = start, start + size
+        self._names = [None]  # The kinds that were used. The first place is that of free pages
+        self._kinds = bytearray(size // PAGE)  # The place of its kind for each page
+
+    def _index(self, address):
+        return (address - self.start) // PAGE
+
+    def take(self, pages, kind=KIND, at=None, last=None):
+        """The address of so many pages that were free, or None. They lie at an address, or not behind the last byte"""
+        if at is not None:
+            index = self._index(at)
+            if at < self.start or any(self._kinds[index:index + pages]) or index + pages > len(self._kinds):
+                return None
+        elif last is not None:
+            index = self._kinds.rfind(bytes(pages), 0, max(0, self._index(last + 1)))
+        else:
+            index = self._kinds.find(bytes(pages))
+        if index < 0:
+            return None
+        if kind not in self._names:
+            self._names.append(kind)
+        self._kinds[index:index + pages] = bytes([min(self._names.index(kind), MOST_KINDS)]) * pages
+        return self.start + index * PAGE
+
+    def free(self, address, pages):
+        """Whether all of these pages were taken"""
+        index = self._index(address)
+        if address < self.start or index + pages > len(self._kinds) or not all(self._kinds[index:index + pages]):
+            return False
+        self._kinds[index:index + pages] = bytes(pages)
+        return True
+
+    def areas(self):
+        """[(address, pages, kind)], and None as the kind of what is free"""
+        found, at = [], 0
+        for value, group in itertools.groupby(self._kinds):
+            pages = len(list(group))
+            found.append((self.start + at * PAGE, pages, self._names[value]))
+            at += pages
+        return found
+
+
 class BadPointer(Exception):
     """A place where no memory is"""
     def __init__(self, address, size):
@@ -165,7 +213,7 @@ class Machine:
         self._changes = 0  # What happened that can end a loop
         self._is_suspect = False  # Whether to look at a loop now
         self._touched = {}  # {place of the hardware: whether its value is always the same}
-        self._next_page = HEAP
+        self.heap = Region(HEAP, HEAP_SIZE)
         self._end = 0  # When the time of the call is over
         self.uc = unicorn.Uc(unicorn.UC_ARCH_X86, self.registers.mode)
         self.uc.mem_map(FUNCTIONS, FUNCTIONS_SIZE)
@@ -230,14 +278,22 @@ class Machine:
     def is_device(self, address):
         return any(start <= address < end for start, end in self._devices)
 
-    def allocate(self, size):
+    def allocate(self, size, region=None):
         """The address of new memory, which starts with a page of its own"""
-        pages = max(1, -(-size // PAGE))
-        if self._next_page + pages * PAGE > HEAP + HEAP_SIZE:
+        address = (region or self.heap).take(max(1, -(-size // PAGE)))
+        if address is None:
             raise NoMemory('%Xh bytes' % size)
-        address = self._next_page
-        self._next_page += pages * PAGE
         return address
+
+    def add_region(self, start, size):
+        """More memory that can be given out"""
+        self.uc.mem_map(start, size)
+        return Region(start, size)
+
+    def on_entry(self, address, work):
+        """Calls work() each time before the module's instruction at this address runs"""
+        self.uc.hook_add(unicorn.UC_HOOK_CODE, lambda *_: work(), None, address, address)
+        self.uc.ctl_flush_tb()  # The engine may know this place from before
 
     def read(self, address, size):
         if size > LARGEST:

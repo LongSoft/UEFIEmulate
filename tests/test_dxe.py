@@ -1,0 +1,315 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import unittest
+
+import drivers
+import images
+from drivers import ONE, THREE, TWO
+from uefiemulate import loader
+
+
+class Memory(drivers.Drivers):
+    def test_pages(self):
+        self.check('''
+    u64 any = 0, below = 0x200000, again = 0, low = 0xA0000;
+    CHECK(boot->pages(ANYWHERE, DATA, 3, &any) == 0 && any && any % 4096 == 0);
+    ((u8*)(size)any)[3 * 4096 - 1] = 1;
+    below = any + 0x100000;
+    CHECK(boot->pages(BELOW, DATA, 2, &below) == 0 && below + 2 * 4096 - 1 <= any + 0x100000 && below != any);
+    again = any + 0x800000;
+    CHECK(boot->pages(AT, DATA, 2, &again) == 0 && again == any + 0x800000);
+    CHECK(boot->pages(AT, DATA, 1, &again) == ERROR(NOT_FOUND));
+    again = any + 0x801000;
+    CHECK(boot->pages(AT, DATA, 1, &again) == ERROR(NOT_FOUND));
+    CHECK(boot->pages(BELOW, DATA, 1, &low) == 0 && low < 0xA0000);
+    *(volatile u32*)(size)low = 5;
+    again = 1;
+    CHECK(boot->pages(BELOW, DATA, 1, &again) == ERROR(RESOURCES));
+    CHECK(boot->pages(ANYWHERE, DATA, 0x100000, &again) == ERROR(RESOURCES));
+    CHECK(boot->pages(7, DATA, 1, &again) == ERROR(INVALID));
+    CHECK(boot->pages(ANYWHERE, DATA, 1, 0) == ERROR(INVALID));
+    return 0;''')
+
+    def test_freed_pages(self):
+        """They can be had again, and are empty then"""
+        self.check('''
+    u64 first = 0, second;
+    CHECK(boot->pages(ANYWHERE, DATA, 2, &first) == 0);
+    *(volatile u32*)(size)first = 7;
+    CHECK(boot->free_pages(first, 2) == 0 && boot->free_pages(first, 2) == ERROR(NOT_FOUND));
+    CHECK(boot->free_pages(first + 1, 2) == ERROR(INVALID) && boot->free_pages(0xFF000000, 1) == ERROR(NOT_FOUND));
+    second = first;
+    CHECK(boot->pages(AT, DATA, 2, &second) == 0 && *(volatile u32*)(size)second == 0);
+    return 0;''')
+
+    def test_pool(self):
+        """There is always enough if everything is given back"""
+        self.check('''
+    u8 *one = 0, *two = 0;
+    CHECK(boot->pool(DATA, 100, (void**)&one) == 0 && boot->pool(DATA, 100, (void**)&two) == 0);
+    CHECK(one && (size)one % 8 == 0 && (two >= one + 100 || one >= two + 100));
+    boot->set(one, 100, 3);
+    boot->copy(two, one, 100);
+    CHECK(two[99] == 3 && boot->free_pool(one) == 0 && boot->free_pool(one) == ERROR(INVALID));
+    CHECK(two[99] == 3 && boot->pool(DATA, 100, 0) == ERROR(INVALID));
+    CHECK(boot->pool(DATA, 0, (void**)&one) == 0 && boot->free_pool(one) == 0);
+    for (int i = 0; i < 300; i++)
+        CHECK(boot->pool(DATA, 0x100000, (void**)&one) == 0 && boot->free_pool(one) == 0);
+    CHECK(boot->pool(DATA, (size)1 << 30, (void**)&one) == ERROR(RESOURCES));
+    return 0;''')
+
+    def test_map(self):
+        """It has what was allocated, and another key as soon as something changes"""
+        self.check('''
+    static u8 map[0x4000];
+    size bytes = 1, key = 0, other = 0, one = 0;
+    u32 version = 0;
+    u64 mine = 0, free = 0;
+    CHECK(boot->pages(ANYWHERE, 6, 5, &mine) == 0);
+    CHECK(boot->map(&bytes, map, &key, &one, &version) == ERROR(TOO_SMALL) && bytes > 1 && bytes <= sizeof(map));
+    bytes = sizeof(map);
+    CHECK(boot->map(&bytes, map, &key, &one, &version) == 0 && one >= sizeof(Memory));
+    CHECK(version == 1 && bytes % one == 0);
+    int found = 0;
+    for (size at = 0; at < bytes; at += one) {
+        const Memory* area = (const Memory*)(map + at);
+        found += area->kind == 6 && area->start == mine && area->pages == 5;
+        free += area->kind == FREE ? area->pages : 0;
+    }
+    CHECK(found == 1 && free > 1000);
+    CHECK(boot->map(&bytes, map, &other, &one, &version) == 0 && other == key);
+    CHECK(boot->pages(ANYWHERE, 6, 1, &mine) == 0);
+    CHECK(boot->map(&bytes, map, &other, &one, &version) == 0 && other != key);
+    return 0;''')
+
+
+class Protocols(drivers.Drivers):
+    MORE = 'static u32 first = 7, second = 9;'
+
+    def test_install_and_find(self):
+        found = self.check('''
+    void *handle = 0, *other = 0;
+    u32* it = 0;
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == ERROR(NOT_FOUND));
+    CHECK(boot->install(&handle, &ONE, 0, &first) == 0 && handle);
+    CHECK(boot->install(&handle, &ONE, 0, &second) == ERROR(INVALID));
+    CHECK(boot->install(&handle, &ONE, 1, &second) == ERROR(INVALID));
+    CHECK(boot->install(&handle, &TWO, 0, 0) == 0);
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == 0 && it == &first);
+    it = 0;
+    CHECK(boot->get(handle, &ONE, (void**)&it) == 0 && it == &first);
+    CHECK(boot->get(handle, &THREE, (void**)&it) == ERROR(UNSUPPORTED));
+    CHECK(boot->get(0, &ONE, (void**)&it) == ERROR(INVALID) && boot->get(handle, 0, (void**)&it) == ERROR(INVALID));
+    CHECK(boot->get((void*)5, &ONE, (void**)&it) == ERROR(INVALID) && boot->get(handle, &ONE, 0) == ERROR(INVALID));
+    CHECK(boot->install(&other, &ONE, 0, &second) == 0 && other != handle);
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == 0 && it == &first);
+    return 0;''', self.MORE)
+        for result in found:
+            self.assertEqual((result.installed, result.missing), ([ONE, TWO, ONE], [ONE, THREE]))
+            self.assertEqual(result.services['InstallProtocolInterface'], 5)
+
+    def test_reinstall_and_uninstall(self):
+        self.check('''
+    void* handle = 0;
+    u32* it = 0;
+    boot->install(&handle, &ONE, 0, &first);
+    boot->install(&handle, &TWO, 0, &first);
+    CHECK(boot->reinstall(handle, &ONE, &second, &first) == ERROR(NOT_FOUND));
+    CHECK(boot->reinstall(handle, &ONE, &first, &second) == 0);
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == 0 && it == &second);
+    CHECK(boot->uninstall(handle, &ONE, &first) == ERROR(NOT_FOUND) && boot->uninstall(handle, &ONE, &second) == 0);
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == ERROR(NOT_FOUND) && boot->get(handle, &TWO, (void**)&it) == 0);
+    CHECK(boot->uninstall(handle, &TWO, &first) == 0 && boot->get(handle, &TWO, (void**)&it) == ERROR(INVALID));
+    return 0;''', self.MORE)
+
+    def test_several_at_once(self):
+        """All of them or none"""
+        self.check('''
+    void *handle = 0, *other = 0;
+    u32* it = 0;
+    CHECK(boot->install_all(&handle, &ONE, &first, &TWO, &second, &THREE, 0, (void*)0) == 0);
+    CHECK(boot->get(handle, &TWO, (void**)&it) == 0 && it == &second);
+    CHECK(boot->install_all(&handle, &FOUR, &first, &TWO, &first, (void*)0) == ERROR(INVALID));
+    CHECK(boot->get(handle, &FOUR, (void**)&it) == ERROR(UNSUPPORTED));
+    CHECK(boot->uninstall_all(handle, &ONE, &first, &TWO, &first, (void*)0) == ERROR(INVALID));
+    CHECK(boot->get(handle, &ONE, (void**)&it) == 0);
+    CHECK(boot->uninstall_all(handle, &ONE, &first, &TWO, &second, &THREE, 0, (void*)0) == 0);
+    CHECK(boot->get(handle, &ONE, (void**)&it) == ERROR(INVALID));
+    CHECK(boot->install_all(&other, (void*)0) == 0);
+    return 0;''', self.MORE)
+
+    def test_open_and_close(self):
+        self.check('''
+    void *handle = 0, *agent = self, *other = 0;
+    u32* it = 0;
+    Opened* entries = 0;
+    size count = 0;
+    boot->install(&handle, &ONE, 0, &first);
+    boot->install(&other, &TWO, 0, &first);
+    CHECK(boot->open(handle, &ONE, (void**)&it, agent, 0, GET) == 0 && it == &first);
+    CHECK(boot->open(handle, &ONE, 0, agent, 0, TEST) == 0);
+    CHECK(boot->open(handle, &TWO, 0, agent, 0, TEST) == ERROR(UNSUPPORTED));
+    CHECK(boot->open(handle, &ONE, 0, agent, 0, GET) == ERROR(INVALID));
+    CHECK(boot->open(handle, &ONE, (void**)&it, agent, handle, 3) == ERROR(INVALID));
+    CHECK(boot->open(handle, &ONE, (void**)&it, 0, handle, BY_DRIVER) == ERROR(INVALID));
+    CHECK(boot->open(handle, &ONE, (void**)&it, agent, handle, BY_DRIVER) == 0);
+    CHECK(boot->open(handle, &ONE, (void**)&it, agent, handle, BY_DRIVER) == ERROR(STARTED));
+    CHECK(boot->open(handle, &ONE, (void**)&it, other, handle, BY_DRIVER) == ERROR(DENIED));
+    CHECK(boot->open(handle, &ONE, (void**)&it, agent, other, BY_CHILD) == 0);
+    CHECK(boot->open(handle, &ONE, (void**)&it, agent, 0, GET) == 0);
+    CHECK(boot->opened(handle, &ONE, &entries, &count) == 0 && count == 4);
+    CHECK(entries[0].attributes == GET && entries[0].count == 2 && entries[1].attributes == TEST);
+    CHECK(entries[2].handle == agent && entries[2].controller == handle && entries[2].attributes == BY_DRIVER);
+    CHECK(entries[2].count == 1 && entries[3].attributes == BY_CHILD && boot->free_pool(entries) == 0);
+    CHECK(boot->close(handle, &ONE, agent, handle) == 0);
+    CHECK(boot->close(handle, &ONE, agent, handle) == ERROR(NOT_FOUND));
+    CHECK(boot->uninstall(handle, &ONE, &first) == ERROR(DENIED));
+    CHECK(boot->close(handle, &ONE, agent, other) == 0 && boot->uninstall(handle, &ONE, &first) == 0);
+    return 0;''', self.MORE)
+
+    def test_handles(self):
+        self.check('''
+    void *one = 0, *two = 0, *list[2] = { 0 }, **buffer = 0;
+    size bytes = 0, count = 0, before = 0;
+    CHECK(boot->handle_buffer(ALL_HANDLES, 0, 0, &before, &buffer) == 0 && before >= 1);
+    boot->install(&one, &ONE, 0, &first);
+    boot->install(&two, &ONE, 0, &second);
+    CHECK(boot->handles(BY_PROTOCOL, &ONE, 0, &bytes, list) == ERROR(TOO_SMALL) && bytes == sizeof(list));
+    CHECK(boot->handles(BY_PROTOCOL, &ONE, 0, &bytes, list) == 0 && list[0] == one && list[1] == two);
+    CHECK(boot->handles(BY_PROTOCOL, &TWO, 0, &bytes, list) == ERROR(NOT_FOUND));
+    CHECK(boot->handles(9, &ONE, 0, &bytes, list) == ERROR(INVALID));
+    CHECK(boot->handle_buffer(BY_PROTOCOL, &ONE, 0, &count, &buffer) == 0 && count == 2 && buffer[1] == two);
+    CHECK(boot->free_pool(buffer) == 0);
+    CHECK(boot->handle_buffer(ALL_HANDLES, 0, 0, &count, &buffer) == 0 && count == before + 2);
+    CHECK(boot->handle_buffer(BY_PROTOCOL, &TWO, 0, &count, &buffer) == ERROR(NOT_FOUND) && count == 0 && !buffer);
+    Guid** guids = 0;
+    boot->install(&one, &TWO, 0, 0);
+    CHECK(boot->protocols(one, &guids, &count) == 0 && count == 2);
+    CHECK(same(guids[0], &ONE, 16) && same(guids[1], &TWO, 16) && boot->free_pool(guids) == 0);
+    return 0;''', self.MORE)
+
+    def test_device_path(self):
+        """The handle whose path is the longest beginning of the wanted one, and what is left of that"""
+        more = self.MORE + '''
+static u8 short_one[] = { 1, 1, 6, 0, 5, 5, 0x7F, 0xFF, 4, 0 };
+static u8 long_one[] = { 1, 1, 6, 0, 5, 5, 2, 2, 5, 0, 9, 0x7F, 0xFF, 4, 0 };
+static u8 wanted[] = { 1, 1, 6, 0, 5, 5, 2, 2, 5, 0, 9, 3, 3, 4, 0, 0x7F, 0xFF, 4, 0 };
+static u8 strange[] = { 1, 1, 6, 0, 5, 6, 0x7F, 0xFF, 4, 0 };'''
+        self.check('''
+    void *one = 0, *two = 0, *found = 0;
+    u8* path = wanted;
+    boot->install_all(&one, &PATH, short_one, &ONE, &first, (void*)0);
+    boot->install_all(&two, &PATH, long_one, &TWO, &second, (void*)0);
+    CHECK(boot->device_path(&ONE, &path, &found) == 0 && found == one && path == wanted + 6);
+    path = wanted;
+    CHECK(boot->device_path(&PATH, &path, &found) == 0 && found == two && path == wanted + 11);
+    path = strange;
+    CHECK(boot->device_path(&ONE, &path, &found) == ERROR(NOT_FOUND) && path == strange);
+    return 0;''', more)
+
+    def test_stand_in(self):
+        found = self.check('''
+    struct { size (*work)(size, size); } *it = 0;
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == 0 && it->work(1, 2) == 0x55);
+    void* handle = 0;
+    size bytes = sizeof(handle);
+    CHECK(boot->handles(BY_PROTOCOL, &ONE, 0, &bytes, &handle) == 0 && boot->get(handle, &ONE, (void**)&it) == 0);
+    return 0;''', stand_ins={ONE: 0x55, TWO: 0})
+        for result in found:
+            self.assertEqual((result.stand_ins, result.missing), ([ONE], []))
+
+
+class Modules(drivers.Drivers):
+    def test_loaded_image(self):
+        self.check('''
+    Image* image = 0;
+    CHECK(boot->get(self, &IMAGE, (void**)&image) == 0 && image->system == system && image->revision == 0x1000);
+    CHECK((u8*)&entry >= image->base && (u8*)&entry < image->base + image->bytes && image->options_size == 0);
+    CHECK(image->base[0] == 'M' && image->base[1] == 'Z' && image->code_kind == 3 && image->data_kind == 4);
+    return 0;''')
+
+    def test_tables(self):
+        """Their headers are as the specification says"""
+        self.check('''
+    CHECK(system->header.signature == 0x5453595320494249 && boot->header.signature == 0x56524553544f4f42);
+    CHECK(system->runtime->header.signature == 0x56524553544e5552 && boot->header.size == sizeof(Boot));
+    CHECK(system->header.size == sizeof(System) && system->runtime->header.size == sizeof(Runtime));
+    CHECK(system->header.revision >= 0x20000 && system->vendor && system->tables);
+    u32 wanted = boot->header.crc, found = 0;
+    boot->header.crc = 0;
+    CHECK(boot->crc(boot, boot->header.size, &found) == 0 && found == wanted);
+    CHECK(boot->crc("123456789", 9, &found) == 0 && found == 0xCBF43926 && boot->crc(0, 0, &found) == ERROR(INVALID));
+    return 0;''')
+
+    def test_exit(self):
+        """It ends the module at once, also inside of a function"""
+        more = 'static __attribute__((noinline)) void leave(System* system, void* self)\n' \
+               '{ system->boot->exit(self, 0x1234, 0, 0); *(volatile u32*)(size)0x30 = 0; }'
+        for result in self.results('leave(system, self); return 1;', more):
+            self.assertEqual(result.ending[:2], ('returned', 0x1234))
+
+    def test_small_services(self):
+        self.check('''
+    u64 one = 0, two = 0;
+    CHECK(boot->stall(1000000) == 0 && boot->watchdog(0, 0, 0, 0) == 0);
+    CHECK(boot->count(&one) == 0 && boot->count(&two) == 0 && two > one);
+    return 0;''')
+
+    def test_service_without_work(self):
+        for result in self.check('CHECK(boot->connect(self, 0, 0, 0) == ERROR(UNSUPPORTED)); return 0;'):
+            self.assertEqual(result.made_up, {'service ConnectController': 1})
+
+    def test_place(self):
+        """The options that every phase has"""
+        module = drivers.build('return (size)&entry >> 20;')
+        self.assertEqual(self.run_one(module, address=0x31200000)[1].ending.value, 0x312)
+        body = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x1A0)); (void)high;' \
+               'return low + *(volatile u32*)(size)0xFED20010;'
+        self.assertEqual(self.run_one(drivers.build(body), msrs={0x1A0: 5}, memory={0xFED20010: 6})[1].ending.value, 11)
+
+    def test_flash(self):
+        """The image lies below 4 GB"""
+        image = bytes(range(256)) * 256
+        self.check('CHECK(*(volatile u32*)(size)0xFFFFFFFC == 0xFFFEFDFC); return 0;', image=image)
+
+    def test_damaged_module(self):
+        with self.assertRaises(loader.DamagedModule):
+            self.run_one(b'MZ' + bytes(100))
+
+
+class Calls(drivers.Drivers):
+    """One driver provides a protocol for another"""
+    PROVIDER = 'static size add(size a, size b) { return a + b; }\nstatic size twice(size a) { return 2 * a; }\n' \
+               'static struct { size version; void *add, *twice; } mine = { 5, add, twice };'
+    USER = 'typedef struct { size version; size (*add)(size, size); size (*twice)(size); } It;'
+
+    def test_function_of_the_module(self):
+        """Python can call what a module installed"""
+        for bits in self.BITS:
+            body = 'void* handle = 0; return boot->install(&handle, &ONE, 0, &mine);'
+            module = drivers.build(body, self.PROVIDER, bits)
+            runner, result = self.run_one(module)
+            self.assertEqual(result.ending.value, 0)
+            self.assertEqual(runner.call(ONE, 1, 40, 2)[:2], ('returned', 42))
+            self.assertEqual(runner.call(ONE, 2, 40)[:2], ('returned', 80))
+            for guid, number in ((TWO, 1), (ONE, 0)):
+                with self.assertRaises(ValueError):
+                    runner.call(guid, number)
+
+    def test_counted_calls(self):
+        """Only those of the module count, and each by the GUID and the number of the function"""
+        provider = 'void* handle = 0; It* it; CHECK(boot->install(&handle, &ONE, 0, &mine) == 0);' \
+                   'boot->locate(&ONE, 0, (void**)&it); return it->twice(2) - 4;'
+        user = 'It* it = 0; CHECK(boot->locate(&ONE, 0, (void**)&it) == 0); size sum = 0;' \
+               'for (int i = 0; i < 3; i++) sum = it->add(sum, 5); return it->twice(sum) - 30;'
+        for bits in self.BITS:
+            module = images.section(images.PE32, drivers.build(provider, self.USER + self.PROVIDER, bits))
+            image = images.volume([images.file(THREE, images.DXE_DRIVER, module)], 0x10000)
+            _, result = self.run_one(drivers.build(user, self.USER, bits), image, first=[THREE])
+            self.assertEqual(result.ending[:2], ('returned', 0))
+            self.assertEqual(result.calls, {(ONE, 1): 3, (ONE, 2): 1})
+            self.assertEqual((result.found, result.installed), ([(ONE, THREE)], []))
+            self.assertEqual(result.services, {'LocateProtocol': 1})
+
+
+if __name__ == '__main__':
+    unittest.main()
