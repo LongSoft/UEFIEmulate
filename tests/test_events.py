@@ -115,6 +115,14 @@ static void work(void* event, void* context)
             self.assertEqual(result.ending.kind, 'limit')
             self.assertIn('notification', result.ending.reason)
 
+    def test_signals_one_after_another(self):
+        """Each signal of the module starts a chain of its own, so many signals in a row are not one endless chain"""
+        self.check('''
+    void* one;
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, note, 0, &one) == 0);
+    for (int i = 0; i < 1500; i++) CHECK(boot->signal(one) == 0);
+    return 0;''', EVENTS)
+
     def test_wrong_events(self):
         self.check('''
     void* one;

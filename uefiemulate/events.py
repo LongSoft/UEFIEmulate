@@ -59,17 +59,23 @@ class Events:
         self.level, self.events, self.registrations = APPLICATION, {}, {}
         self.due = []  # The (event, cause) of each notification that has to come
         self.endings = []  # The (cause, Ending) of each one of the module's that ran, and of other drivers' that failed
-        self.told = 0  # How many notifications came in this run
+        self.told = 0  # How many notifications came one after another in the chain that runs now
+        self.too_many = False  # Whether a chain had more than MOST_NOTIFICATIONS, and the run has to end with that
 
     # Notifications
 
     def _next_due(self):
-        """The one of the highest level that may come now, and the first of these. After MOST_NOTIFICATIONS, none"""
+        """The one of the highest level that may come now, and the first of these. Notifications that come while others
+        wait are one chain, cut after MOST_NOTIFICATIONS of them; the chain is over when nothing waits"""
         best = max(self.due, key=lambda one: one[0].level, default=None)
-        if best is None or best[0].level <= self.level:
+        if best is None:
+            self.told = 0  # The next notification starts a chain of its own
+            return None
+        if best[0].level <= self.level:
             return None
         self.told += 1
         if self.told > MOST_NOTIFICATIONS:
+            self.too_many = True
             self.due.clear()  # `_call_due` ends the run with this
             return None
         self.due.remove(best)
@@ -100,7 +106,7 @@ class Events:
         while True:
             due = self._next_due()
             if due is None:
-                if self.told > MOST_NOTIFICATIONS:
+                if self.too_many:
                     return Ending('limit', 0, 0, 'it asks for one notification after another')
                 return None
             event, cause = due
