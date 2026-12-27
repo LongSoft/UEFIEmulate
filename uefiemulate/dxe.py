@@ -49,6 +49,7 @@ class Options(phase.Options):
     alone: bool = False  # Without the drivers that the module depends on
     needed_seconds: float = 50  # For each driver that the module depends on
     most_candidates: int = 80  # So many drivers are tried for each protocol
+    named: str = ''  # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
 
 
 class Driver:
@@ -117,6 +118,11 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                       self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
                       dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before)
 
+    def _file_of(self, data):
+        """The file of the module. Another file can have the same bytes, so the one named by its GUID is preferred"""
+        found = [file for file in self.tree.files if file.module == data] if self.tree else []
+        return next((file for file in found if file.guid == self.options.named), found[0] if found else None)
+
     def _start(self, started):
         for guid in self.options.first:
             file = self._file(guid) if self.tree else None
@@ -180,7 +186,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self.low = self.machine.add_region(LOW_MEMORY, LOW_MEMORY_SIZE)
         self.regions = self.machine.heap, self.low  # Where the services for memory take it
         self.handle_places = self.machine.allocate(HANDLES_SIZE)
-        file = next((file for file in self.tree.files if file.module == data), None) if self.tree else None
+        file = self._file_of(data)
         taken = []
         if module.is_fixed or self.options.address is not None:
             module = loader.load(data, self.options.address)

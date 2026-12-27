@@ -314,6 +314,19 @@ class Command(unittest.TestCase):
         code, out, _ = self.run_it(*arguments, '--alone', '--first', FOUR, kind='dxe')
         self.assertIn('Ran before: %s (Other): fault' % FOUR, out)
 
+    def test_module_named_by_its_guid_is_its_own_file(self):
+        """Two files can hold the same module. The one named by its GUID is the module, with its own dependencies"""
+        module = drivers.build('return 0;')
+        depex = images.section(images.DXE_DEPEX, b'\2' + uuid.UUID(ONE).bytes_le + b'\x08')
+        files = [images.file(ONE, images.DXE_DRIVER, images.section(images.PE32, module)),
+                 images.file(TWO, images.DXE_DRIVER, images.sections(depex, images.section(images.PE32, module))),
+                 images.file(FOUR, images.DXE_DRIVER, images.section(images.PE32, drivers.build(
+                     'void* h = 0; return boot->install(&h, &ONE, 0, 0);')))]
+        image = self.file('image.bin', images.volume(files, 0x40000))
+        code, out, errors = self.run_it(TWO, '--image', image, '--uefiextract', self.extractor(), kind='dxe')
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('Ran before: %s for the protocol %s' % (FOUR, ONE), out)
+
     def test_notification_of_a_driver_before_fails(self):
         """It is listed with its driver, and under the number of that driver in UTEF. It does not count for the exit code"""
         more = 'static const Guid END = { 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };' \

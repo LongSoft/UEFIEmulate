@@ -21,7 +21,7 @@ MOST_PROBLEMS = 5  # That are printed without --log
 
 # What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
 # about data of the image that nobody could read. files is the Tree, or None if nobody needs it
-Found = collections.namedtuple('Found', 'module image line problems files', defaults=(None,))
+Found = collections.namedtuple('Found', 'module image line problems files guid', defaults=(None, ''))
 
 DESCRIPTION = '''Runs one %s on an emulated processor, and prints how it ended and what it did.
 Exit code: 0 if it and all its notifications returned without an error, 2 if not, and 1 for wrong arguments and files
@@ -227,7 +227,7 @@ def named(a):
     guid = str(uuid.UUID(a.module)).upper()
     found = None if a.tree or needs_drivers(a) else unpacked_module(image, guid)
     if found:
-        return Found(found[0], image, found[1], [])
+        return Found(found[0], image, found[1], [], guid=guid)
     whole = tree_of(image, a)
     image = image or image_of(whole, a)
     files = [file for file in whole.files if file.guid == guid]
@@ -236,7 +236,7 @@ def named(a):
     if code is None:
         raise Unusable('%s has no module' % guid if files else "%s isn't in the image" % guid)
     line = {'item': code.reference, **({'text': code.name} if code.name else {})}
-    return Found(code.module, image, line, whole.problems, whole)
+    return Found(code.module, image, line, whole.problems, whole, guid)
 
 
 def image_of(files, a):
@@ -257,7 +257,7 @@ def runner_of(a, found, log):
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, **options), log)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
-                   hobs=tuple(a.hob), late_volumes=a.late_volumes)
+                   hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid)
     runner = smm.Smm if a.kind == 'smm' else dxe.Dxe
     return runner(found.image, dxe.Options(**options), log, found.files)
 
