@@ -221,6 +221,7 @@ class Machine:
         self.is_own = lambda _address: True  # Whether the code at an address is the module's, as the phase says
         self.ignored_writes = 0  # Those to flash
         self._flash, self._devices = [], []
+        self._unlocked = False  # Whether flash takes the write that _ignore_write makes now
         self._handlers = {}
         self._frames = []
         self._ending = self._fault = None
@@ -399,7 +400,7 @@ class Machine:
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_READ,
                                   lambda _uc, _access, address, size, *_: on_access('read', address, size)),
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE,
-                                  lambda _uc, _access, address, size, *_: on_access('write', address, size))]
+                                  lambda _uc, _access, address, size, *_: self._heard_write(on_access, address, size))]
         self.uc.ctl_flush_tb()  # Code that the engine translated before, without this hook, would not be told of
 
         self._told = on_access
@@ -643,14 +644,22 @@ class Machine:
         hook = self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, remember)
         for address, size in self._flash:
             self.uc.mem_protect(address, size, unicorn.UC_PROT_ALL)
+        self._unlocked = True
         try:
             self._steps(1)
         finally:
+            self._unlocked = False
             self.uc.hook_del(hook)
             for address, data in reversed(old):
                 self.uc.mem_write(address, data)
             for address, size in self._flash:
                 self.uc.mem_protect(address, size, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+
+    def _heard_write(self, on_access, address, size):
+        """A write that flash refuses is made again by _ignore_write, and only that write is heard of"""
+        if self._unlocked or not any(start < address + size and address < start + flash_size
+                                     for start, flash_size in self._flash):
+            on_access('write', address, size)
 
     def _look(self):
         """Goes on for some steps. If a state comes back and nothing changed in between, it will come back for ever,

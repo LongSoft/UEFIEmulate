@@ -615,6 +615,21 @@ class Places(unittest.TestCase):
         with self.assertRaises(ValueError):
             machine.watch(0x2000000, 140000)
 
+class FlashWrites(unittest.TestCase):
+    def test_a_write_that_flash_refuses_is_heard_of_once(self):
+        """The write that flash refuses is retried, and only the retry is heard of as a write"""
+        machine = Machine(32, lambda line: None)
+        self.addCleanup(machine.close)
+        machine.map('flash', 0x3000000, bytes(0x1000), is_flash=True)
+        machine.map('module', 0x2000000, b'\xc7\x05\x10\x00\x00\x03\x01\x00\x00\x00\xc3')  # mov [3000010h], 1; ret
+        heard = []
+        machine.listen(lambda address: None,
+                       lambda kind, address, size: kind == 'write' and heard.append((kind, address, size)))
+        ending = machine.call(0x2000000)
+        self.assertEqual(ending.kind, 'returned')
+        self.assertEqual(heard, [('write', 0x3000010, 4)])
+
+
 class FunctionArea(unittest.TestCase):
     def test_wild_address_in_the_function_area_faults(self):
         """The function area is only as big as the functions made, so an address in it that no function is at faults"""
