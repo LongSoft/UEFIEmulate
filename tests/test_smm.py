@@ -547,6 +547,22 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42, registers={'RBX': 0x1234})
                 self.assertEqual(smi.ending[:2], ('returned', 0x1234))
 
+    def test_software_smi_gets_its_context_as_the_buffer(self):
+        """A handler of a software SMI gets an EFI_MM_SW_CONTEXT as CommBuffer: the index of the CPU, the command, and
+        the size of the structure through CommBufferSize"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) {
+    (void)handle; (void)context;
+    if (!buffer || !bytes || *bytes != 2 * sizeof(size)) return 1;
+    if (*(size*)buffer != 0 || ((u8*)buffer)[sizeof(size)] != 0x42) return 2;
+    return 0x55;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42)
+                self.assertEqual(smi.ending[:2], ('returned', 0x55))
+
     def test_buffer_as_the_address_in_a_register(self):
         more = '''
 static Smm* table;

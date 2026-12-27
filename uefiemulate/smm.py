@@ -400,7 +400,7 @@ class Smm(dxe.Dxe):
         self._listening = self.machine.listen(self._on_step, self._on_access)
         try:
             with self._in_smm():
-                ending = self._call_handlers(found, is_number, data, base)
+                ending = self._call_handlers(found, which, data, base)
         finally:
             self._listening()
             self._listening = None
@@ -430,14 +430,28 @@ class Smm(dxe.Dxe):
             text, kinds = 'GUID %s' % which, 'GUIDs'
         return 'no handler for %s; %s with handlers: %s' % (text, kinds, ', '.join(listed) or 'none')
 
-    def _call_handlers(self, found, is_number, data, base):
-        """Calls them in turn. A number gets the context that was registered, and a GUID the buffer and its size"""
+    def _software_context(self, number):
+        """An EFI_MM_SW_CONTEXT for a software SMI, as CommBuffer, and the size of it, as CommBufferSize: the index of the
+        CPU (0), the command, which is the value of the SMI port (8 bits), and the data port (0). The structure is padded
+        to the size of a pointer, and its size is a value at the address behind it"""
+        size = self.machine.registers.size
+        aligned = -(-(size + 2) // size) * size
+        content = bytes(size) + bytes([number & 0xFF, 0])
+        address = self.machine.allocate(aligned + size)
+        self.machine.write(address, content + bytes(aligned - len(content)))
+        self.machine.put(address + aligned, aligned)
+        return address, address + aligned
+
+    def _call_handlers(self, found, which, data, base):
+        """Calls them in turn. A number gets the context that was registered, and the EFI_MM_SW_CONTEXT of its SMI as the
+        buffer, and a GUID the buffer and its size"""
         ending = None
         for handle, one in found:
             if handle not in self.handlers:
                 continue  # An earlier handler of this SMI removed it
-            if is_number:
-                arguments = (handle, self._put_new(one.context), 0, 0)
+            if isinstance(which, int):
+                buffer, buffer_size = self._software_context(which)
+                arguments = (handle, self._put_new(one.context), buffer, buffer_size)
             else:
                 arguments = (handle, 0, data, base)
             ending = self.machine.call(one.function, *arguments)
