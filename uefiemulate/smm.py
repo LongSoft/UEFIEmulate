@@ -7,7 +7,7 @@ import struct
 import uuid
 
 from uefiemulate import dxe, events, handles, needed, provided, runtime, statuses
-from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE, NoMemory
 from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED,
                                Service)
 from uefiemulate.tables import HOB_LIST, HOBS_SIZE, REVISION, TABLE_HEADER
@@ -381,7 +381,10 @@ class Smm(dxe.Dxe):
         if not found:
             raise ValueError(self._nothing_for(which, is_number))
         size = self.machine.registers.size
-        base = self.machine.allocate(size + len(buffer))  # The size of the buffer, and then the buffer
+        try:
+            base = self.machine.allocate(size + len(buffer))  # The size of the buffer, and then the buffer
+        except NoMemory:
+            raise ValueError('there is no room in memory for a buffer of %d bytes' % len(buffer)) from None
         self.machine.put(base, len(buffer))
         data = base + size if buffer else 0
         if buffer:
@@ -400,7 +403,10 @@ class Smm(dxe.Dxe):
         self._listening = self.machine.listen(self._on_step, self._on_access)
         try:
             with self._each_call(), self._in_smm():
-                ending = self._call_handlers(found, which, data, base)
+                try:
+                    ending = self._call_handlers(found, which, data, base)
+                except NoMemory:
+                    raise ValueError('there is no room in memory for the call of the handlers') from None
         finally:
             self._listening()
             self._listening = None

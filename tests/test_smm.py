@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import os
+import unittest.mock
 
 import drivers
 import images
 import trees
 from drivers import ONE, THREE, TWO, error
 from test_needed import AND, END, push
-from uefiemulate import smm, tree
+from uefiemulate import machine, smm, tree
 from uefiemulate.smm import Handler
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'smm.h')) as header:
@@ -579,6 +580,20 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 runner, result = self.run_one(build(NUMBER_HANDLER, more, bits), seconds=20)
                 self.assertEqual(result.ending[:2], ('returned', 0))
                 self.assertEqual(runner.smi(0x42).ending[:2], ('returned', 0x55))
+
+    def test_no_room_for_the_call(self):
+        """Without room in memory for the buffer or for the call, the call is refused with a value error, not a traceback"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, ' \
+                       'size* bytes) { (void)handle; (void)context; (void)buffer; (void)bytes; return 0; }'
+                runner = self.start(NUMBER_HANDLER, more, bits)
+                with unittest.mock.patch.object(runner.machine, 'allocate', side_effect=machine.NoMemory()):
+                    with self.assertRaises(ValueError):
+                        runner.smi(0x42, b'x' * 16)
+                with unittest.mock.patch.object(runner, '_put_new', side_effect=machine.NoMemory()):
+                    with self.assertRaises(ValueError):
+                        runner.smi(0x42)
 
     def test_buffer_as_the_address_in_a_register(self):
         more = '''
