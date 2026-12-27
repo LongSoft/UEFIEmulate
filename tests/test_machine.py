@@ -7,8 +7,8 @@ import unittest
 import weakref
 
 import modules
-from uefiemulator import loader
-from uefiemulator.machine import RETURN, BadPointer, Machine, NoMemory
+from uefiemulate import loader
+from uefiemulate.machine import RETURN, BadPointer, Machine, NoMemory
 
 FLASH, DEVICES = 0xFFF00000, 0xE0000000
 INSTRUCTIONS = '''

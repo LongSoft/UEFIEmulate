@@ -1,4 +1,4 @@
-# UEFIEmulator
+# UEFIEmulate
 
 Runs single UEFI modules on an emulated processor, and tells what they did. It is made for looking into a module
 without a board, and for asking the code of a firmware what it thinks about a changed image.
@@ -16,13 +16,13 @@ python3 -m venv .venv
 .venv/bin/pip install unicorn
 ```
 
-Then run it in this folder with `.venv/bin/python -m uefiemulator`.
+Then run it in this folder with `.venv/bin/python -m uefiemulate`.
 
 ## Running a module
 
 ```
-python3 -m uefiemulator pei Module.efi
-python3 -m uefiemulator pei 11110000-0000-4000-8000-000000000000 --image bios.bin
+python3 -m uefiemulate pei Module.efi
+python3 -m uefiemulate pei 11110000-0000-4000-8000-000000000000 --image bios.bin
 ```
 
 The module is a PE32 or TE file, or the GUID of a file in the image that isn't packed. The image is where the module
@@ -71,7 +71,7 @@ with a changed byte, and compare the two results.
 ## Using it from Python
 
 ```python
-from uefiemulator import pei
+from uefiemulate import pei
 
 runner = pei.Pei(image, pei.Options(boot_mode=0x11), print)
 result = runner.run(module)

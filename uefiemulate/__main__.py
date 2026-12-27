@@ -6,7 +6,7 @@ import re
 import sys
 import uuid
 
-from uefiemulator import pei, volumes
+from uefiemulate import pei, volumes
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
@@ -61,7 +61,7 @@ def seconds(text):
 
 
 def parser():
-    top = Parser(prog='uefiemulator', description='Runs single UEFI modules on an emulated processor.')
+    top = Parser(prog='uefiemulate', description='Runs single UEFI modules on an emulated processor.')
     kinds = top.add_subparsers(dest='kind', required=True, metavar='KIND', parser_class=Parser)
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION, epilog=EPILOG)
     one.add_argument('module', help='a PE32 or TE file, or the GUID of a file in the image')
@@ -160,7 +160,7 @@ def main(arguments=None):
     try:
         return run(arguments)
     except Unusable as error:
-        print('uefiemulator: %s' % error, file=sys.stderr)
+        print('uefiemulate: %s' % error, file=sys.stderr)
         return WRONG
 
 

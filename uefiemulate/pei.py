@@ -5,9 +5,9 @@ import dataclasses
 import struct
 import uuid
 
-from uefiemulator import loader, volumes
-from uefiemulator.flash import FOUR_GB, Flash
-from uefiemulator.machine import PAGE, Ending, Machine, NoMemory, with_patience
+from uefiemulate import loader, volumes
+from uefiemulate.flash import FOUR_GB, Flash
+from uefiemulate.machine import PAGE, Ending, Machine, NoMemory, with_patience
 
 SIGNATURE, REVISION, TABLE_HEADER = b'PEI SERV', 0x10046, struct.Struct('<8s4I')
 SUCCESS, INVALID_PARAMETER, UNSUPPORTED, OUT_OF_RESOURCES, DAMAGED, NOT_FOUND = 0, 2, 3, 9, 10, 14

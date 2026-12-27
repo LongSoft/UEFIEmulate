@@ -3,7 +3,7 @@ import struct
 import unittest
 
 import modules
-from uefiemulator import loader
+from uefiemulate import loader
 
 # A table of pointers, which only relocations can lead to the right place
 SOURCE = '''

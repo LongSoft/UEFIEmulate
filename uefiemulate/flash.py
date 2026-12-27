@@ -2,8 +2,8 @@
 """An image as the processor sees it, with its end at 4 GB"""
 import bisect
 
-from uefiemulator import volumes
-from uefiemulator.machine import PAGE
+from uefiemulate import volumes
+from uefiemulate.machine import PAGE
 
 FOUR_GB = 1 << 32
 MAX_SIZE = 0x4000000  # More of it would lie over the registers of the chipset

@@ -10,7 +10,7 @@ import unittest
 
 import images
 import modules
-from uefiemulator import __main__ as command
+from uefiemulate import __main__ as command
 
 ONE, TWO = '11110000-0000-4000-8000-000000000000', '22220000-0000-4000-8000-000000000000'
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
@@ -131,10 +131,10 @@ class Command(unittest.TestCase):
     def test_as_a_program(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(command.__file__)))
         path = self.file('module.efi', self.module('for (;;) {}'))
-        found = subprocess.run([sys.executable, '-m', 'uefiemulator', 'pei', path], cwd=self.folder, text=True,
+        found = subprocess.run([sys.executable, '-m', 'uefiemulate', 'pei', path], cwd=self.folder, text=True,
                                capture_output=True, env=dict(os.environ, PYTHONPATH=root))
         self.assertEqual((found.returncode, found.stderr), (2, ''))
-        helped = subprocess.run([sys.executable, '-m', 'uefiemulator', '--help'], cwd=self.folder, text=True,
+        helped = subprocess.run([sys.executable, '-m', 'uefiemulate', '--help'], cwd=self.folder, text=True,
                                 capture_output=True, env=dict(os.environ, PYTHONPATH=root))
         self.assertEqual(helped.returncode, 0)
 

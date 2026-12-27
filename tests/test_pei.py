@@ -7,7 +7,7 @@ import unittest
 import images
 import modules
 import test_machine
-from uefiemulator import loader, machine, pei, volumes
+from uefiemulate import loader, machine, pei, volumes
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 FOUR_GB = 1 << 32

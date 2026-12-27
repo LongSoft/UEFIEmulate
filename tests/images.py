@@ -3,7 +3,7 @@
 import struct
 import uuid
 
-from uefiemulator import volumes
+from uefiemulate import volumes
 
 RAW, FREEFORM, SEC_CORE, PEIM, PAD = 0x01, 0x02, 0x03, 0x06, 0xF0
 PE32, TE, RAW_SECTION = 0x10, 0x12, 0x19
