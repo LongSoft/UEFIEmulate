@@ -88,6 +88,11 @@ Calls are listed only while a handler runs. The exit code follows the rule above
 error and 1 when no handler is registered for the number or GUID. `--utef` does not write these calls yet, although its
 schema has a place for them, so it can't be given with `--smi`.
 
+A handler runs in the SMM runtime, as PI 1.10 (IV-1.10) has it for a traditional MM driver: only MM protocols are found,
+and the services of its MM system table, such as AllocatePool, give memory in SMRAM. DXE protocols, such as SMM_BASE,
+are not found there. The entry of the driver, which the module runs, has the services of DXE, as its initialization does
+(IV-1.8).
+
 All numbers but the seconds are hexadecimal.
 
 The exit code follows one rule for all kinds of modules:
