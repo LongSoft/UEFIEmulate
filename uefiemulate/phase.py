@@ -16,8 +16,10 @@ POST_CODES = 0x80  # The port
 # A module whose assertion failed shows up to so many codes again and again. They count if each one stands there for a
 # while, in microseconds, and nothing else came between the last ones
 MOST_CODES, MANY_CODES, LONG_WAIT = 8, 24, 100000
+MOST_CODES_KEPT = 10000  # Codes that the module shows and that are listed. More are counted
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
+MOST_LOGGED_CALLS = 100  # Calls of one stand-in function that are logged. The others are left out of the log
 WIDTHS = (1, 2, 4, 8)
 GUID_SIZE = 16
 LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers of registers end there
@@ -97,6 +99,7 @@ class Phase:
         self.machine.listeners[POST_CODES] = self._note_code
         self.machine.is_own = self._is_own
         self.statuses, self.codes, self.used, self.stand_ins, self.missing = collections.Counter(), [], {}, [], []
+        self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
         self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
         self.shown, self.shown_at = [], 0  # The last codes that stood there for a while, and when the last one came
 
@@ -165,9 +168,14 @@ class Phase:
         for i in range(STAND_IN_FUNCTIONS):
             name = 'function %d of the stand-in for %s' % (i, guid)
 
-            def work(_machine, arguments, name=name, number=i):
-                shown = ', '.join('%Xh' % arguments[k] for k in range(SHOWN_ARGUMENTS))
-                self.lines.append('%s is called with %s and so on' % (name, shown))
+            def work(_machine, arguments, name=name, number=i, calls=[0]):
+                calls[0] += 1
+                if calls[0] <= MOST_LOGGED_CALLS:
+                    shown = ', '.join('%Xh' % arguments[k] for k in range(SHOWN_ARGUMENTS))
+                    self.lines.append('%s is called with %s and so on' % (name, shown))
+                elif calls[0] == MOST_LOGGED_CALLS + 1:
+                    self.lines.append('%s is called again and again: the calls after %d are not logged'
+                                      % (name, MOST_LOGGED_CALLS))
                 return answer(number, arguments) if callable(answer) else answer
             self.machine.put(interface + i * size, self.machine.function(name, work))
         self.lines.append('the %s %s is a stand-in' % (self.INTERFACE, guid))
@@ -196,8 +204,12 @@ class Phase:
 
     def _note_code(self, value):
         if self._is_own(self.machine.place):  # What a driver before the module showed is not the module's to list
-            if not self.codes or self.codes[-1] != (POST_CODES, value):
-                self.codes.append((POST_CODES, value))
+            if len(self.codes) < MOST_CODES_KEPT:
+                if not self.codes or self.codes[-1] != (POST_CODES, value):
+                    self.codes.append((POST_CODES, value))
+            elif value != self.last_code:  # A run of one code is one code, as it is in the list
+                self.codes_left += 1
+            self.last_code = value
         # A loop is a loop of the run, whoever shows its codes: a driver before the module that is stuck stops the run
         if self.machine.clock - self.shown_at < LONG_WAIT:
             self.shown.clear()

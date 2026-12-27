@@ -40,6 +40,8 @@ def smi_lines(called, which, bits, given):
             text = '%s %d bytes at %Xh, from %s' % (one.kind, one.size, one.address, where)
         lines.append('Outside: %s%s' % (text, ', %d times' % one.times if one.times > 1 else ''))
     lines += ['Made up by the handler: %s, used %d times' % one for one in called.made_up.items()]
+    if called.left_out:
+        lines.append('Outside: %d more accesses are not listed' % called.left_out)
     if given and not called.read_buffer:
         lines.append('The handler never read the buffer')
     return lines
@@ -71,8 +73,11 @@ def _shown(text):
 
 
 def _codes_text(result):
-    return ['Status code: %Xh of the type %Xh%s' % (value, kind, ' (%d times)' % times if times > 1 else '')
-            for (kind, value), times in result.statuses.items()] + ['Port %Xh: %Xh' % one for one in result.ports]
+    lines = ['Status code: %Xh of the type %Xh%s' % (value, kind, ' (%d times)' % times if times > 1 else '')
+             for (kind, value), times in result.statuses.items()] + ['Port %Xh: %Xh' % one for one in result.ports]
+    if result.codes_left:
+        lines.append('Port 80h: %d more codes are not listed' % result.codes_left)
+    return lines
 
 
 def _services_text(result, what):

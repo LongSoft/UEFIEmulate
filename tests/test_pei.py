@@ -276,6 +276,11 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
             self.assertEqual((result.stand_ins, result.ppis), ([], []))
             self.assertEqual(result.made_up, {'volume at FFFFE000h': 1})
 
+    def test_codes_past_the_limit_are_counted(self):
+        """The codes that the module shows are listed up to a limit, and the others are counted"""
+        for result in self.results('u32 i; for (i = 0; i < 12000; i++) post(i & 0xFF); return 0;'):
+            self.assertEqual((len(result.ports), result.codes_left), (10000, 2000))
+
     def test_messages(self):
         for result in self.results('(*pei)->report(pei, 2, 0x4711, 0, 0, 0); post(0x42); post(0x43); return 0;'):
             self.assertEqual(list(result.statuses), [(2, 0x4711)])

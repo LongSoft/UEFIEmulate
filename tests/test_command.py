@@ -93,6 +93,25 @@ class Command(unittest.TestCase):
             {'kind': 'state', 'boot_mode': '0x20', 'ignored_writes': 0},
             {'kind': 'end', 'exit': 'done', 'exit_code': 0}])
 
+    def test_utef_refuses_codes_past_the_limit(self):
+        """UTEF holds all the codes that a module shows, so a module that shows more than those listed is refused"""
+        path = self.file('module.efi', self.module('u32 i; for (i = 0; i < 12000; i++) post(i & 0xFF); return 0;'))
+        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = command.main(['pei', path, '--utef'])
+        out.flush()
+        self.assertEqual((code, out.buffer.getvalue()), (1, b''))
+        self.assertIn("--utef can't hold the codes", errors.getvalue())
+
+    def test_stand_in_calls_are_logged_up_to_a_limit(self):
+        """A stand-in function that a module calls again and again is logged up to a limit, and then no more"""
+        body = 'void* ppi; u32 i; (*pei)->locate(pei, &ONE, 0, 0, &ppi);' \
+               ' for (i = 0; i < 300; i++) ((size (*)(void))(*(size*)ppi))(); return 0;'
+        code, out, errors = self.run_it(self.file('module.efi', self.module(body)), '--stand-in', ONE, '--log')
+        self.assertEqual(code, 0)
+        self.assertEqual(len([line for line in errors.splitlines() if 'is called with' in line]), 100)
+        self.assertIn('are not logged', errors)
+
     def test_utef_of_a_module_that_hangs(self):
         body = 'void* ppi; (*pei)->locate(pei, &ONE, 0, 0, &ppi); %s for (;;) {}' % REGISTER
         code, lines = self.stream(self.file('module.efi', self.module(body)), '--stand-in', ONE)

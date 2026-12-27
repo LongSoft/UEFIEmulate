@@ -289,6 +289,8 @@ def run(arguments):
     if called is not None and report.smi_code(called, result.bits) != report.RETURNED:
         code = report.ENDED_OTHERWISE
     if a.utef:
+        if result.codes_left:
+            raise Unusable('--utef can\'t hold the codes that the module showed past those listed: leave out --utef')
         described = report.described(found.image) if found.image else None
         sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))
     else:

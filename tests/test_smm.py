@@ -536,9 +536,27 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.ending[:2], ('returned', 0))
                 self.assertIn(smm.Access('write', targets[-1], 4, smm.BUFFER, 1), smi.outside)
 
+    def test_accesses_outside_are_listed_up_to_a_limit(self):
+        """Each access outside of SMRAM is listed once, up to a limit, and the others are counted"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    size i;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    for (i = 0; i < 3000; i++) *(volatile u8*)(0x6000000 + i) = 1;
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00')
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual((len(smi.outside), smi.left_out), (1000, 2000))
+
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""
-        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', [smm.Access('read', 0x1000, 4, None, 1)], {}, False)
+        accesses = [smm.Access('read', 0x1000, 4, None, 1)]
+        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', accesses, {}, False, 0)
         lines = report.smi_lines(called, ONE, 32, False)
         self.assertIn('Outside: read 4 bytes at 1000h, from unknown code', lines)
 

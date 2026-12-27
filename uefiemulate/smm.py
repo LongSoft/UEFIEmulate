@@ -50,6 +50,7 @@ SMI_PORT = 0xB2  # Where a handler of a software SMI finds its number
 BUFFER = 'buffer'  # As the value of a register that the processor saved: the address of the buffer
 # Values that a handler read from the buffer, and that may be pointers. More than that are not followed
 MOST_TAKEN = 4096
+MOST_ACCESSES = 1000  # Accesses outside of SMRAM that are listed for a call. More are counted
 
 # What a handler did outside of SMRAM: kind is 'read', 'write' or 'run' (a call of code), at address, with the size of
 # the access (0 for a call). place is the address of the instruction that did it, or BUFFER if the access is to the
@@ -57,7 +58,7 @@ MOST_TAKEN = 4096
 Access = collections.namedtuple('Access', 'kind address size place times')
 # How the handler ended, what the buffer holds after the call, and the Accesses
 # made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
-Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer')
+Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out')
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -404,6 +405,7 @@ class Smm(dxe.Dxe):
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
         self._span, self._data_range = (base, base + size + len(buffer)), (data, data + len(buffer))
         self._read_buffer = False  # Whether a read reached the bytes of the buffer, and not only its size
+        self._left_out = 0  # Accesses that are counted, and not listed
         self._told_of_more = False  # Whether the log has been told that more values were read than are followed
         self._listening = self.machine.listen(self._on_step, self._on_access)
         made_before = dict(self.machine.made_up)
@@ -425,7 +427,8 @@ class Smm(dxe.Dxe):
         outside = [Access(*key, times) for key, times in self._seen.items()]
         made = {name: times - made_before.get(name, 0) for name, times in self.machine.made_up.items()
                 if times > made_before.get(name, 0)}
-        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made, self._read_buffer)
+        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made, self._read_buffer,
+                   self._left_out)
 
     def _handlers_for(self, which):
         """(handle, Handler) of the handlers for a software SMI with this number, or for this GUID"""
@@ -502,7 +505,11 @@ class Smm(dxe.Dxe):
             self._note(kind, address, size, self._here)
 
     def _note(self, kind, address, size, place):
-        self._seen[(kind, address, size, place)] += 1
+        key = (kind, address, size, place)
+        if key in self._seen or len(self._seen) < MOST_ACCESSES:
+            self._seen[key] += 1
+        else:
+            self._left_out += 1
 
     def _take(self, value):
         """Keeps a value that a handler read from the buffer, as a pointer that may be followed, in order"""

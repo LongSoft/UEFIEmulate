@@ -34,7 +34,7 @@ MOST_NODES = 1000  # In a device path
 # drivers are those that ran before it
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
-                                          'made_up_before stand_ins_before notifications_before')
+                                          'made_up_before stand_ins_before notifications_before codes_left')
 # made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
 # notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
 
@@ -49,7 +49,8 @@ class Options(phase.Options):
     alone: bool = False  # Without the drivers that the module depends on
     needed_seconds: float = 50  # For each driver that the module depends on
     most_candidates: int = 80  # So many drivers are tried for each protocol
-    named: str = ''  # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
+    # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
+    named: str = ''
 
     def __post_init__(self):
         super().__post_init__()
@@ -122,7 +123,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
                       dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
                       self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
-                      dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before)
+                      dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before, self.codes_left)
 
     def _file_of(self, data):
         """The file of the module. Another file can have the same bytes, so the one named by its GUID is preferred"""
