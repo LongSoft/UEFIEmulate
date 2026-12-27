@@ -88,7 +88,9 @@ class Needed(drivers.Drivers):
         for result in self.run_with(LOCATE % 'ONE', push(ONE), (TWO, INSTALL % 'ONE', None),
                                     (THREE, 'return 0;', None)):
             self.assertEqual(result.ending[:2], ('returned', 0))
-            self.assertEqual(result.drivers, [needed.Driver(TWO, 'Driver 0', ONE, result.drivers[0].ending)])
+            driver, = result.drivers
+            self.assertEqual((driver.guid, driver.name, driver.wanted_for, driver.reference['guid']),
+                             (TWO, 'Driver 0', ONE, TWO))
             self.assertEqual((result.unmet, result.found, result.installed), ([], [(ONE, TWO)], []))
 
     def test_chain(self):

@@ -15,7 +15,7 @@ DXE = Phase(DXE_DEPEX, (DXE_DRIVER, COMBINED_SMM_DRIVER))
 SMM = Phase(SMM_DEPEX, (SMM_DRIVER, COMBINED_SMM_DRIVER))
 
 # A driver that ran, or that should have. wanted_for is the GUID of the protocol, or '' if it had to come in any case
-Driver = collections.namedtuple('Driver', 'guid name wanted_for ending')
+Driver = collections.namedtuple('Driver', 'guid name wanted_for ending reference', defaults=(None,))
 
 
 class TooLong(Exception):
@@ -122,7 +122,8 @@ class Needed:
                 return
             if number >= self.options.most_candidates:
                 self._note_driver(file, Driver(file.guid, file.name, guid, Ending(
-                    'limit', 0, 0, 'more than %d drivers could install it' % self.options.most_candidates)))
+                    'limit', 0, 0, 'more than %d drivers could install it' % self.options.most_candidates),
+                    file.reference))
                 continue
             self._run_file(file, guid)
 
@@ -141,7 +142,7 @@ class Needed:
         if not self.options.alone:
             self._meet(file)
         ending = self._run_limited(file)
-        driver = Driver(file.guid, file.name, wanted_for, ending)
+        driver = Driver(file.guid, file.name, wanted_for, ending, file.reference)
         if ending.kind == 'limit':
             raise TooLong(file, driver)
         self._note_driver(file, driver)

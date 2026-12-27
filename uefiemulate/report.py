@@ -3,34 +3,76 @@
 import hashlib
 
 import uefiemulate
-from uefiemulate import utef
+from uefiemulate import events, pei, statuses, utef
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
 MAIN = 1  # The number of the module that the user named
 
 
-def text_of(ending):
+def exit_code(result):
+    """The same rule for all phases: the entry of a module and all its notifications have to return without an error"""
+    endings = [result.ending, *(ending for _, ending in result.notifications)]
+    is_fine = all(one.kind == 'returned' and not statuses.is_error(one.value, result.bits) for one in endings)
+    return RETURNED if is_fine else ENDED_OTHERWISE
+
+
+def text_of(ending, bits):
     if ending.kind == 'returned':
-        return 'returned %Xh' % ending.value
+        meaning = statuses.text_of(ending.value, bits)
+        return 'returned %Xh' % ending.value + (' (%s)' % meaning if meaning else '')
+    if not ending.address:
+        return '%s: %s' % (ending.kind, ending.reason)
     return '%s at %Xh: %s' % (ending.kind, ending.address, ending.reason)
 
 
 def as_text(result):
-    lines = ['Ended: ' + text_of(result.ending)]
-    lines += ['Notification for %s: %s' % (guid, text_of(ending)) for guid, ending in result.notifications]
-    lines += ['Status code: %Xh of the type %Xh' % (value, kind) for kind, value in result.statuses]
-    lines += ['Port %Xh: %Xh' % one for one in result.ports]
-    lines += ['Boot mode: %Xh' % result.boot_mode]
-    lines += ['Installed: PPI ' + guid for guid in result.ppis]
-    lines += ['Left: HOB of the type %Xh with %s' % (kind, content.hex() or 'nothing') for kind, content in result.hobs]
-    lines += ['Used: service %s, %d times' % one for one in result.services.items()]
-    lines += ['Not found: PPI ' + guid for guid in result.missing]
-    lines += ['Made up: PPI ' + guid for guid in result.stand_ins]
+    lines = ['Ended: ' + text_of(result.ending, result.bits)]
+    lines += _pei_text(result) if isinstance(result, pei.Result) else _dxe_text(result)
     lines += ['Made up: %s, used %d times' % one for one in result.made_up.items()]
     if result.ignored_writes:
         lines += ['Ignored: %d writes to flash' % result.ignored_writes]
     return '\n'.join(lines)
+
+
+def _codes_text(result):
+    return ['Status code: %Xh of the type %Xh' % (value, kind) for kind, value in result.statuses] + \
+           ['Port %Xh: %Xh' % one for one in result.ports]
+
+
+def _services_text(result, what):
+    return ['Used: service %s, %d times' % one for one in result.services.items()] + \
+           ['Not found: %s %s' % (what, guid) for guid in result.missing] + \
+           ['Made up: %s %s' % (what, guid) for guid in result.stand_ins]
+
+
+def _pei_text(result):
+    lines = ['Notification for %s: %s' % (guid, text_of(ending, result.bits)) for guid, ending in result.notifications]
+    lines += _codes_text(result) + ['Boot mode: %Xh' % result.boot_mode]
+    lines += ['Installed: PPI ' + guid for guid in result.ppis]
+    lines += ['Left: HOB of the type %Xh with %s' % (kind, content.hex() or 'nothing') for kind, content in result.hobs]
+    return lines + _services_text(result, 'PPI')
+
+
+def _dxe_text(result):
+    names = {driver.guid: '%s (%s)' % (driver.guid, driver.name) if driver.name else driver.guid
+             for driver in result.drivers}
+    # Notifications of events give no status
+    lines = ['Notification for %s: %s' % (name, 'returned' if ending.kind == 'returned' else
+                                          text_of(ending, result.bits)) for name, ending in result.notifications]
+    lines += ['Ran before: %s%s: %s' % (names[driver.guid], ' for the protocol ' + driver.wanted_for
+                                        if driver.wanted_for else '', text_of(driver.ending, result.bits))
+              for driver in result.drivers]
+    lines += ['Depends on: protocol %s, which nobody installs' % guid for guid in result.unmet]
+    lines += _codes_text(result)
+    lines += ['Installed: protocol ' + guid for guid in result.installed]
+    lines += ['Found: protocol %s of %s' % (guid, names.get(provider, provider) or 'the emulator')
+              for guid, provider in result.found]
+    lines += ['Called: function %d of the protocol %s, %d times' % (number, guid, times)
+              for (guid, number), times in result.calls.items()]
+    lines += ['Variable: %s %s of %s' % (what, name, guid) for guid, name, what in result.variables]
+    lines += ['Waits for: ' + name for name in result.waits_for]
+    return lines + _services_text(result, 'protocol')
 
 
 def described(content):
@@ -42,10 +84,11 @@ def _hex(value):
     return '%#x' % value
 
 
-def _call(what, ending, **more):
-    line = {'kind': 'call', 'module': MAIN, 'what': what, 'ending': ending.kind, **more}
+def _call(what, ending, bits, module=MAIN, **more):
+    line = {'kind': 'call', 'module': module, 'what': what, 'ending': ending.kind, **more}
     if ending.kind == 'returned':
-        return dict(line, status=_hex(ending.value))
+        name = statuses.name_of(ending.value, bits)
+        return dict(line, status=_hex(ending.value), **({'status_name': name} if name else {}))
     return dict(line, address=_hex(ending.address), reason=ending.reason)
 
 
@@ -53,19 +96,64 @@ def _interfaces(change, guids, **more):
     return [{'kind': 'interface', 'guid': guid, 'change': change, **more} for guid in guids]
 
 
+def _pei_lines(result, module):
+    lines = [module, _call('entry', result.ending, result.bits)]
+    lines += [_call('notification', ending, result.bits, guid=guid) for guid, ending in result.notifications]
+    return lines + _interfaces('installed', result.ppis, module=MAIN)
+
+
+def _dxe_lines(result, module):
+    lines, numbers = [module], {'': None}
+    for number, driver in enumerate(result.drivers, MAIN + 1):
+        numbers.setdefault(driver.guid, number)
+        line = {'kind': 'module', 'id': number, 'role': 'needed', 'item': driver.reference, 'text': driver.name,
+                'wanted_for': driver.wanted_for}
+        lines += [{name: value for name, value in line.items() if value},
+                  _call('entry', driver.ending, result.bits, number)]
+    lines += [_call('entry', result.ending, result.bits)]
+    for name, ending in result.notifications:
+        guid = _guid_of(name)
+        lines.append(_call('notification', ending, result.bits, **({'guid': guid} if guid else {})))
+    lines += _interfaces('unmet', result.unmet, module=MAIN) + _interfaces('installed', result.installed, module=MAIN)
+    for guid, provider in result.found:
+        lines += _interfaces('found', [guid], module=MAIN, **_provided_by(numbers.get(provider)))
+    providers = {guid: provider for guid, provider in reversed(result.found)}
+    for (guid, function), times in result.calls.items():
+        lines += _interfaces('called', [guid], module=MAIN, **_provided_by(numbers.get(providers.get(guid))),
+                             function=function, times=times)
+    lines += _interfaces('waited-for', filter(None, map(_guid_of, result.waits_for)), module=MAIN)
+    if events.A_TIMER in result.waits_for:
+        lines.append({'kind': 'message', 'level': 'info', 'code': 'timer-pending',
+                      'text': 'A notification for a timer never came, as no time passes'})
+    return lines + [{'kind': 'variable', 'module': MAIN, 'guid': guid, 'name': name, 'change': what}
+                    for guid, name, what in result.variables]
+
+
+def _provided_by(number):
+    return {'provider': number} if number else {}
+
+
+def _guid_of(name):
+    """The GUID behind the name of a protocol or a group of events, or None for other causes"""
+    if events.GUID.fullmatch(name):
+        return name
+    return next((guid for guid, group in events.NAMES.items() if group == name), None)
+
+
 def as_stream(result, exit_code, module, image, problems):
     """`module` is what its line says next to its number, `image` is described(), or None without one"""
     start = {'kind': 'start', 'format': utef.FORMAT, 'version': utef.VERSION, 'content': 'run',
              'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
-    lines = [{'kind': 'module', 'id': MAIN, 'role': 'main', **module}, _call('entry', result.ending)]
-    lines += [_call('notification', ending, guid=guid) for guid, ending in result.notifications]
-    lines += _interfaces('installed', result.ppis, module=MAIN) + _interfaces('missing', result.missing, module=MAIN)
-    lines += _interfaces('stand-in', result.stand_ins)
+    is_pei = isinstance(result, pei.Result)
+    lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
+    lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += [{'kind': 'code', 'type': _hex(kind), 'value': _hex(value)} for kind, value in result.statuses]
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in result.ports]
-    lines += [{'kind': 'hob', 'type': kind, 'bytes': content.hex()} for kind, content in result.hobs]
+    if is_pei:
+        lines += [{'kind': 'hob', 'type': kind, 'bytes': content.hex()} for kind, content in result.hobs]
     lines += [{'kind': 'service', 'module': MAIN, 'name': name, 'times': n} for name, n in result.services.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in result.made_up.items()]
-    lines += [{'kind': 'state', 'boot_mode': _hex(result.boot_mode), 'ignored_writes': result.ignored_writes}]
+    lines += [{'kind': 'state', **({'boot_mode': _hex(result.boot_mode)} if is_pei else {}),
+               'ignored_writes': result.ignored_writes}]
     lines += [{'kind': 'message', 'level': 'warning', 'code': 'image-problem', 'text': text} for text in problems]
     return utef.write(start, lines, {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})

@@ -7,7 +7,9 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import uuid
 
+import drivers
 import images
 import modules
 import schema
@@ -40,11 +42,11 @@ class Command(unittest.TestCase):
                           '(void)ONE; (void)TWO; (void)THREE;\n    %s\n}\n' % body
         return modules.build(source, bits)
 
-    def run_it(self, *arguments):
+    def run_it(self, *arguments, kind='pei'):
         """(exit code, what it printed, its errors)"""
         out, errors = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
-            code = command.main(['pei', *arguments])
+            code = command.main([kind, *arguments])
         return code, out.getvalue(), errors.getvalue()
 
     def test_endings(self):
@@ -57,11 +59,11 @@ class Command(unittest.TestCase):
                     self.assertEqual((found[0], found[2]), (code, ''))
                     self.assertIn(text, found[1])
 
-    def stream(self, *arguments):
+    def stream(self, *arguments, kind='pei'):
         """(exit code, the lines) of a run that is printed as UTEF"""
         out = io.TextIOWrapper(io.BytesIO(), encoding='utf-8')
         with contextlib.redirect_stdout(out):
-            code = command.main(['pei', *arguments, '--utef'])
+            code = command.main([kind, *arguments, '--utef'])
             out.flush()
         content = out.buffer.getvalue()
         self.assertEqual(schema.faults(content), [])
@@ -79,7 +81,8 @@ class Command(unittest.TestCase):
             {'kind': 'start', 'format': 'utef', 'version': 1, 'content': 'run', 'program': 'UEFIEmulate',
              'program_version': uefiemulate.__version__},
             {'kind': 'module', 'id': 1, 'role': 'main'},
-            {'kind': 'call', 'module': 1, 'what': 'entry', 'ending': 'returned', 'status': '0x7'},
+            {'kind': 'call', 'module': 1, 'what': 'entry', 'ending': 'returned', 'status': '0x7',
+             'status_name': 'warn-reset-required'},
             {'kind': 'interface', 'guid': TWO, 'change': 'missing', 'module': 1},
             {'kind': 'code', 'type': '0x2', 'value': '0x4711'}, {'kind': 'code', 'port': '0x80', 'value': '0x42'},
             {'kind': 'hob', 'type': 4, 'bytes': '0500000000000000'},
@@ -97,6 +100,36 @@ class Command(unittest.TestCase):
                          {'ending': 'loop', 'reason': 'it is in an endless loop'})
         self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'stand-in'}, lines)
         self.assertIn({'kind': 'made-up', 'text': 'MSR 1A0h', 'times': 1}, lines)
+
+    def test_errors_and_warnings(self):
+        """A status with its highest bit set is an error, and has a name. All others count as success"""
+        for bits in (32, 64):
+            for value, code, text, name in (('%dull << %d | 14' % (1, bits - 1), 2, '(not found)', 'not-found'),
+                                            ('1ull << %d | 99' % (bits - 1), 2, '(an error)', None),
+                                            ('4', 0, '(warning: buffer too small)', 'warn-buffer-too-small'),
+                                            ('0', 0, 'returned 0h (success)', 'success'), ('0x55', 0, '55h', None)):
+                for kind, module in (('pei', self.module('return (size)(%s);' % value, bits)),
+                                     ('dxe', drivers.build('return (size)(%s);' % value, bits=bits))):
+                    with self.subTest(kind=kind, bits=bits, value=value):
+                        path = self.file('module.efi', module)
+                        found, out, _ = self.run_it(path, kind=kind)
+                        self.assertEqual(found, code)
+                        self.assertIn(text, out.splitlines()[0])
+                        found, lines = self.stream(path, kind=kind)
+                        self.assertEqual((found, lines[2].get('status_name')), (code, name))
+        path = self.file('module.efi', drivers.build('return 0x80000003;'))
+        self.assertEqual(self.run_it(path, kind='dxe')[0], 0)
+
+    def test_notification_that_fails(self):
+        """It counts as much as the entry"""
+        more = 'static size later(Pei pei, void* it, void* ppi) { (void)pei; (void)it; (void)ppi; %s }' \
+               'static Descriptor wishes[] = {{ 0x80000020, &ONE, (void*)later }};'
+        for body, code in (('return 0;', 0), ('for (;;) {}', 2), ('return (size)1 << (sizeof(size) * 8 - 1) | 2;', 2)):
+            for bits in (32, 64):
+                source = HEADER + more % body + 'size entry(const u8* file, Pei pei) { (void)file; (void)post;' \
+                    '(void)same; (void)TWO; (void)THREE; (*pei)->notify(pei, wishes); return 0; }'
+                with self.subTest(body=body, bits=bits):
+                    self.assertEqual(self.run_it(self.file('module.efi', modules.build(source, bits)))[0], code)
 
     def packed_image(self, *more):
         """An image with a module that is only in packed data"""
@@ -197,6 +230,142 @@ class Command(unittest.TestCase):
             code, _, errors = self.run_it(name, '--image', image, '--uefiextract', self.extractor())
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
+
+    def driver_image(self, needed, body, more='', bits=64):
+        """An image with a packed driver, which depends on the protocol ONE, and one for it with the body `needed`"""
+        sections = [images.section(images.DXE_DEPEX, b'\2' + uuid.UUID(ONE).bytes_le + b'\x08'),
+                    images.section(images.PE32, drivers.build(body, more, bits)), images.name('Example')]
+        other = [images.section(images.PE32, drivers.build(needed, bits=bits)), images.name('Other')]
+        volume = images.volume([images.file(guid, images.DXE_DRIVER, images.sections(*parts))
+                                for guid, parts in ((THREE, sections), (FOUR, other))], 0x10000)
+        packed = images.packed(images.section(images.VOLUME_SECTION, volume))
+        return self.file('image.bin', images.volume([images.file(TWO, images.VOLUME, packed)], 0x20000))
+
+    def test_driver(self):
+        """With the driver that it depends on, and what it did with its protocol"""
+        needed = 'void* handle = 0; return boot->install(&handle, &ONE, 0, 0);'
+        body = 'void *one, *two, *event, *handle = 0; boot->locate(&ONE, 0, &one); boot->locate(&TWO, 0, &two);' \
+               'boot->event_ex(0x200, 8, told, 0, &END, &event); return boot->install(&handle, &THREE, 0, 0);'
+        more = 'static const Guid END = ' \
+               '{ 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };' \
+               'static void told(void* event, void* context) { (void)event; (void)context; }'
+        image = self.driver_image(needed, body, more)
+        arguments = [THREE, '--image', image, '--uefiextract', self.extractor()]
+        code, out, errors = self.run_it(*arguments, kind='dxe')
+        self.assertEqual((code, errors), (0, ''))
+        for text in ('Ended: returned 0h (success)',
+                     'Ran before: %s (Other) for the protocol %s: returned 0h' % (FOUR, ONE),
+                     'Installed: protocol ' + THREE, 'Found: protocol %s of %s (Other)' % (ONE, FOUR),
+                     'Not found: protocol ' + TWO, 'Waits for: end-of-dxe'):
+            self.assertIn(text, out)
+        code, out, _ = self.run_it(*arguments, '--event', 'end-of-dxe', kind='dxe')
+        self.assertIn('Notification for end-of-dxe: returned\n', out)
+        self.assertNotIn('Waits for', out)
+        code, lines = self.stream(*arguments, kind='dxe')
+        self.assertEqual(code, 0)
+        self.assertEqual([(line['id'], line['role'], line['text'], line['item']['guid'], line.get('wanted_for'))
+                          for line in lines if line['kind'] == 'module'],
+                         [(1, 'main', 'Example', THREE, None), (2, 'needed', 'Other', FOUR, ONE)])
+        self.assertEqual([(line['module'], line['what'], line['status']) for line in lines if line['kind'] == 'call'],
+                         [(2, 'entry', '0x0'), (1, 'entry', '0x0')])
+        for guid, change, provider in ((ONE, 'found', 2), (TWO, 'missing', None), (THREE, 'installed', None),
+                                       ('02CE967A-DD7E-4FFC-9EE7-810CF0470880', 'waited-for', None)):
+            self.assertIn({'kind': 'interface', 'guid': guid, 'change': change, 'module': 1,
+                           **({'provider': provider} if provider else {})}, lines)
+        code, lines = self.stream(*arguments, '--event', 'end-of-dxe', kind='dxe')
+        self.assertIn({'kind': 'call', 'module': 1, 'what': 'notification', 'status': '0x0', 'status_name': 'success',
+                       'guid': '02CE967A-DD7E-4FFC-9EE7-810CF0470880', 'ending': 'returned'}, lines)
+
+    def test_calls_of_a_protocol(self):
+        needed = 'static void* answer[2]; void* handle = 0; answer[1] = (void*)add;' \
+                 'return boot->install(&handle, &ONE, 0, answer);'
+        body = 'struct { size a; size (*add)(size); } *one; boot->locate(&ONE, 0, (void**)&one);' \
+               'return one->add(1) + one->add(2) - 5;'
+        source = drivers.build(needed, 'static size add(size n) { return n + 1; }')
+        image = self.driver_image('return 0;', body)
+        sections = images.sections(images.section(images.PE32, source), images.name('Adder'))
+        with open(image, 'rb') as f:
+            content = f.read()
+        volume = images.volume([images.file(ONE, images.DXE_DRIVER, sections)], 0x10000)
+        image = self.file('both.bin', volume + content)
+        arguments = [THREE, '--image', image, '--uefiextract', self.extractor()]
+        code, out, _ = self.run_it(*arguments, kind='dxe')
+        self.assertEqual(code, 0)
+        self.assertIn('Called: function 1 of the protocol %s, 2 times' % ONE, out)
+        code, lines = self.stream(*arguments, kind='dxe')
+        number = next(line['id'] for line in lines if line['kind'] == 'module' and line['text'] == 'Adder')
+        self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'called', 'module': 1, 'provider': number,
+                       'function': 1, 'times': 2}, lines)
+
+    def test_needed_driver_that_fails(self):
+        """The module runs all the same, and only it counts for the exit code"""
+        image = self.driver_image('*(volatile int*)8 = 1; return (size)&ONE;', 'return 0;')
+        arguments = [THREE, '--image', image, '--uefiextract', self.extractor()]
+        code, out, _ = self.run_it(*arguments, kind='dxe')
+        self.assertEqual(code, 0)
+        self.assertIn('Ran before: %s (Other) for the protocol %s: fault at ' % (FOUR, ONE), out)
+        self.assertIn('Depends on: protocol %s, which nobody installs' % ONE, out)
+        code, lines = self.stream(*arguments, kind='dxe')
+        self.assertEqual([line['ending'] for line in lines if line['kind'] == 'call'], ['fault', 'returned'])
+        self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'unmet', 'module': 1}, lines)
+        code, out, _ = self.run_it(*arguments, '--alone', kind='dxe')
+        self.assertEqual((code, 'Ran before' in out), (0, False))
+        code, out, _ = self.run_it(*arguments, '--alone', '--first', FOUR, kind='dxe')
+        self.assertIn('Ran before: %s (Other): fault' % FOUR, out)
+
+    def test_fault_in_another_driver(self):
+        needed = 'static void* answer[1]; void* handle = 0; answer[0] = (void*)fail;' \
+                 'return boot->install(&handle, &ONE, 0, answer);'
+        broken = drivers.build(needed, 'static size fail(void) { return *(volatile size*)8; }')
+        module = drivers.build('size (**one)(void); boot->locate(&ONE, 0, (void**)&one); return (*one)();')
+        parts = images.sections(images.section(images.PE32, broken), images.name('Broken'))
+        image = self.file('image.bin', images.volume([images.file(FOUR, images.DXE_DRIVER, parts)], 0x10000))
+        code, out, _ = self.run_it(self.file('module.efi', module), '--image', image, '--first', FOUR,
+                                   '--uefiextract', self.extractor(), kind='dxe')
+        self.assertEqual(code, 2)
+        self.assertRegex(out.splitlines()[0], r'^Ended: fault at .* 8h.*, in the driver %s \(Broken\)$' % FOUR)
+
+    def test_driver_alone(self):
+        """A file of its own, without an image or with one that has no volumes"""
+        path = self.file('module.efi', drivers.build('return 7;'))
+        empty = self.file('empty.bin', bytes(0x1000))
+        for arguments in ([], ['--image', empty, '--uefiextract', self.extractor()], ['--image', empty, '--alone']):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.run_it(path, *arguments, kind='dxe')[::2], (0, ''))
+        code, _, errors = self.run_it(ONE, '--image', empty, '--uefiextract', self.extractor(), kind='dxe')
+        self.assertEqual(code, 1)
+        self.assertIn("isn't in the image", errors)
+        with unittest.mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
+            code, _, errors = self.run_it(path, '--image', empty, kind='dxe')
+        self.assertEqual(code, 1)
+        self.assertIn('--uefiextract', errors)
+        self.assertIn('--alone', errors)
+
+    def test_variables(self):
+        body = 'u8 data[4]; size bytes = 4; u32 marks = 0; static const u16 name[] = { 65, 58, 66, 0 };' \
+               'size status = system->runtime->variable(name, &ONE, &marks, &bytes, data);' \
+               'return status ? status : bytes << 8 | data[1];'
+        path = self.file('module.efi', drivers.build(body))
+        code, out, _ = self.run_it(path, '--variable', ONE.lower() + ':A:B=0055', kind='dxe')
+        self.assertEqual(code, 0)
+        self.assertIn('returned 255h', out)
+        self.assertIn('Variable: read A:B of ' + ONE, out)
+        code, out, _ = self.run_it(path, kind='dxe')
+        self.assertEqual(code, 2)
+        self.assertIn('Variable: missing A:B of ' + ONE, out)
+        code, lines = self.stream(path, kind='dxe')
+        self.assertIn({'kind': 'variable', 'module': 1, 'guid': ONE, 'name': 'A:B', 'change': 'missing'}, lines)
+
+    def test_wrong_arguments_of_a_driver(self):
+        path = self.file('module.efi', drivers.build('return 0;'))
+        wrong = [(['--variable', text], 'GUID:NAME=HEX') for text in ('A=00', ONE + ':A=0', ONE + ':=00', ONE + ':A')]
+        for arguments, text in (*wrong, (['--event', 'noon'], 'end-of-dxe'), (['--first', 'x'], 'no GUID'),
+                                (['--first', ONE], '--image'), (['--boot-mode', '1'], '--boot-mode')):
+            with self.subTest(arguments=arguments):
+                code, out, errors = self.run_it(path, *arguments, kind='dxe')
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(text, errors)
+                self.assertEqual(len(errors.strip().splitlines()), 1, errors)
 
     def test_place(self):
         path = self.file('module.efi', self.module('return (size)&entry & ~(size)0xFFFFF;'))

@@ -8,20 +8,23 @@ import shutil
 import sys
 import uuid
 
-from uefiemulate import pei, report, tree, volumes
-from uefiemulate.report import ENDED_OTHERWISE, RETURNED, WRONG
+from uefiemulate import dxe, events, pei, report, tree, volumes
+from uefiemulate.report import WRONG
 
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
 CODE_SECTIONS = (0x12, 0x10)  # TE and PE32
 PROGRAM, PROGRAM_VARIABLE = ('UEFIExtract', 'uefiextract'), 'UEFIEXTRACT'
+VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'), re.DOTALL)
+KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
 
 # What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
-# about data of the image that nobody could read
-Found = collections.namedtuple('Found', 'module image line problems')
+# about data of the image that nobody could read. files is the Tree, or None if nobody needs it
+Found = collections.namedtuple('Found', 'module image line problems files', defaults=(None,))
 
-DESCRIPTION = '''Runs one PEI module on an emulated processor, and prints how it ended and what it did.
-Exit code: 0 if it returned, 2 if it ended in another way, 1 for wrong arguments and files that can't be used.'''
+DESCRIPTION = '''Runs one %s on an emulated processor, and prints how it ended and what it did.
+Exit code: 0 if it and all its notifications returned without an error, 2 if not, and 1 for wrong arguments and files
+that can't be used.'''
 EPILOG = '''All numbers but the seconds are hexadecimal: 1A0, 0x1A0 and 1A0h are the same. What nobody
 describes is 0 or missing for the module, and the output says so.'''
 
@@ -58,6 +61,20 @@ def stand_in(text):
     return name.upper(), number(status) if sign else 0
 
 
+def guid(text):
+    if not GUID.fullmatch(text):
+        raise argparse.ArgumentTypeError('%r is no GUID' % text)
+    return text.upper()
+
+
+def variable(text):
+    """((GUID, name), (attributes, bytes)) of a variable"""
+    found = VARIABLE.fullmatch(text)
+    if not found:
+        raise argparse.ArgumentTypeError('%r is not of the form GUID:NAME=HEX' % text)
+    return (found.group(1).upper(), found.group(2)), (KEPT_VARIABLE, bytes.fromhex(found.group(3)))
+
+
 def seconds(text):
     try:
         value = float(text)
@@ -71,16 +88,33 @@ def seconds(text):
 def parser():
     top = Parser(prog='uefiemulate', description='Runs single UEFI modules on an emulated processor.')
     kinds = top.add_subparsers(dest='kind', required=True, metavar='KIND', parser_class=Parser)
-    one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION, epilog=EPILOG)
+    one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
+    add_options(one, 'PPI')
+    one.add_argument('--boot-mode', type=number, default=0, metavar='N')
+    one = kinds.add_parser('dxe', help='run a DXE driver', epilog=EPILOG, description=DESCRIPTION % 'DXE driver, '
+                           'and before it those of the image that it depends on,')
+    add_options(one, 'protocol')
+    one.add_argument('--alone', action='store_true', help='without the drivers that it depends on')
+    one.add_argument('--first', type=guid, action='append', default=[], metavar='GUID',
+                     help='a driver of the image that runs before all others')
+    one.add_argument('--event', action='append', default=[], metavar='NAME', help='what happens after the entry: '
+                     '%s, or the GUID of another group of events' % ', '.join(events.MOMENTS))
+    one.add_argument('--variable', type=variable, action='append', default=[], metavar='GUID:NAME=HEX',
+                     help='a UEFI variable that is there')
+    return top
+
+
+def add_options(one, interface):
+    """What all kinds of modules have"""
     one.add_argument('module', help='a PE32 or TE file, or the GUID of a file in the image')
     one.add_argument('--image', help='a firmware image, whose end is at 4 GB for the module')
     one.add_argument('--at', type=number, metavar='ADDRESS', help='where in memory the module is')
-    one.add_argument('--boot-mode', type=number, default=0, metavar='N')
     for name, what in (('msr', 'an MSR'), ('port', 'an I/O port'), ('memory', 'a register at an address')):
         one.add_argument('--' + name, type=setting, action='append', default=[], metavar='N=VALUE',
                          help='the value of ' + what)
     one.add_argument('--stand-in', type=stand_in, action='append', default=[], metavar='GUID[=STATUS]',
-                     help='give the module this PPI, with functions that only return the status')
+                     help='give the module this %s, with' % interface +
+                     ' functions that only return the status')
     one.add_argument('--seconds', type=seconds, default=60, help='for each call of the module, 60 if not given')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
     one.add_argument('--utef', action='store_true', help='print the result in the format UTEF, for programs')
@@ -88,7 +122,6 @@ def parser():
                      'data. If not given, the variable UEFIEXTRACT or the path of programs says where it is')
     one.add_argument('--tree', metavar='FILE', help='what UEFIExtract wrote about the image, instead of running it')
     one.add_argument('--tree-data', metavar='FILE', help='the data file that belongs to it')
-    return top
 
 
 def read(path):
@@ -121,31 +154,49 @@ def tree_of(image, a):
             raise Unusable('%s is about another image' % a.tree)
         return found
     program = a.uefiextract or os.environ.get(PROGRAM_VARIABLE) or next(filter(None, map(shutil.which, PROGRAM)), None)
+    if not program and needs_drivers(a):
+        raise Unusable('UEFIExtract finds the drivers that the module depends on: say where it is with --uefiextract, '
+                       'or leave them out with --alone')
     if not program:
         raise Unusable("%s isn't in the image without unpacking. UEFIExtract can unpack it: say where it is with "
                        '--uefiextract' % a.module)
     return tree.extract(image, program)
 
 
+def needs_drivers(a):
+    return a.kind != 'pei' and (not a.alone or a.first)
+
+
 def named(a):
     """What the user named as the module"""
     image = read(a.image) if a.image else b''
-    if not GUID.fullmatch(a.module):
-        return Found(read(a.module), image, {}, [])
-    if not image and not a.tree:
+    is_guid, has_image = GUID.fullmatch(a.module), a.image or a.tree
+    if not has_image and (is_guid or a.kind != 'pei' and a.first):
         raise Unusable('a module can only be named by its GUID with --image')
+    if not is_guid and not (has_image and needs_drivers(a)):
+        return Found(read(a.module), image, {}, [])
+    if not is_guid:
+        module, files = read(a.module), tree_of(image, a)
+        show(files.problems, a.log)
+        return Found(module, image or image_of(files, a), {}, files.problems, files)
     guid = str(uuid.UUID(a.module)).upper()
-    found = None if a.tree else unpacked_module(image, guid)
+    found = None if a.tree or needs_drivers(a) else unpacked_module(image, guid)
     if found:
         return Found(found[0], image, found[1], [])
     whole = tree_of(image, a)
-    image = image or read(a.tree_data)[:whole.image['size']]
+    image = image or image_of(whole, a)
     files = [file for file in whole.files if file.guid == guid]
     code = next((file for file in files if file.module is not None), None)
     show(whole.problems, a.log)
     if code is None:
         raise Unusable('%s has no module' % guid if files else "%s isn't in the image" % guid)
-    return Found(code.module, image, {'item': code.reference, 'text': code.name}, whole.problems)
+    line = {'item': code.reference, **({'text': code.name} if code.name else {})}
+    return Found(code.module, image, line, whole.problems, whole)
+
+
+def image_of(files, a):
+    """The image that a tree is about, which begins its data file"""
+    return read(a.tree_data)[:files.image['size']]
 
 
 def show(problems, is_all):
@@ -155,16 +206,23 @@ def show(problems, is_all):
         print('uefiemulate: %d more like this, --log shows them' % (len(problems) - MOST_PROBLEMS), file=sys.stderr)
 
 
+def runner_of(a, found, log):
+    options = {'ports': dict(a.port), 'msrs': dict(a.msr), 'memory': dict(a.memory), 'stand_ins': dict(a.stand_in),
+               'seconds': a.seconds, 'address': a.at}
+    if a.kind == 'pei':
+        return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, **options), log)
+    options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone)
+    return dxe.Dxe(found.image, dxe.Options(**options), log, found.files)
+
+
 def run(arguments):
     a = parser().parse_args(arguments)
     try:
         found = named(a)
     except tree.NoTree as error:
         raise Unusable(error) from None
-    options = pei.Options(boot_mode=a.boot_mode, ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory),
-                          stand_ins=dict(a.stand_in), seconds=a.seconds, address=a.at)
     try:
-        runner = pei.Pei(found.image, options, lambda line: print(line, file=sys.stderr) if a.log else None)
+        runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except ValueError as error:
         raise Unusable(error) from None
     try:
@@ -173,7 +231,7 @@ def run(arguments):
         raise Unusable('%s: %s' % (a.module, error)) from None
     finally:
         runner.close()
-    code = RETURNED if result.ending.kind == 'returned' else ENDED_OTHERWISE
+    code = report.exit_code(result)
     if a.utef:
         described = report.described(found.image) if found.image else None
         sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))

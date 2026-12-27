@@ -3,7 +3,7 @@
 Runs single UEFI modules on an emulated processor, and tells what they did. It is made for looking into a module
 without a board, and for asking the code of a firmware what it thinks about a changed image.
 
-PEI modules work, 32-bit and 64-bit ones. DXE drivers, and SMM drivers with the SMI handlers they register, come later.
+PEI modules and DXE drivers work, 32-bit and 64-bit ones. SMM drivers, with the SMI handlers they register, come later.
 
 It doesn't start a whole firmware or an operating system. QEMU does that.
 
@@ -23,6 +23,7 @@ Then run it in this folder with `.venv/bin/python -m uefiemulate`.
 ```
 python3 -m uefiemulate pei Module.efi
 python3 -m uefiemulate pei 11110000-0000-4000-8000-000000000000 --image bios.bin
+python3 -m uefiemulate dxe 22220000-0000-4000-8000-000000000000 --image bios.bin
 ```
 
 The module is a PE32 or TE file, or the GUID of a file in the image. The image is where the module
@@ -35,9 +36,8 @@ Data that UEFIExtract can't unpack is named on stderr, as the module may be in i
 
 | Option | What it does |
 |---|---|
-| `--boot-mode N` | the boot mode, 0 if not given |
 | `--msr N=VALUE`, `--port N=VALUE`, `--memory ADDRESS=VALUE` | the value of a register. One in memory can be anywhere that isn't taken |
-| `--stand-in GUID[=STATUS]` | gives the module a PPI whose functions only return the status |
+| `--stand-in GUID[=STATUS]` | gives the module a PPI or protocol whose functions only return the status |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take |
 | `--log` | prints on stderr what happens on the way |
@@ -45,30 +45,78 @@ Data that UEFIExtract can't unpack is named on stderr, as the module may be in i
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it |
 | `--utef` | prints the result for programs, in UTEF, the exchange format of UEFITool. Its description is in UEFITool's `common/utef` |
 
+Only for `pei`:
+
+| Option | What it does |
+|---|---|
+| `--boot-mode N` | the boot mode, 0 if not given |
+
+Only for `dxe`:
+
+| Option | What it does |
+|---|---|
+| `--alone` | runs the module without the drivers that it depends on |
+| `--first GUID` | runs this driver of the image before all others. Can be given more than once |
+| `--event NAME` | what happens after the entry: `end-of-dxe`, `ready-to-boot`, `exit-boot-services`, `virtual-address-change`, or the GUID of another group of events. Can be given more than once, and they come in this order |
+| `--variable GUID:NAME=HEX` | a UEFI variable that is there. All others are missing |
+
 All numbers but the seconds are hexadecimal.
 
-The exit code is 0 if the module returned, 2 if it ended in another way, and 1 for wrong arguments and files that
-can't be used. Other ways to end are a fault, a reset, an endless loop, a wait for hardware that never changes, and
-the end of the time.
+The exit code follows one rule for all kinds of modules:
+
+- **0** if the entry of the module and all its notifications returned without an error. A warning is no error.
+- **2** if one of them returned an error, or ended in another way: with a fault, a reset, an endless loop, a wait for
+  hardware that never changes, or the end of the time.
+- **1** for wrong arguments and files that can't be used.
+
+The drivers that ran before a module don't count.
+
+## Drivers that a DXE driver depends on
+
+A DXE driver has an expression that names the protocols it needs. Before it runs, the emulator looks for them among the
+other drivers of the image:
+
+1. It takes the drivers that contain the GUID of such a protocol, and runs one after another until one has installed
+   it. Each of them gets what it depends on itself in the same way.
+2. The drivers of the a priori file come first, as in the DXE core.
+3. No driver runs twice, each one gets 50 seconds, and not more than 80 are tried for one protocol.
+4. A protocol that nobody installs is in the output as "Depends on", and the module runs all the same.
+
+Many of them fail without their hardware. What they did until then stays, and the output says how each one ended. An
+empty list of "Depends on" means that all protocols were there, not that they work as on a board.
 
 ## What the result means
 
-The emulator can't know what a board would answer. A register that nobody gave a value is 0, a PPI that nobody
-installed isn't found, and a service that isn't written yet returns an error. What CPUID says comes from the engine,
-and so do the time stamp counter and random numbers. Each of these is in the output, as "Made up" or "Not found". A
-module can take another way because of them, so look at these lines before you believe a result. After 300 names the
-rest is counted together, as "other places".
+The emulator can't know what a board would answer. A register that nobody gave a value is 0, a PPI or
+protocol that nobody installed isn't found, and a service that isn't written yet returns an error. What CPUID says
+comes from the engine, and so do random numbers. Each of these is in the output, as "Made up" or "Not found". A module
+can take another way because of them, so look at these lines before you believe a result. After 300 names the rest is
+counted together, as "other places".
 
-Two things are different from a board without a line in the output:
+Some things are different from a board without a line in the output:
 
-- **The list of HOBs** has only its first one, for the handoff. HOBs about memory, the processor or volumes are missing.
+- **The list of HOBs** of a PEI module has only its first one, for the handoff. HOBs about memory, the processor or
+  volumes are missing.
 - **Control registers** and the descriptor tables are the ones of the engine.
-
 - **Notifications** run as the PEI core runs them. One whose PPI nobody installs runs at the end, with a stand-in.
 - **Volumes** come in the order of the PEI core: first the one that the processor starts from, then the others.
 - **Writes to flash** change nothing, as on a board, and are counted.
 - **PCI registers** are always 0.
-- **Interrupts, timers and other processors** don't exist.
+- **Interrupts and other processors** don't exist.
+- **Time** goes on only when a module looks at a timer, by 0.3 milliseconds for each look, or when it calls `Stall`. So
+  waits are soon over, and two runs give the same result, unless the module asks for random numbers.
+- **The same codes** on port 80h again and again, with a wait after each, are an endless loop. That is what many modules
+  do when they find that something is wrong.
+
+DXE drivers see a bit more of a board than PEI modules:
+
+- **Protocols** of the emulator are the ones for firmware volumes, CPU I/O and status codes, and the question of
+  whether this is SMM. The architectural protocols are there with functions that do nothing, and are "Made up".
+- **HOBs** describe the memory, the processor and the volumes of the image, and hold the PCD database for PEI.
+- **Variables** can be written and read again. Signatures aren't checked.
+- **Notifications** for an event run by their levels. A timer never fires, but a wait for one is over at once. What the
+  module still waits for is in the output.
+- **The first megabyte** ends with the last 128 KB of the flash.
 
 A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
 mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, run it for the original image and for one
@@ -77,15 +125,22 @@ with a changed byte, and compare the two results.
 ## Using it from Python
 
 ```python
-from uefiemulate import pei
+from uefiemulate import dxe, pei, tree
 
 runner = pei.Pei(image, pei.Options(boot_mode=0x11), print)
 result = runner.run(module)
 print(result.ending.kind, result.statuses, result.made_up)
 runner.close()
+
+files = tree.extract(image, 'UEFIExtract')
+runner = dxe.Dxe(image, dxe.Options(events=['end-of-dxe']), print, files)
+result = runner.run(module)
+print(result.ending, result.unmet, runner.call(guid, 0, argument))
+runner.close()
 ```
 
-`image` and `module` are bytes. `close()` frees the memory of the emulated machine, which is a lot.
+`image` and `module` are bytes. `call()` calls a function of a protocol that the driver installed, by its number in the
+interface. `close()` frees the memory of the emulated machine, which is a lot.
 
 The value of a port, an MSR or a register in memory can be a function. It gets what the module writes, or `None` for a
 read, and returns what is read. A stand-in can be a function of the number of the called function and its arguments.

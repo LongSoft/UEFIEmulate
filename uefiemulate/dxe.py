@@ -40,7 +40,7 @@ MOST_NODES = 1000  # In a device path
 # driver, as {(GUID, number): times}. missing are the GUIDs that it looked for in vain, unmet those that it depends on
 # and nobody has, and waits_for the names of events that never came. drivers are those that ran before it
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
-                                          'unmet waits_for variables drivers stand_ins made_up ignored_writes')
+                                          'unmet waits_for variables drivers stand_ins made_up ignored_writes bits')
 
 
 @dataclasses.dataclass
@@ -106,11 +106,14 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                                self._service_table(RUNTIME, RUNTIME_SERVICES))
             self._start_volumes()
             ending = self._start(started)
+            other = next((one for one in self.drivers if one.holds(ending.address)), self.main)
+            if not other.is_main and ending.kind != 'returned':
+                ending = ending._replace(reason='%s, in the driver %s' % (ending.reason, other.file.title))
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
                       dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
-                      self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes)
+                      self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits)
 
     def _start(self, started):
         for guid in self.options.first:

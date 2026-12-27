@@ -18,7 +18,9 @@ ADDRESS_CHANGE = '13FA7698-C831-49C7-87EA-8F43FCC25196'
 # What the user can let happen when the entry is over, with the groups that hear of it one after another
 MOMENTS = {'end-of-dxe': (END_OF_DXE,), 'ready-to-boot': (READY_TO_BOOT, AFTER_READY_TO_BOOT),
            'exit-boot-services': (BEFORE_EXIT_BOOT, EXIT_BOOT), 'virtual-address-change': (ADDRESS_CHANGE,)}
-NAMES = {guid: name for name, guids in MOMENTS.items() for guid in guids}
+NAMES = {END_OF_DXE: 'end-of-dxe', READY_TO_BOOT: 'ready-to-boot', AFTER_READY_TO_BOOT: 'after-ready-to-boot',
+         BEFORE_EXIT_BOOT: 'before-exit-boot-services', EXIT_BOOT: 'exit-boot-services',
+         ADDRESS_CHANGE: 'virtual-address-change'}
 GUID = re.compile(r'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
 OWN_SIGNAL, CHECK, WAIT, A_TIMER = 'SignalEvent', 'CheckEvent', 'WaitForEvent', 'timer'  # Causes of notifications
 
