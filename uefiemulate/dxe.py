@@ -8,7 +8,7 @@ import uuid
 import zlib
 
 from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import KIND, PAGE, Ending, NoMemory
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, Ending, NoMemory
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, NOT_FOUND,
                                OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
@@ -32,7 +32,9 @@ MOST_NODES = 1000  # In a device path
 # driver, as {(GUID, number): times}. missing are the GUIDs that it looked for in vain, unmet those that it depends on
 # and nobody has, and waits_for the names of events that never came. drivers are those that ran before it
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
-                                          'unmet waits_for variables drivers stand_ins made_up ignored_writes bits')
+                                          'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
+                                          'made_up_before stand_ins_before')
+# made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for
 
 
 @dataclasses.dataclass
@@ -92,6 +94,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self.pools, self.map_key, self.count = {}, 0, 0
         self.installed, self.found, self.calls, self.watched = [], [], collections.Counter(), {}
         self.guids, self.unmet = {}, []
+        self._checking = None  # Whether the module is the driver whose dependencies the core checks now, if one is
         self._start_events()
         self._start_runtime()
         self._start_needed()
@@ -108,7 +111,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
                       dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
-                      self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits)
+                      self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
+                      dict(self.machine.made_up_before), self.stand_ins_before)
 
     def _start(self, started):
         for guid in self.options.first:
@@ -129,9 +133,22 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _run(self, driver):
         """Runs the entry of a driver"""
         self.running, self.level = [driver], events.APPLICATION
-        self._install_image(driver)
-        ending = self.machine.call(driver.entry, driver.handle, self.system)
-        return self._call_due() or ending if ending.kind == 'returned' else ending
+        checking, self._checking = self._checking, None  # What the driver's code does is asked for by the code itself
+        try:
+            self._install_image(driver)
+            ending = self.machine.call(driver.entry, driver.handle, self.system)
+            return self._call_due() or ending if ending.kind == 'returned' else ending
+        finally:
+            self._checking = checking
+
+    def _meet(self, file, phase):
+        """The protocols that the dependencies of a driver ask for are the driver's own, if it is the module.
+        No code runs then, so the stack does not tell who asks"""
+        checking, self._checking = self._checking, file is self.main.file
+        try:
+            super()._meet(file, phase)
+        finally:
+            self._checking = checking
 
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
@@ -210,7 +227,22 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         return next((driver for driver in self.drivers if driver.holds(address)), self.running[-1])
 
     def _is_main(self):
+        if self._checking is not None:
+            return self._checking  # The core checks the dependencies of a driver, and no code of one asks
         return self._caller().is_main
+
+    def _is_main_at(self, address):
+        """Whether the code at this address is the module's own. Where a port is written, the stack says nothing about
+        who runs, so the place of the instruction tells"""
+        return next((driver for driver in self.drivers if driver.holds(address)), self.running[-1]).is_main
+
+    def _is_own(self, address):
+        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+            return self._is_main()  # A service was called, and the stack tells who called it
+        return self._is_main_at(address)
+
+    def _is_own_call(self):
+        return self._is_main()
 
     def _in_main(self, address):
         return any(driver.is_main and driver.holds(address) for driver in self.drivers)

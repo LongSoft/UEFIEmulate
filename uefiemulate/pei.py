@@ -35,7 +35,7 @@ Notification = collections.namedtuple('Notification', 'guid descriptor function 
 # missing of those that the module didn't get. What the module left are the boot_mode, the GUIDs of its ppis, and its
 # hobs, each with its (type, content)
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services stand_ins missing made_up '
-                                          'ignored_writes boot_mode ppis hobs bits')
+                                          'ignored_writes boot_mode ppis hobs bits made_up_before stand_ins_before')
 
 
 @dataclasses.dataclass
@@ -69,7 +69,7 @@ class Pei(phase.Phase):
         installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.stand_ins, self.missing,
                       dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode, installed,
-                      self.hobs.contents(), module.bits)
+                      self.hobs.contents(), module.bits, dict(self.machine.made_up_before), self.stand_ins_before)
 
     def _start(self, module, data, file):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""

@@ -54,6 +54,7 @@ def as_text(result):
     lines = ['Ended: ' + text_of(result.ending, result.bits)]
     lines += _pei_text(result) if isinstance(result, pei.Result) else _dxe_text(result)
     lines += ['Made up: %s, used %d times' % one for one in result.made_up.items()]
+    lines += ['Made up by a driver before: %s, used %d times' % one for one in result.made_up_before.items()]
     if result.ignored_writes:
         lines += ['Ignored: %d writes to flash' % result.ignored_writes]
     return '\n'.join(lines)
@@ -67,7 +68,8 @@ def _codes_text(result):
 def _services_text(result, what):
     return ['Used: service %s, %d times' % one for one in result.services.items()] + \
            ['Not found: %s %s' % (what, guid) for guid in result.missing] + \
-           ['Made up: %s %s' % (what, guid) for guid in result.stand_ins]
+           ['Made up: %s %s' % (what, guid) for guid in result.stand_ins] + \
+           ['Made up by a driver before: %s %s' % (what, guid) for guid in result.stand_ins_before]
 
 
 def _pei_text(result):

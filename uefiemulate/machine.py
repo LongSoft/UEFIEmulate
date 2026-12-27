@@ -212,7 +212,9 @@ class Machine:
         self.clock = MILLION  # See look_at_clock()
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
         self.listeners = {}  # {port: a function that is told what is written}
-        self.made_up = collections.OrderedDict()  # {place: how often it was used}
+        self.made_up = collections.OrderedDict()  # {place: how often it was used} by the module itself
+        self.made_up_before = collections.OrderedDict()  # The same for code that is not the module's
+        self.is_own = lambda _address: True  # Whether the code at an address is the module's, as the phase says
         self.ignored_writes = 0  # Those to flash
         self._flash, self._devices = [], []
         self._handlers = {}
@@ -398,12 +400,13 @@ class Machine:
         return stop
 
     def make_up(self, name):
-        """Notes that a module used something that nobody described"""
-        if name not in self.made_up and len(self.made_up) >= MOST_NAMES:
+        """Notes that a module used something that nobody described. What code before the module used is kept apart"""
+        table = self.made_up if self.is_own(self.place) else self.made_up_before
+        if name not in table and len(table) >= MOST_NAMES:
             name = OTHERS
-        if name not in self.made_up:
+        if name not in table:
             self.log('%s is made up, first used at %Xh' % (name, self.place))
-        self.made_up[name] = self.made_up.get(name, 0) + 1
+        table[name] = table.get(name, 0) + 1
 
     def _on_in(self, _uc, port, size, _):
         return self.get_port(port, size)

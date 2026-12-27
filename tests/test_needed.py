@@ -62,6 +62,8 @@ class Candidates(unittest.TestCase):
 
 INSTALL = 'void* handle = 0; return boot->install(&handle, &%s, 0, 0);'
 LOCATE = 'void* it; return boot->locate(&%s, 0, &it);'
+PORTS = ('static void out8(u16 p, u8 v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(p)); }'
+         'static u8 in8(u16 p) { u8 v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }')
 
 
 class Needed(drivers.Drivers):
@@ -207,6 +209,40 @@ class Needed(drivers.Drivers):
         for result in self.run_with('return 0;', b'\x44'):
             self.assertEqual(result.ending[:2], ('returned', 0))
             self.assertIn('expression', ' '.join(self.log))
+
+    def pair(self, main, other, **options):
+        """The module, and the driver before it that the module depends on. What the driver before did is not the
+        module's: its codes, its made-up names and its stand-ins"""
+        image = images.volume([file(ONE, main, push(TWO)), file(TWO, other)], 0x40000)
+        return self.run_one(main, image, **options)[1]
+
+    def test_codes_of_the_module_only(self):
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                main = drivers.build('out8(0x80, 0x33); return 0;', PORTS, bits)
+                other = drivers.build('void* h = 0; out8(0x80, 0x11); out8(0x80, 0x22);'
+                                      ' return boot->install(&h, &TWO, 0, 0);', PORTS, bits)
+                self.assertEqual(self.pair(main, other).ports, [(0x80, 0x33)])
+
+    def test_codes_repeated_by_a_driver_before(self):
+        """Another driver that shows a code again and again does not make the module one in a loop"""
+        other = drivers.build('void* h = 0; for (int i = 0; i < 23; i++) { out8(0x80, 0x55); boot->stall(200000); }'
+                              ' return boot->install(&h, &TWO, 0, 0);', PORTS)
+        main = drivers.build('out8(0x80, 0x55); return 0;', PORTS)
+        self.assertEqual(self.pair(main, other).ending[:2], ('returned', 0))
+
+    def test_made_up_by_a_driver_before(self):
+        main = drivers.build('return 0;', PORTS)
+        other = drivers.build('void* h = 0; in8(0x1234); return boot->install(&h, &TWO, 0, 0);', PORTS)
+        result = self.pair(main, other)
+        self.assertEqual((result.made_up, result.made_up_before), ({}, {'port 1234h': 1}))
+
+    def test_stand_in_asked_for_by_a_driver_before(self):
+        main = drivers.build('return 0;', PORTS)
+        other = drivers.build('void* it = 0; boot->locate(&THREE, 0, &it); void* h = 0;'
+                              ' return boot->install(&h, &TWO, 0, 0);', PORTS)
+        result = self.pair(main, other, stand_ins={THREE: 0})
+        self.assertEqual((result.stand_ins, result.stand_ins_before), ([], [THREE]))
 
 
 if __name__ == '__main__':

@@ -77,6 +77,8 @@ class Phase:
         self.machine.ports.update(self.options.ports)
         self.machine.listeners[POST_CODES] = self._note_code
         self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
+        self.machine.is_own = self._is_own
+        self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
         self.shown, self.shown_at = [], 0  # The last codes that stood there for a while, and when the last one came
 
     # What is where
@@ -150,7 +152,7 @@ class Phase:
                 return answer(number, arguments) if callable(answer) else answer
             self.machine.put(interface + i * size, self.machine.function(name, work))
         self.lines.append('the %s %s is a stand-in' % (self.INTERFACE, guid))
-        self.stand_ins.append(guid)
+        (self.stand_ins if self._is_own_call() else self.stand_ins_before).append(guid)
         return interface
 
     def _error(self, number):
@@ -161,7 +163,17 @@ class Phase:
 
     # Services that more than one phase has
 
+    def _is_own(self, _address):
+        """Whether the code at this address is the module's own. A phase with one module has only its code"""
+        return True
+
+    def _is_own_call(self):
+        """Whether the module is the one that asks for what is being done. In a phase of one module, it always is"""
+        return True
+
     def _note_code(self, value):
+        if not self._is_own(self.machine.place):
+            return  # What a driver before the module showed is not the module's
         if not self.codes or self.codes[-1] != (POST_CODES, value):
             self.codes.append((POST_CODES, value))
         if self.machine.clock - self.shown_at < LONG_WAIT:
