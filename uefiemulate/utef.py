@@ -6,6 +6,8 @@ import hashlib
 import json
 import re
 
+from uefiemulate.volumes import FILE_HEADER
+
 FORMAT, VERSION = 'utef', 1
 LARGEST = (1 << 53) - 1
 PATH = re.compile(r'0(?:\.(?:0|[1-9][0-9]{0,11}))*')  # A row has up to 12 digits, as no image has more items
@@ -159,6 +161,8 @@ def _check_item(item, above, image_size, data_size):
     if kind == 'file' or 'guid' in item:
         if not GUID.fullmatch(_field(item, 'guid', str)):
             raise Refused('the item %s has a GUID that is no GUID' % item['path'][:80])
+    if kind == 'file' and size_of(item) < FILE_HEADER:  # The header is read from the bytes of the file
+        raise Refused('the file %s is shorter than its header' % item['path'][:80])
     if kind in NUMBERED:
         _field(item, 'number', int)
     at, size = item['at'], size_of(item)

@@ -110,6 +110,11 @@ class Reading(unittest.TestCase):
                         b'[' * 100000 + b'\n', self.content + self.content):
             self.refused(content)
 
+    def test_file_shorter_than_its_header(self):
+        """A file has its header in its bytes, so a file with less of them is damaged"""
+        index = next(i for i, line in enumerate(self.lines) if line.get('kind') == 'item' and line.get('type') == 'file')
+        self.assertIn('shorter than its header', self.refused(self.changed(index, header=4, body=0)))
+
     def test_missing_and_wrong_fields(self):
         for name, wrong in (('path', ''), ('path', '1'), ('path', '0.00'), ('path', 5), ('place', []), ('place', 5),
                             ('place', [5]), ('place', [{'at': 0}]), ('type', 5), ('at', '0'), ('at', True),
