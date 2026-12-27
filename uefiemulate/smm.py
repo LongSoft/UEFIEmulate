@@ -399,7 +399,7 @@ class Smm(dxe.Dxe):
         self._span = base, base + size + len(buffer)
         self._listening = self.machine.listen(self._on_step, self._on_access)
         try:
-            with self._in_smm():
+            with self._each_call(), self._in_smm():
                 ending = self._call_handlers(found, which, data, base)
         finally:
             self._listening()

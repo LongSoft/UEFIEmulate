@@ -187,7 +187,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 pass
         if not self._in_main(address):
             raise ValueError('the module has no function %d in the protocol %s' % (number, guid))
-        return self.machine.call(address, *arguments)
+        with self._each_call():
+            return self.machine.call(address, *arguments)
 
     # What is where
 

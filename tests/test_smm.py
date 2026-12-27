@@ -563,6 +563,23 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42)
                 self.assertEqual(smi.ending[:2], ('returned', 0x55))
 
+    def test_handler_gets_the_time_of_the_options(self):
+        """Each handler call gets the time that the options give, and not the time of the first try of the module"""
+        more = '''
+static Smm* table;
+static volatile size spin;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) {
+    size i;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    for (i = 0; i < 400000; i++) spin = i;
+    return 0x55;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(build(NUMBER_HANDLER, more, bits), seconds=20)
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                self.assertEqual(runner.smi(0x42).ending[:2], ('returned', 0x55))
+
     def test_buffer_as_the_address_in_a_register(self):
         more = '''
 static Smm* table;

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """What all phases of a firmware share: the machine with its flash and registers, tables of services, and stand-ins"""
 import collections
+import contextlib
 import dataclasses
 import uuid
 
@@ -73,6 +74,16 @@ class Phase:
 
     def _try(self, data, seconds):
         raise NotImplementedError
+
+    @contextlib.contextmanager
+    def _each_call(self):
+        """A call that is made after the run gets the time that the options give each call. The machine kept the time of
+        the try that ended the run, which can be the first, short one"""
+        seconds, self.machine.seconds = self.machine.seconds, self.options.seconds
+        try:
+            yield
+        finally:
+            self.machine.seconds = seconds
 
     def _make_machine(self, bits, seconds):
         """A new one, on which nothing happened yet"""
