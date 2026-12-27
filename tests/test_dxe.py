@@ -131,6 +131,18 @@ class Protocols(drivers.Drivers):
     CHECK(boot->uninstall(handle, &TWO, &first) == 0 && boot->get(handle, &TWO, (void**)&it) == ERROR(INVALID));
     return 0;''', self.MORE)
 
+    def test_one_pair_twice(self):
+        """Of two equal pairs the second is not there once the first is taken away, so nothing is removed"""
+        self.check('''
+    void *handle = 0;
+    u32* it = 0;
+    CHECK(boot->install_all(&handle, &ONE, &first, (void*)0) == 0);
+    CHECK(boot->uninstall_all(handle, &ONE, &first, &ONE, &first, (void*)0) == ERROR(INVALID));
+    CHECK(boot->get(handle, &ONE, (void**)&it) == 0 && it == &first);
+    CHECK(boot->uninstall_all(handle, &ONE, &first, (void*)0) == 0);
+    CHECK(boot->get(handle, &ONE, (void**)&it) == ERROR(INVALID));
+    return 0;''', self.MORE)
+
     def test_several_at_once(self):
         """All of them or none"""
         self.check('''

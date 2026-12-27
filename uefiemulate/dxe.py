@@ -503,7 +503,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
 
     def _uninstall_several(self, arguments):
         found = [(self.handles.get(arguments[0], guid), address) for guid, address in self._pairs(arguments)]
-        if any(one is None or one.address != address or self._is_held(one) for one, address in found):
+        chosen = [one for one, _ in found if one is not None]
+        if any(one is None or one.address != address or self._is_held(one) for one, address in found) or \
+                len({id(one) for one in chosen}) != len(chosen):  # The same pair twice: the second is gone by then
             return self._error(INVALID_PARAMETER)
         for one, _ in found:
             self.handles.remove(one)
