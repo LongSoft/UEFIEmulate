@@ -57,8 +57,8 @@ def _pei_text(result):
 def _dxe_text(result):
     names = {driver.guid: '%s (%s)' % (driver.guid, driver.name) if driver.name else driver.guid
              for driver in result.drivers}
-    # Notifications of events give no status
-    lines = ['Notification for %s: %s' % (name, 'returned' if ending.kind == 'returned' else
+    # Notifications of events give no status, and those of SMM do
+    lines = ['Notification for %s: %s' % (name, 'returned' if ending[:2] == ('returned', 0) else
                                           text_of(ending, result.bits)) for name, ending in result.notifications]
     lines += ['Ran before: %s%s: %s' % (names[driver.guid], ' for the protocol ' + driver.wanted_for
                                         if driver.wanted_for else '', text_of(driver.ending, result.bits))
@@ -71,8 +71,20 @@ def _dxe_text(result):
     lines += ['Called: function %d of the protocol %s, %d times' % (number, guid, times)
               for (guid, number), times in result.calls.items()]
     lines += ['Variable: %s %s of %s' % (what, name, guid) for guid, name, what in result.variables]
+    lines += ['Handler: %s, at %Xh' % (_handler_name(one), one.function) for one in _handlers(result)]
     lines += ['Waits for: ' + name for name in result.waits_for]
     return lines + _services_text(result, 'protocol')
+
+
+def _handlers(result):
+    """Those for SMIs, which only SMM drivers have"""
+    return getattr(result, 'handlers', ())
+
+
+def _handler_name(handler):
+    if handler.name is None:
+        return handler.kind
+    return '%s %s' % (handler.kind, handler.name if handler.kind == 'guid' else '%Xh' % handler.name)
 
 
 def described(content):
@@ -125,8 +137,17 @@ def _dxe_lines(result, module):
     if events.A_TIMER in result.waits_for:
         lines.append({'kind': 'message', 'level': 'info', 'code': 'timer-pending',
                       'text': 'A notification for a timer never came, as no time passes'})
-    return lines + [{'kind': 'variable', 'module': MAIN, 'guid': guid, 'name': name, 'change': what}
-                    for guid, name, what in result.variables]
+    lines += [{'kind': 'variable', 'module': MAIN, 'guid': guid, 'name': name, 'change': what}
+              for guid, name, what in result.variables]
+    return lines + [{'kind': 'handler', 'module': MAIN, 'how': one.kind, **_handler_number(one),
+                     'function': _hex(one.function)} for one in _handlers(result)]
+
+
+def _handler_number(handler):
+    if handler.kind == 'guid':
+        return {'guid': handler.name}
+    has_room = handler.name is not None and handler.name <= utef.LARGEST
+    return {'number': handler.name} if has_room else {}
 
 
 def _provided_by(number):

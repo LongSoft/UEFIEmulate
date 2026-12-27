@@ -8,7 +8,7 @@ import shutil
 import sys
 import uuid
 
-from uefiemulate import dxe, events, pei, report, tree, volumes
+from uefiemulate import dxe, events, pei, report, smm, tree, volumes
 from uefiemulate.report import WRONG
 
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
@@ -100,8 +100,14 @@ def parser():
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
     add_options(one, 'PPI')
     one.add_argument('--boot-mode', type=number, default=0, metavar='N')
-    one = kinds.add_parser('dxe', help='run a DXE driver', epilog=EPILOG, description=DESCRIPTION % 'DXE driver, '
-                           'and before it those of the image that it depends on,')
+    for kind, name, more in (('dxe', 'DXE driver', ''), ('smm', 'SMM driver', '''
+The handlers that it registers are listed, and none of them is called.''')):
+        add_driver_options(kinds.add_parser(kind, help='run a %s' % name, epilog=EPILOG, description=DESCRIPTION % (
+            name + ', and before it those of the image that it depends on,') + more))
+    return top
+
+
+def add_driver_options(one):
     add_options(one, 'protocol')
     one.add_argument('--alone', action='store_true', help='without the drivers that it depends on')
     one.add_argument('--first', type=guid, action='append', default=[], metavar='GUID',
@@ -114,7 +120,6 @@ def parser():
                      help='a HOB, by which PEI told the driver something')
     one.add_argument('--late-volumes', action='store_true', help='leave the volumes of the image out of the HOBs, for '
                      'a driver that only looks at volumes found after PEI')
-    return top
 
 
 def add_options(one, interface):
@@ -226,7 +231,8 @@ def runner_of(a, found, log):
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, **options), log)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
                    hobs=tuple(a.hob), late_volumes=a.late_volumes)
-    return dxe.Dxe(found.image, dxe.Options(**options), log, found.files)
+    runner = smm.Smm if a.kind == 'smm' else dxe.Dxe
+    return runner(found.image, dxe.Options(**options), log, found.files)
 
 
 def run(arguments):

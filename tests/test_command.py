@@ -13,6 +13,7 @@ import drivers
 import images
 import modules
 import schema
+import test_smm
 import trees
 import uefiemulate
 from uefiemulate import __main__ as command
@@ -378,6 +379,68 @@ class Command(unittest.TestCase):
                 code, out, errors = self.run_it(path, *arguments, kind='dxe')
                 self.assertEqual((code, errors), (0, ''))
                 self.assertIn('returned ' + value, out)
+
+    def test_smm_driver(self):
+        """Its handlers are listed, and what it installs in SMM"""
+        body = '''
+    struct Swi { size (*add)(struct Swi*, Handler, void*, void**); } *it = 0;
+    static const Guid SOFTWARE = { 0x18A3C6DC, 0x5EEA, 0x48C8, { 0xA1, 0xC1, 0xB5, 0x33, 0x89, 0xF9, 0x89, 0x99 } };
+    size number = 0x42;
+    void *handle = 0, *key = 0;
+    CHECK(smm->locate(&SOFTWARE, 0, (void**)&it) == 0 && it->add(it, on_smi, &number, &handle) == 0);
+    CHECK(smm->handler(on_smi, &ONE, &handle) == 0 && smm->handler(on_smi, 0, &handle) == 0);
+    CHECK(smm->notify(&TWO, on_two, &key) == 0 && smm->install(&(void*){ 0 }, &TWO, 0, 0) == 0);
+    return 0;'''
+        more = 'static size on_smi(void* handle, const void* context, void* data, size* bytes) { return 0; }' \
+               'static size on_two(const Guid* guid, void* it, void* handle) { return %s; }'
+        for bits in (32, 64):
+            for status, code, said in (('0', 0, 'returned'), ('ERROR(14)', 2, '(not found)')):
+                with self.subTest(bits=bits, status=status):
+                    path = self.file('smm.efi', test_smm.build(body, more % status, bits))
+                    found, out, _ = self.run_it(path, kind='smm')
+                    self.assertEqual(found, code)
+                    self.assertTrue(out.startswith('Ended: returned 0h (success)\nNotification for %s: returned' % TWO))
+                    self.assertTrue(out.splitlines()[1].endswith(said))
+                    for text in ('software 42h', 'guid ' + ONE, 'any'):
+                        self.assertRegex(out, r'(?m)^Handler: %s, at 200[0-9A-F]{5}h$' % text)
+                    found, lines = self.stream(path, kind='smm')
+                    self.assertEqual(found, code)
+                    handlers = [line for line in lines if line['kind'] == 'handler']
+                    self.assertEqual(len({line.pop('function') for line in handlers}), 1)
+                    self.assertEqual(handlers, [{'kind': 'handler', 'module': 1, 'how': 'software', 'number': 0x42},
+                                                {'kind': 'handler', 'module': 1, 'how': 'guid', 'guid': ONE},
+                                                {'kind': 'handler', 'module': 1, 'how': 'any'}])
+                    self.assertIn({'kind': 'interface', 'guid': TWO, 'change': 'installed', 'module': 1}, lines)
+
+    def test_smm_handler_with_a_huge_number(self):
+        """The format has no room for it, so the line does without"""
+        body = '''
+    struct Timers { size (*add)(struct Timers*, Handler, void*, void**); } *it = 0;
+    static const Guid TIMER = { 0x4CEC368E, 0x8E8E, 0x4D71, { 0x8B, 0xE1, 0x95, 0x8C, 0x45, 0xFC, 0x8A, 0x53 } };
+    static u64 period[2] = { 1ull << 60, 0 };
+    void* handle = 0;
+    return smm->locate(&TIMER, 0, (void**)&it) || it->add(it, on_smi, period, &handle);'''
+        more = 'static size on_smi(void* handle, const void* context, void* data, size* bytes) { return 0; }'
+        path = self.file('smm.efi', test_smm.build(body, more))
+        self.assertIn('Handler: timer %Xh, at ' % (1 << 60), self.run_it(path, kind='smm')[1])
+        found, lines = self.stream(path, kind='smm')
+        self.assertEqual((found, [sorted(line) for line in lines if line['kind'] == 'handler']),
+                         (0, [['function', 'how', 'kind', 'module']]))
+
+    def test_smm_driver_in_an_image(self):
+        """What it needs runs before it, and the events are those of the command dxe and one more"""
+        needed = drivers.build('void* handle = 0; return boot->install(&handle, &TWO, 0, 0);')
+        main = test_smm.build('void* it = 0; return boot->locate(&TWO, 0, &it);')
+        image = images.volume([test_smm.file(ONE, images.SMM_DRIVER, main, inside=test_smm.push(TWO)),
+                               test_smm.file(THREE, images.DXE_DRIVER, needed)], 0x80000)
+        stream, data = trees.tree(image)
+        arguments = (ONE, '--image', self.file('bios.bin', image), '--tree', self.file('tree.utef', stream),
+                     '--tree-data', self.file('tree.data', data))
+        found, out, errors = self.run_it(*arguments, '--event', 'end-of-dxe', '--event', 'ready-to-lock', kind='smm')
+        self.assertEqual((found, errors), (0, ''))
+        self.assertIn('Ran before: %s' % THREE, out)
+        self.assertEqual(self.run_it(*arguments, '--alone', kind='smm')[0], 2)
+        self.assertEqual(self.run_it(*arguments, '--event', 'nonsense', kind='smm')[0], 1)
 
     def test_wrong_arguments_of_a_driver(self):
         path = self.file('module.efi', drivers.build('return 0;'))

@@ -3,7 +3,8 @@
 Runs single UEFI modules on an emulated processor, and tells what they did. It is made for looking into a module
 without a board, and for asking the code of a firmware what it thinks about a changed image.
 
-PEI modules and DXE drivers work, 32-bit and 64-bit ones. SMM drivers, with the SMI handlers they register, come later.
+PEI modules, DXE drivers and SMM drivers work, 32-bit and 64-bit ones. The SMI handlers that an SMM driver registers are
+listed, but not called.
 
 It doesn't start a whole firmware or an operating system. QEMU does that.
 
@@ -24,6 +25,7 @@ Then run it in this folder with `.venv/bin/python -m uefiemulate`.
 python3 -m uefiemulate pei Module.efi
 python3 -m uefiemulate pei 11110000-0000-4000-8000-000000000000 --image bios.bin
 python3 -m uefiemulate dxe 22220000-0000-4000-8000-000000000000 --image bios.bin
+python3 -m uefiemulate smm 33330000-0000-4000-8000-000000000000 --image bios.bin
 ```
 
 The module is a PE32 or TE file, or the GUID of a file in the image. The image is where the module
@@ -51,13 +53,13 @@ Only for `pei`:
 |---|---|
 | `--boot-mode N` | the boot mode, 0 if not given |
 
-Only for `dxe`:
+Only for `dxe` and `smm`:
 
 | Option | What it does |
 |---|---|
 | `--alone` | runs the module without the drivers that it depends on |
 | `--first GUID` | runs this driver of the image before all others. Can be given more than once |
-| `--event NAME` | what happens after the entry: `end-of-dxe`, `ready-to-boot`, `exit-boot-services`, `virtual-address-change`, or the GUID of another group of events. Can be given more than once, and they come in this order |
+| `--event NAME` | what happens after the entry: `end-of-dxe`, `ready-to-lock`, `ready-to-boot`, `exit-boot-services`, `virtual-address-change`, or the GUID of another group of events. Can be given more than once, and they come in this order |
 | `--variable GUID:NAME=HEX` | a UEFI variable that is there. All others are missing |
 | `--hob GUID=HEX` | a HOB with this content, by which PEI told the driver something. Can be given more than once |
 | `--late-volumes` | leaves the volumes of the image out of the list of HOBs. Some drivers only check volumes that PEI didn't know |
@@ -73,14 +75,15 @@ The exit code follows one rule for all kinds of modules:
 
 The drivers that ran before a module don't count.
 
-## Drivers that a DXE driver depends on
+## Drivers that a driver depends on
 
-A DXE driver has an expression that names the protocols it needs. Before it runs, the emulator looks for them among the
-other drivers of the image:
+A DXE or SMM driver has an expression that names the protocols it needs. Before it runs, the emulator looks for them
+among the other drivers of the image:
 
 1. It takes the drivers that contain the GUID of such a protocol, and runs one after another until one has installed
    it. Each of them gets what it depends on itself in the same way.
-2. The drivers of the a priori file come first, as in the DXE core.
+2. The drivers of the a priori file come first, as in the DXE core. For an SMM driver, DXE drivers come before other SMM
+   drivers.
 3. No driver runs twice, each one gets 50 seconds, and not more than 80 are tried for one protocol.
 4. A protocol that nobody installs is in the output as "Depends on", and the module runs all the same.
 
@@ -119,6 +122,16 @@ DXE drivers see a bit more of a board than PEI modules:
 - **Notifications** for an event run by their levels. A timer never fires, but a wait for one is over at once. What the
   module still waits for is in the output.
 - **The first megabyte** ends with the last 128 KB of the flash.
+
+SMM drivers have all of that, and besides:
+
+- **SMRAM** of 16 MB, open for everybody. A driver of this phase, its pool and its pages are in it.
+- **Protocols of SMM** are apart from the others: what is installed inside isn't found outside. The emulator has the
+  ones for the saved state of the processor, CPU I/O, variables and status codes, and those by which a driver registers
+  for an SMI: by software, sleep, a timer, USB, a GPI, the two buttons or an I/O trap.
+- **Handlers** are in the output with what they are for and where their function is. An SMI that the driver triggers is
+  "Made up", and calls none of them.
+- **The boot services** are gone after the event `ready-to-lock`. A driver that calls one later ends with a fault.
 
 A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
 mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, run it for the original image and for one
