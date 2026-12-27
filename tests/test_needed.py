@@ -27,6 +27,20 @@ class Expressions(unittest.TestCase):
                 self.assertIs(depex.is_met(expression + END, {ONE}), value)
                 self.assertIs(depex.is_met(expression + END + b'\0\0', {ONE}), value)
 
+    def test_bad_expressions(self):
+        for expression in (END, NOT + END, AND + END, push(ONE) + AND + END, push(ONE) + push(TWO) + END):
+            with self.subTest(expression=expression.hex()):
+                with self.assertRaises(ValueError):
+                    depex.is_met(expression, {ONE})
+
+    def test_lookup_error_is_not_a_bad_expression(self):
+        """An error inside the lookup of a protocol is not taken for a bad expression"""
+        class Broken:
+            def __contains__(self, guid):
+                raise IndexError('the lookup failed')
+        with self.assertRaises(IndexError):
+            depex.is_met(push(ONE) + END, Broken())
+
     def test_guids(self):
         expression = push(TWO) + push(ONE) + AND + push(TWO) + OR + END
         self.assertEqual((depex.guids(expression), depex.after(expression)), ([TWO, ONE], None))

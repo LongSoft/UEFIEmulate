@@ -29,19 +29,19 @@ def is_met(data, installed):
     """Whether a driver with this expression can start when the protocols `installed` are there. Those that have to come
     before or after another file always can"""
     values = []
-    try:
-        for code, guid in _steps(data):
-            if code == PUSH:
-                values.append(guid in installed)
-            elif code in (BEFORE, AFTER, TRUE, FALSE):
-                values.append(code != FALSE)
-            elif code == NOT:
-                values.append(not values.pop())
-            elif code in (AND, OR):
-                one, two = values.pop(), values.pop()
-                values.append(one and two if code == AND else one or two)
-    except IndexError:
-        values = []
+    for code, guid in _steps(data):
+        if code == PUSH:
+            values.append(guid in installed)
+        elif code in (BEFORE, AFTER, TRUE, FALSE):
+            values.append(code != FALSE)
+        elif code == NOT and len(values) >= 1:
+            values.append(not values.pop())
+        elif code in (AND, OR) and len(values) >= 2:
+            one, two = values.pop(), values.pop()
+            values.append(one and two if code == AND else one or two)
+        elif code in (NOT, AND, OR):
+            values = []  # The step needs values that are not there: the expression makes no sense
+            break
     if len(values) != 1:
         raise ValueError('the dependency expression makes no sense')
     return values[0]
