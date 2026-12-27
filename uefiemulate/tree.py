@@ -2,6 +2,7 @@
 """The files of an image, also those in packed data, as UEFIExtract finds them"""
 import collections
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -162,13 +163,21 @@ def _problems(stream, items):
     return found
 
 
+def _program_path(program):
+    """What runs: a path made absolute, as the program runs in a folder of its own, or a name looked up on PATH"""
+    if os.path.dirname(program):
+        return os.path.abspath(program)
+    found = shutil.which(program)
+    return os.path.abspath(found) if found else program
+
+
 def extract(image, program):
     """The Tree of an image, by the program UEFIExtract. Raises NoTree"""
     with tempfile.TemporaryDirectory(prefix='uefiemulate-') as folder:
         with open(os.path.join(folder, IMAGE), 'wb') as f:
             f.write(image)
         try:
-            done = subprocess.run([os.path.abspath(program), IMAGE, 'utef', '--data', STREAM_DATA], cwd=folder,
+            done = subprocess.run([_program_path(program), IMAGE, 'utef', '--data', STREAM_DATA], cwd=folder,
                                   capture_output=True, timeout=SECONDS, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             raise NoTree('%s needs more than %d seconds' % (program, SECONDS)) from None

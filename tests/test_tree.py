@@ -6,6 +6,7 @@ import stat
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import images
 import trees
@@ -162,6 +163,14 @@ class Extracting(unittest.TestCase):
         self.assertEqual([f.guid for f in found.files], [FOUR, ONE])
         self.assertEqual(found.image['size'], 0x10000)
         self.assertEqual(self.left_over(), before)
+
+    def test_program_named_on_the_path(self):
+        """A program that is only named is looked up on PATH, also when the folder in PATH is a relative one"""
+        self.program('trees.main(sys.argv[1:])')
+        for path in (self.folder, os.path.relpath(self.folder)):
+            with self.subTest(path=path), unittest.mock.patch.dict(os.environ, {'PATH': path}):
+                found = tree.extract(self.image, 'UEFIExtract')
+                self.assertEqual([f.guid for f in found.files], [FOUR, ONE])
 
     def test_program_that_fails(self):
         """Each one says what was wrong, and leaves nothing behind"""
