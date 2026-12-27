@@ -59,7 +59,8 @@ class Events:
     def _start_events(self):
         self.level, self.events, self.registrations = APPLICATION, {}, {}
         self.due = []  # The (event, cause) of each notification that has to come
-        self.endings = []  # The (cause, Ending) of each one of the module's that ran, and of other drivers' that failed
+        self.endings = []  # The (cause, Ending) of each one of the module's that ran
+        self.endings_before = []  # The (cause, Ending, GUID) of each failed notification of a driver before the module
         self.told = 0  # How many notifications came one after another in the chain that runs now
         self.too_many = False  # Whether a chain had more than MOST_NOTIFICATIONS, and the run has to end with that
 
@@ -117,11 +118,8 @@ class Events:
             if ending.kind == 'returned' and not event.has_status:
                 ending = ending._replace(value=0)
             self._note_ending(event, cause, ending)
-            if ending.kind != 'returned':
-                if self._in_main(event.function):
-                    return ending
-                self.lines.append('a notification of another driver, for %s, ended otherwise: %s' % (
-                    cause, ending.reason))
+            if ending.kind != 'returned' and self._in_main(event.function):
+                return ending
 
     def _call_notification(self, event):
         """Runs the function of a notification. One of a driver before the module gets the time of such a driver"""
@@ -134,9 +132,16 @@ class Events:
             self.machine.seconds = seconds
 
     def _note_ending(self, event, cause, ending):
-        """The module's endings are all kept. Those of other drivers are kept if they did not return without an error"""
-        if self._in_main(event.function) or ending.kind != 'returned' or ending.value & self._error(0):
+        """The module's endings are all kept. A notification of a driver before the module that did not return without
+        an error is kept with that driver's GUID: it is listed, and it does not count for the exit code"""
+        if self._in_main(event.function):
             self.endings.append((cause, ending))
+        elif ending.kind != 'returned' or ending.value & self._error(0):
+            owner = next((driver for driver in self.drivers if driver.holds(event.function)), None)
+            guid = owner.name if owner else ''  # The GUID of the file of a driver before the module
+            self.endings_before.append((cause, ending, guid))
+            label = owner.file.title if owner and owner.file else (guid or 'a driver before the module')
+            self.lines.append('a notification of %s, for %s, ended otherwise: %s' % (label, cause, ending.reason))
 
     def _signal(self, event, cause):
         if event.is_signaled:

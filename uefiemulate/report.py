@@ -92,6 +92,9 @@ def _dxe_text(result):
     # Notifications of events give no status, and those of SMM do
     lines = ['Notification for %s: %s' % (name, 'returned' if ending[:2] == ('returned', 0) else
                                           text_of(ending, result.bits)) for name, ending in result.notifications]
+    lines += ['Notification of a driver before: %s, for %s: %s' % (names.get(guid, guid), cause,
+                                                                    text_of(ending, result.bits))
+              for cause, ending, guid in result.notifications_before]
     lines += ['Ran before: %s%s: %s' % (names[driver.guid], ' for the protocol ' + driver.wanted_for
                                         if driver.wanted_for else '', text_of(driver.ending, result.bits))
               for driver in result.drivers]
@@ -160,6 +163,10 @@ def _dxe_lines(result, module):
     for name, ending in result.notifications:
         guid = _guid_of(name)
         lines.append(_call('notification', ending, result.bits, **({'guid': guid} if guid else {})))
+    for name, ending, owner in result.notifications_before:  # Under the number of its driver, if that is listed
+        number, guid = numbers.get(owner), _guid_of(name)
+        if number:
+            lines.append(_call('notification', ending, result.bits, number, **({'guid': guid} if guid else {})))
     lines += _interfaces('unmet', result.unmet or [], module=MAIN)
     lines += _interfaces('installed', result.installed, module=MAIN)
     for guid, provider in result.found:

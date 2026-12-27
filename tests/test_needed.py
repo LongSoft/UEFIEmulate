@@ -7,7 +7,7 @@ import drivers
 import images
 import trees
 from drivers import FOUR, ONE, THREE, TWO
-from uefiemulate import depex, machine, needed, tree
+from uefiemulate import depex, machine, needed, report, tree
 
 FIVE, SIX, SEVEN = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (5, 6, 7))
 BEFORE, AFTER, PUSH, AND, OR, NOT, TRUE, FALSE, END, FIRST = (bytes([code]) for code in range(10))
@@ -273,7 +273,8 @@ class Needed(drivers.Drivers):
         self.assertEqual((result.made_up, result.made_up_before), ({}, {'port 1234h': 1}))
 
     def test_notification_of_a_driver_before(self):
-        """A notification of a driver before the module gets the time of such a driver, and what it ends with is kept"""
+        """A notification of a driver before the module gets the time of such a driver. What it ends with is listed with
+        that driver, and does not count: the module returns without an error"""
         END = ('static const Guid END = '
                '{ 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };'
                'static volatile int spin; static void wait(void* e, void* c) { for (;;) spin++; }')
@@ -282,8 +283,10 @@ class Needed(drivers.Drivers):
         main = drivers.build('return 0;', PORTS)
         result = self.pair(main, other, seconds=20, needed_seconds=0.5, events=('end-of-dxe',))
         self.assertEqual(result.ending[:2], ('returned', 0))
-        self.assertEqual([(kind, reason) for _, (kind, _, _, reason) in result.notifications],
+        self.assertEqual(result.notifications, [])
+        self.assertEqual([(ending.kind, ending.reason) for _, ending, _ in result.notifications_before],
                          [('limit', 'it was still running after 0.5 s')])
+        self.assertEqual(report.exit_code(result), report.RETURNED)
 
     def test_chain_too_long(self):
         """Drivers that each need the next one run up to a depth. Those deeper are not run, and it is said"""

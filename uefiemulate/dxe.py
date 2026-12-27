@@ -34,8 +34,9 @@ MOST_NODES = 1000  # In a device path
 # drivers are those that ran before it
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
-                                          'made_up_before stand_ins_before')
-# made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for
+                                          'made_up_before stand_ins_before notifications_before')
+# made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
+# notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
 
 
 @dataclasses.dataclass
@@ -114,7 +115,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
                       dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
                       self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
-                      dict(self.machine.made_up_before), self.stand_ins_before)
+                      dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before)
 
     def _start(self, started):
         for guid in self.options.first:

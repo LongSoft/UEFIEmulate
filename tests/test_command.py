@@ -232,11 +232,11 @@ class Command(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
 
-    def driver_image(self, needed, body, more='', bits=64):
+    def driver_image(self, needed, body, more='', bits=64, other_more=''):
         """An image with a packed driver, which depends on the protocol ONE, and one for it with the body `needed`"""
         sections = [images.section(images.DXE_DEPEX, b'\2' + uuid.UUID(ONE).bytes_le + b'\x08'),
                     images.section(images.PE32, drivers.build(body, more, bits)), images.name('Example')]
-        other = [images.section(images.PE32, drivers.build(needed, bits=bits)), images.name('Other')]
+        other = [images.section(images.PE32, drivers.build(needed, other_more, bits)), images.name('Other')]
         volume = images.volume([images.file(guid, images.DXE_DRIVER, images.sections(*parts))
                                 for guid, parts in ((THREE, sections), (FOUR, other))], 0x10000)
         packed = images.packed(images.section(images.VOLUME_SECTION, volume))
@@ -313,6 +313,21 @@ class Command(unittest.TestCase):
         self.assertEqual((code, 'Ran before' in out), (0, False))
         code, out, _ = self.run_it(*arguments, '--alone', '--first', FOUR, kind='dxe')
         self.assertIn('Ran before: %s (Other): fault' % FOUR, out)
+
+    def test_notification_of_a_driver_before_fails(self):
+        """It is listed with its driver, and under the number of that driver in UTEF. It does not count for the exit code"""
+        more = 'static const Guid END = { 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };' \
+               'static void bad(void* event, void* context) { (void)event; (void)context; *(volatile int*)8 = 1; }'
+        needed = 'void* h = 0, *ev = 0; boot->event_ex(0x200, 8, bad, 0, &END, &ev); return boot->install(&h, &ONE, 0, 0);'
+        image = self.driver_image(needed, 'return 0;', other_more=more)
+        arguments = [THREE, '--image', image, '--uefiextract', self.extractor(), '--event', 'end-of-dxe']
+        code, out, _ = self.run_it(*arguments, kind='dxe')
+        self.assertEqual(code, 0)
+        self.assertIn('Notification of a driver before: %s (Other), for ' % FOUR, out)
+        code, lines = self.stream(*arguments, kind='dxe')
+        notes = [(line['module'], line['ending']) for line in lines if line.get('what') == 'notification']
+        self.assertEqual(notes, [(2, 'fault')])
+        self.assertEqual(lines[-1]['exit_code'], 0)
 
     def test_fault_in_another_driver(self):
         needed = 'static void* answer[1]; void* handle = 0; answer[0] = (void*)fail;' \
