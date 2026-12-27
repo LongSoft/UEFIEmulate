@@ -11,6 +11,7 @@ ON_EXIT_BOOT, ON_ADDRESS_CHANGE = 0x201, 0x60000202
 APPLICATION, HIGHEST = 4, 31  # Levels. A notification has one between them
 CANCEL, PERIODIC, RELATIVE = 0, 1, 2  # What a timer does
 MOST_NOTIFICATIONS = 1000  # In a run. Nobody has so many, unless each one signals the next
+_NEXT = object()  # What a look at one event of a wait gives when the wait goes on
 
 END_OF_DXE = '02CE967A-DD7E-4FFC-9EE7-810CF0470880'
 READY_TO_BOOT, AFTER_READY_TO_BOOT = '7CE88FB3-4BD7-4679-87A8-A8D8DEE50D2B', '3A2A00AD-98B9-4CDF-A478-702777F1C10B'
@@ -269,24 +270,42 @@ class Events:
         return self._wait_from(0, count, addresses, result)
 
     def _wait_from(self, first, count, addresses, result):
-        """Looks at the events of a list from the one with this number on"""
+        """Looks at the events of a list from the one with this number on. A notification that comes later can signal
+        an event and let the wait go on from the next one. Once the run is past its limit, nothing more is asked"""
         for number in range(first, count):
+            if self.too_many:
+                return self._error(UNSUPPORTED)  # The run ends with the limit, which `_call_due` gives
             self.machine.check_time()
             event = self.events.get(self.machine.number(addresses + number * self.machine.registers.size))
             if event is None or event.kind & ON_SIGNAL:
                 self.machine.put(result, number)
                 return self._error(INVALID_PARAMETER)
-
-            def answer(event=event, number=number):
-                if self._take_signal(event):
-                    self.machine.put(result, number)
-                    return SUCCESS
-                return self._wait_from(number + 1, count, addresses, result)
-            if event.is_signaled or event.timer != CANCEL:
-                return answer()
-            if event.kind & ON_WAIT:
-                return self._ask(event, WAIT, answer)
+            if event.is_signaled or event.timer != CANCEL or event.kind & ON_WAIT:
+                status = self._look_at(event, number, count, addresses, result)
+                if status is not _NEXT:
+                    return status
         return self.machine.stop('waits', 0, 'it waits for an event that never comes')
+
+    def _look_at(self, event, number, count, addresses, result):
+        """Whether an event of the list is signaled, asking its notification first if it has one. When the answer is
+        there at once and the event is not signaled, _NEXT says that the wait goes on with the next one. That is a loop
+        here and not a call, so a list does not nest the calls as deep as it is long. Otherwise this gives the status
+        of the wait, or, when a notification has to run first, what the wait gets after it"""
+        at_once = [True]
+
+        def answer():
+            if self._take_signal(event):
+                self.machine.put(result, number)
+                return SUCCESS
+            if at_once[0]:
+                return _NEXT
+            return self._wait_from(number + 1, count, addresses, result)
+        if event.is_signaled or event.timer != CANCEL or not event.kind & ON_WAIT:
+            status = answer()
+        else:
+            status = self._ask(event, WAIT, answer)
+        at_once[0] = False
+        return status
 
     # Protocols that come later
 

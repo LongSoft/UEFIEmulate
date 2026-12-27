@@ -123,6 +123,21 @@ static void work(void* event, void* context)
     for (int i = 0; i < 1500; i++) CHECK(boot->signal(one) == 0);
     return 0;''', EVENTS)
 
+    def test_wait_into_a_chain(self):
+        """A wait on a long list whose notification starts an endless chain goes on one event after another, and the run
+        ends with the limit, not with the calls of the wait nested as deep as the list is long"""
+        more = EVENTS + 'static void* two; static void wake(void* event, void* context) { (void)event; (void)context; ' \
+                        'the_system->boot->signal(two); }'
+        for result in self.results('''
+    void* one = 0, *many[1300]; size index;
+    the_system = system;
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, signal, 0, &two) == 0);
+    CHECK(boot->event(ON_WAIT, CALLBACK, wake, 0, &one) == 0);
+    for (int i = 0; i < 1300; i++) many[i] = one;
+    boot->wait(1300, many, &index);
+    return 0;''', more):
+            self.assertEqual(result.ending.kind, 'limit')
+
     def test_wrong_events(self):
         self.check('''
     void* one;
