@@ -263,7 +263,8 @@ class Modules(drivers.Drivers):
     return 0;''')
 
     def test_image_starts_one_time(self):
-        """An image may only be started one time: a second StartImage is an invalid parameter, and its entry does not run"""
+        """An image may only be started one time: a second StartImage is an invalid parameter, and its entry does
+        not run"""
         for bits in self.BITS:
             with self.subTest(bits=bits):
                 small = drivers.build('return 0;', '', bits)  # Its file bytes, as LoadImage takes them
@@ -385,8 +386,10 @@ class Calls(drivers.Drivers):
         """A stack in register space gives reads that are made up, and asking who called a service must not ask again
         for each of them"""
         bodies = {
-            32: '__asm__ volatile("movl %0, %%esp\\n call *%1\\n hlt" : : "r"((size)0x90000800), "r"((size)boot->restore_tpl)); return 0;',
-            64: '__asm__ volatile("movq %0, %%rsp\\n call *%1\\n hlt" : : "r"((size)0x90000800), "r"((size)boot->restore_tpl), "c"((size)4)); return 0;',
+            32: '__asm__ volatile("movl %0, %%esp\\n call *%1\\n hlt" : : "r"((size)0x90000800), '
+                '"r"((size)boot->restore_tpl)); return 0;',
+            64: '__asm__ volatile("movq %0, %%rsp\\n call *%1\\n hlt" : : "r"((size)0x90000800), '
+                '"r"((size)boot->restore_tpl), "c"((size)4)); return 0;',
         }
         for bits in self.BITS:
             with self.subTest(bits=bits):

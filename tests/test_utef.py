@@ -112,12 +112,14 @@ class Reading(unittest.TestCase):
 
     def test_file_shorter_than_its_header(self):
         """A file has its header in its bytes, so a file with less of them is damaged"""
-        index = next(i for i, line in enumerate(self.lines) if line.get('kind') == 'item' and line.get('type') == 'file')
+        index = next(i for i, line in enumerate(self.lines)
+                     if line.get('kind') == 'item' and line.get('type') == 'file')
         self.assertIn('shorter than its header', self.refused(self.changed(index, header=4, body=0)))
 
     def test_message_names_its_item_by_a_guid_that_is_no_guid(self):
         """A message names its item by one GUID, if by any, and not by a list of them"""
-        index = next(i for i, line in enumerate(self.lines) if line['kind'] == 'message' and 'guid' in line.get('item', {}))
+        index = next(i for i, line in enumerate(self.lines)
+                     if line['kind'] == 'message' and 'guid' in line.get('item', {}))
         about = dict(self.lines[index]['item'], guid=['000000A1-1111-4111-8111-0000000000A1'])
         self.assertIn('GUID', self.refused(self.changed(index, item=about)))
 

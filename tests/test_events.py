@@ -126,8 +126,8 @@ static void work(void* event, void* context)
     def test_wait_into_a_chain(self):
         """A wait on a long list whose notification starts an endless chain goes on one event after another, and the run
         ends with the limit, not with the calls of the wait nested as deep as the list is long"""
-        more = EVENTS + 'static void* two; static void wake(void* event, void* context) { (void)event; (void)context; ' \
-                        'the_system->boot->signal(two); }'
+        more = EVENTS + ('static void* two; static void wake(void* event, void* context) '
+                         '{ (void)event; (void)context; the_system->boot->signal(two); }')
         for result in self.results('''
     void* one = 0, *many[1300]; size index;
     the_system = system;
