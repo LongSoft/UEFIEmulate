@@ -4,7 +4,7 @@ import unittest
 import drivers
 import images
 from drivers import ONE, THREE, TWO
-from uefiemulate import loader
+from uefiemulate import dxe, loader, pei
 
 
 class Memory(drivers.Drivers):
@@ -340,6 +340,17 @@ class Calls(drivers.Drivers):
             with self.assertRaises(ValueError):
                 runner.call(ONE, 0)
 
+    def test_call_by_a_guid_in_lower_case(self):
+        """A GUID is kept in capitals, so a protocol can be called by the same GUID given in lower case"""
+        more = self.PROVIDER + ' static const Guid MIXED = { 0x2A6F8C10, 0xB1D4, 0x4E2B, { 0x9C, 0x7F, 0x11, 0x22, ' \
+                               '0x33, 0x44, 0x55, 0x66 } };'
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                body = 'void* handle = 0; return boot->install(&handle, &MIXED, 0, &mine);'
+                runner, result = self.run_one(drivers.build(body, more, bits))
+                self.assertEqual(result.ending.value, 0)
+                self.assertEqual(runner.call('2a6f8c10-b1d4-4e2b-9c7f-112233445566', 1, 40, 2)[:2], ('returned', 42))
+
     def test_counted_calls(self):
         """Only those of the module count, and each by the GUID and the number of the function"""
         provider = 'void* handle = 0; It* it; CHECK(boot->install(&handle, &ONE, 0, &mine) == 0);' \
@@ -366,6 +377,19 @@ class Calls(drivers.Drivers):
             with self.subTest(bits=bits):
                 _, result = self.run_one(drivers.build(bodies[bits], '', bits), seconds=2)
                 self.assertEqual(result.ending.kind, 'fault')
+
+
+class Normalizing(unittest.TestCase):
+    """The options take a GUID in any case, and keep it in capitals"""
+    MIXED = '2A6F8C10-B1D4-4E2B-9C7F-112233445566'
+
+    def test_options(self):
+        low = self.MIXED.lower()
+        self.assertEqual(dxe.Options(first=(low,)).first, (self.MIXED,))
+        self.assertEqual(dxe.Options(stand_ins={low: 3}).stand_ins, {self.MIXED: 3})
+        self.assertEqual(pei.Options(stand_ins={low: 3}).stand_ins, {self.MIXED: 3})
+        self.assertEqual(dxe.Options(variables={(low, 'Name'): (1, b'')}).variables, {(self.MIXED, 'Name'): (1, b'')})
+        self.assertEqual(dxe.Options(named=low).named, self.MIXED)
 
 
 if __name__ == '__main__':

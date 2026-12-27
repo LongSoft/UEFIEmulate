@@ -26,6 +26,11 @@ LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers o
 Service = collections.namedtuple('Service', 'name kinds work make', defaults=('', None, None))
 
 
+def canonical_guid(guid):
+    """The GUID as the emulator keeps it, in capitals, whichever case it was given in. Raises ValueError for no GUID"""
+    return str(uuid.UUID(guid)).upper()
+
+
 @dataclasses.dataclass
 class Options:
     """A module that takes long starts again with more time, up to `seconds`. So a function among these values can be
@@ -37,6 +42,9 @@ class Options:
     stand_ins: dict = dataclasses.field(default_factory=dict)
     seconds: float = 60  # For the entry, and for each notification
     address: int = None  # Where the module is, if not where the emulator puts it
+
+    def __post_init__(self):
+        self.stand_ins = {canonical_guid(guid): answer for guid, answer in self.stand_ins.items()}
 
 
 class Phase:

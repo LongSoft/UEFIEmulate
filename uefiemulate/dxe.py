@@ -51,6 +51,12 @@ class Options(phase.Options):
     most_candidates: int = 80  # So many drivers are tried for each protocol
     named: str = ''  # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
 
+    def __post_init__(self):
+        super().__post_init__()
+        self.first = tuple(phase.canonical_guid(guid) for guid in self.first)
+        self.variables = {(phase.canonical_guid(guid), name): value for (guid, name), value in self.variables.items()}
+        self.named = phase.canonical_guid(self.named) if self.named else ''
+
 
 class Driver:
     """A module in memory. `name` is the GUID of its file, or '' for the module that the user named, and for what that
@@ -171,6 +177,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
 
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
+        guid = phase.canonical_guid(guid)
         found = [one for one in self.handles.of(guid) if one.owner and one.owner.is_main]
         address = 0  # An interface of NULL, or one that cannot be read, has no function
         if found and found[0].address:
