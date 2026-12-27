@@ -330,6 +330,16 @@ class Calls(drivers.Drivers):
                 with self.assertRaises(ValueError):
                     runner.call(guid, number)
 
+    def test_call_of_an_interface_that_is_null(self):
+        """A protocol with no interface has no functions, so calling one is a ValueError, as for any other"""
+        for bits in self.BITS:
+            body = 'void* handle = 0; return boot->install(&handle, &ONE, 0, 0);'
+            module = drivers.build(body, self.PROVIDER, bits)
+            runner, result = self.run_one(module)
+            self.assertEqual(result.ending.value, 0)
+            with self.assertRaises(ValueError):
+                runner.call(ONE, 0)
+
     def test_counted_calls(self):
         """Only those of the module count, and each by the GUID and the number of the function"""
         provider = 'void* handle = 0; It* it; CHECK(boot->install(&handle, &ONE, 0, &mine) == 0);' \

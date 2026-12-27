@@ -172,7 +172,12 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
         found = [one for one in self.handles.of(guid) if one.owner and one.owner.is_main]
-        address = self.machine.number(found[0].address + number * self.machine.registers.size) if found else 0
+        address = 0  # An interface of NULL, or one that cannot be read, has no function
+        if found and found[0].address:
+            try:
+                address = self.machine.number(found[0].address + number * self.machine.registers.size)
+            except BadPointer:
+                pass
         if not self._in_main(address):
             raise ValueError('the module has no function %d in the protocol %s' % (number, guid))
         return self.machine.call(address, *arguments)
