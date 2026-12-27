@@ -76,8 +76,8 @@ class Phase:
         self.machine.memory.update(self.options.memory)
         self.machine.ports.update(self.options.ports)
         self.machine.listeners[POST_CODES] = self._note_code
-        self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
         self.machine.is_own = self._is_own
+        self.statuses, self.codes, self.used, self.stand_ins, self.missing = collections.Counter(), [], {}, [], []
         self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
         self.shown, self.shown_at = [], 0  # The last codes that stood there for a while, and when the last one came
 
@@ -181,6 +181,12 @@ class Phase:
         self.shown, self.shown_at = (self.shown + [value])[-MANY_CODES:], self.machine.clock
         if len(self.shown) == MANY_CODES and any(self.shown[n:] == self.shown[:-n] for n in range(1, MOST_CODES + 1)):
             self.machine.stop('loop', 0, 'it shows the same codes again and again')
+
+    def _note_status(self, kind, value):
+        """Counts a status code. Its first time is in the log, as a module can report one again and again"""
+        if not self.statuses[kind, value]:
+            self.lines.append('status code %Xh of the type %Xh' % (value, kind))
+        self.statuses[kind, value] += 1
 
     def _copy(self, target, source, size):
         self.machine.write(target, self.machine.read(source, size))

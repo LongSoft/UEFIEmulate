@@ -67,8 +67,8 @@ def _shown(text):
 
 
 def _codes_text(result):
-    return ['Status code: %Xh of the type %Xh' % (value, kind) for kind, value in result.statuses] + \
-           ['Port %Xh: %Xh' % one for one in result.ports]
+    return ['Status code: %Xh of the type %Xh%s' % (value, kind, ' (%d times)' % times if times > 1 else '')
+            for (kind, value), times in result.statuses.items()] + ['Port %Xh: %Xh' % one for one in result.ports]
 
 
 def _services_text(result, what):

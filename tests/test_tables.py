@@ -313,7 +313,21 @@ static const Guid METRONOME = { 0x26BACCB2, 0x6F42, 0x11D4, { 0xBC, 0xE7, 0x00, 
     struct { size (*report)(u32, u32, u32, const Guid*, void*); } *it = 0;
     CHECK(boot->locate(&CODES, 0, (void**)&it) == 0 && it->report(1, 0x03040002, 0, 0, 0) == 0);
     return 0;''', more):
-            self.assertEqual((result.statuses, result.stand_ins), ([(1, 0x03040002)], []))
+            self.assertEqual((list(result.statuses), result.stand_ins), ([(1, 0x03040002)], []))
+
+    def test_repeated_status_codes(self):
+        """A code that the module reports again and again is one entry, with the times it came"""
+        more = 'static const Guid CODES = ' \
+               '{ 0xD2B2B828, 0x0826, 0x48A7, { 0xB3, 0xDF, 0x98, 0x3C, 0, 0x60, 0x24, 0xF0 } };'
+        for result in self.check('''
+    struct { size (*report)(u32, u32, u32, const Guid*, void*); } *it = 0;
+    CHECK(boot->locate(&CODES, 0, (void**)&it) == 0);
+    for (int i = 0; i < 3000; i++)
+        CHECK(it->report(1, 0x03040002, 0, 0, 0) == 0);
+    return 0;''', more):
+            self.assertEqual((list(result.statuses), dict(result.statuses)),
+                             ([(1, 0x03040002)], {(1, 0x03040002): 3000}))
+            self.assertIn('Status code: 3040002h of the type 1h (3000 times)', report.as_text(result))
 
 
 class Hardware(drivers.Drivers):

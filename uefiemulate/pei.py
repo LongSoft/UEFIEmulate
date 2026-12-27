@@ -384,8 +384,7 @@ class Pei(phase.Phase):
     # Messages and the end
 
     def _report(self, _, kind, value, _instance, _caller, _data):
-        self.lines.append('status code %Xh of the type %Xh' % (value, kind))
-        self.statuses.append((kind, value))
+        self._note_status(kind, value)
 
     # Hardware, by the tables behind the services
 

@@ -89,8 +89,7 @@ class Provided:
 
     def _report(self, kind, value, _instance, _caller, _data):
         if self._is_main():
-            self.lines.append('status code %Xh of the type %Xh' % (value, kind))
-            self.statuses.append((kind, value))
+            self._note_status(kind, value)
         return SUCCESS
 
     # Whether this is SMM, for drivers that are for both
