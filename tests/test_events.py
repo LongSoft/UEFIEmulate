@@ -3,6 +3,7 @@ import unittest
 
 import drivers
 from drivers import ONE, THREE, TWO
+from uefiemulate import events
 
 EVENTS = '''
 enum { TIMER = 0x80000000u, RUNTIME = 0x40000000, ON_WAIT = 0x100, ON_SIGNAL = 0x200, ON_EXIT_BOOT = 0x201 };
@@ -269,6 +270,16 @@ class After(drivers.Drivers):
     def test_unknown_event(self):
         with self.assertRaises(ValueError):
             self.results('return 0;', events=('noon',))
+
+
+class Groups(unittest.TestCase):
+    def test_guid_in_any_case(self):
+        """A group is named by its GUID in capitals, whichever case the user wrote it in"""
+        self.assertEqual(events.groups('60ff8964-e906-41d0-afed-f241e974e08e'), (events.READY_TO_LOCK,))
+        self.assertEqual(events.groups(events.READY_TO_LOCK), (events.READY_TO_LOCK,))
+        self.assertEqual(events.groups('ready-to-lock'), (events.READY_TO_LOCK,))
+        with self.assertRaises(ValueError):
+            events.groups('ready-to-lok')
 
 
 if __name__ == '__main__':

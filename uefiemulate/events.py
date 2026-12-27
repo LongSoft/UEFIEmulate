@@ -27,15 +27,16 @@ NAMES = {END_OF_DXE: 'end-of-dxe', READY_TO_BOOT: 'ready-to-boot', AFTER_READY_T
          BEFORE_EXIT_BOOT: 'before-exit-boot-services', EXIT_BOOT: 'exit-boot-services',
          ADDRESS_CHANGE: 'virtual-address-change', READY_TO_LOCK: 'ready-to-lock',
          SMM_END_OF_DXE: 'smm-end-of-dxe', SMM_READY_TO_LOCK: 'smm-ready-to-lock'}
-GUID = re.compile(r'[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}')
+GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
 OWN_SIGNAL, CHECK, WAIT, A_TIMER = 'SignalEvent', 'CheckEvent', 'WaitForEvent', 'timer'  # Causes of notifications
 
 
 def groups(name):
-    """The GUIDs of the groups that hear of something, which can also be the GUID of a group itself"""
+    """The GUIDs of the groups that hear of something, which can also be the GUID of a group itself. A GUID is written
+    in capitals, in whichever case it was given"""
     if name not in MOMENTS and not GUID.fullmatch(name):
         raise ValueError('there is no event "%s", but %s, and groups by their GUID' % (name, ', '.join(MOMENTS)))
-    return MOMENTS.get(name, (name,))
+    return MOMENTS.get(name, (name.upper(),))
 
 
 class Event:
