@@ -5,11 +5,12 @@ import struct
 import uuid
 
 from uefiemulate import volumes
-from uefiemulate.phase import INVALID_PARAMETER, NOT_FOUND, SUCCESS, Service
+from uefiemulate.phase import INVALID_PARAMETER, NOT_FOUND, SUCCESS, UNSUPPORTED, Service
 
 LOADED_IMAGE, DEVICE_PATH = '5B1B31A1-9562-11D2-8E3F-00A0C969723B', '09576E91-6D3F-11D2-8E39-00A0C969723B'
 VOLUME = '220E73B6-6BDB-4413-8405-B974B108619A'
 PROCESSOR_IO, STATUS_CODES = 'AD61F191-AE5F-4C0E-B9FA-E869D288C64F', 'D2B2B828-0826-48A7-B3DF-983C006024F0'
+SMM_BASE = 'F4CCBFB7-F6E0-47FD-9DD4-10A8F150C191'
 
 # The parts of the core that drivers provide in a real machine (the architectural protocols)
 RUNTIME, PROCESSOR = 'B7DFB4E1-052F-449F-87BE-9818FC91B733', '26BACCB1-6F42-11D4-BCE7-0080C73C8881'
@@ -68,6 +69,8 @@ class Provided:
             return self._table(PROCESSOR_SERVICES)
         if guid == STATUS_CODES:
             return self._table(STATUS_CODE_SERVICES)
+        if guid == SMM_BASE:
+            return self._table(SMM_BASE_SERVICES)
         if guid not in CORE:
             return None
         interface, size = self._stand_in_table(guid), self.machine.registers.size
@@ -86,6 +89,17 @@ class Provided:
             self.lines.append('status code %Xh of the type %Xh' % (value, kind))
             self.statuses.append((kind, value))
         return SUCCESS
+
+    # Whether this is SMM, for drivers that are for both
+
+    def _is_in_smm(self, _this, result):
+        if not result:
+            return self._error(INVALID_PARAMETER)
+        self.machine.put(result, 0, 1)
+        return SUCCESS
+
+    def _get_smm_table(self, _this, _result):
+        return self._error(UNSUPPORTED)
 
     # Hardware
 
@@ -169,6 +183,8 @@ PROCESSOR_SERVICES = (
     Service('Mem.Write', 'n48nn', lambda phase, _, *more: phase._move(phase._write_memory_block, *more)),
     Service('Io.Read', 'n48nn', lambda phase, _, *more: phase._move(phase._read_port_block, *more)),
     Service('Io.Write', 'n48nn', lambda phase, _, *more: phase._move(phase._write_port_block, *more)))
+SMM_BASE_SERVICES = (Service('InSmm', 'nn', Provided._is_in_smm),
+                     Service('GetSmstLocation', 'nn', Provided._get_smm_table))
 STATUS_CODE_SERVICES = (Service('ReportStatusCode', '444nn', Provided._report),)
 VOLUME_SERVICES = (
     Service('GetVolumeAttributes', 'nn', Provided._volume_attributes), Service('SetVolumeAttributes'),

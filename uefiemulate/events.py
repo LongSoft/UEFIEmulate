@@ -44,8 +44,7 @@ class Registration:
 
 
 class Events:
-    """The part of a phase that has the services for events. The phase has the `machine`, its `handles` and the module
-    as `main`"""
+    """The part of a phase that has the services for events. The phase has the `machine` and its `handles`"""
     def _start_events(self):
         self.level, self.events, self.registrations = APPLICATION, {}, {}
         self.due = []  # The (event, cause) of each notification that has to come
@@ -95,13 +94,13 @@ class Events:
                 ending = ending._replace(value=0)  # A notification has no status
             self._note_ending(event, cause, ending)
             if ending.kind != 'returned':
-                if self.main.holds(event.function):
+                if self._in_main(event.function):
                     return ending
                 self.lines.append('a notification of another driver, for %s, ended otherwise: %s' % (
                     cause, ending.reason))
 
     def _note_ending(self, event, cause, ending):
-        if self.main.holds(event.function):
+        if self._in_main(event.function):
             self.endings.append((cause, ending))
 
     def _signal(self, event, cause):
@@ -130,7 +129,7 @@ class Events:
         """What would have to happen before notifications of the module come that didn't come yet"""
         found = []
         for event in self.events.values():
-            if not event.kind & ON_SIGNAL or event.was_told or not self.main.holds(event.function):
+            if not event.kind & ON_SIGNAL or event.was_told or not self._in_main(event.function):
                 continue
             guids = [one.guid for one in self.registrations.values() if one.event is event]
             found += [guid for guid in guids if not self.handles.of(guid)]

@@ -7,8 +7,7 @@ import zlib
 from uefiemulate import hobs, volumes
 from uefiemulate.flash import FOUR_GB
 from uefiemulate.machine import PAGE
-from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, REGISTERS, SUCCESS,
-                               Service)
+from uefiemulate.phase import GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, Service
 from uefiemulate.tree import PEIM
 
 SYSTEM, DXE = b'IBI SYST', b'DXE_SERV'  # The signatures of tables
@@ -23,7 +22,9 @@ ADDRESS_BITS, PORT_BITS = 39, 16
 # The settings (PCD) that the drivers for PEI know. They leave them with some empty space behind them in a HOB
 SETTINGS, SETTINGS_HOB = uuid.UUID('3C7D193C-682C-4C14-A68F-552DEA4F437E').bytes_le, \
     uuid.UUID('EA296D92-0B69-423C-8C28-33B4E0A91268').bytes_le
-SETTINGS_SIZE, SETTINGS_NUMBERS = 20, 32  # Offsets
+SETTINGS_VERSION, SETTINGS_SIZE, MIN_SETTINGS = 16, 20, 40
+EMPTY_SPACE = {4: 24, 5: 24, 6: 32}  # The place of its size in each version, which is another one in all later versions
+LATER_EMPTY_SPACE = 36
 
 MEMORY_SPACE, REGISTER_SPACE = 2, 3  # Kinds of address space
 CACHED, UNCACHED = 8, 1
@@ -32,16 +33,16 @@ AT = 2
 
 
 def settings(tree):
-    """The content of the HOB with the settings that the image has for PEI, or None"""
-    for file in tree.files if tree else ():
-        for data in file.raw if file.kind == PEIM else ():
-            if data.startswith(SETTINGS) and len(data) >= SETTINGS_NUMBERS + 8:
-                size, = struct.unpack_from('<I', data, SETTINGS_SIZE)
-                # Newer ones also have their size for all models here, which is at least as large
-                first, second = struct.unpack_from('<2I', data, SETTINGS_NUMBERS)
-                empty = second if first >= size else first
-                return SETTINGS_HOB + data[:size] + bytes(min(empty, hobs.LARGEST))
-    return None
+    """The content of the HOB with the settings that the image has for PEI, or None. Those of the platform are larger
+    than what a package for its chipset can have besides"""
+    found = [data for file in (tree.files if tree else ()) if file.kind == PEIM for data in file.raw
+             if data.startswith(SETTINGS) and len(data) >= MIN_SETTINGS]
+    if not found:
+        return None
+    data = max(found, key=len)
+    version, size = struct.unpack_from('<2I', data, SETTINGS_VERSION)
+    empty, = struct.unpack_from('<I', data, EMPTY_SPACE.get(version, LATER_EMPTY_SPACE))
+    return SETTINGS_HOB + data[:size] + bytes(min(empty, hobs.LARGEST))
 
 
 class Tables:
@@ -119,7 +120,7 @@ class Tables:
         memory = [(start, pages * PAGE) for start, pages in self.STACK_AND_FUNCTIONS]
         memory += [(region.start, region.end - region.start) for region in (self.low, self.machine.heap)]
         return [(start, size, MEMORY_SPACE) for start, size in sorted(memory)] + [
-            (REGISTERS, FOUR_GB - REGISTERS, REGISTER_SPACE)]
+            (self.REGISTERS, FOUR_GB - self.REGISTERS, REGISTER_SPACE)]
 
     def _described_space(self, address, size, kind):
         use = CACHED if kind == MEMORY_SPACE else UNCACHED

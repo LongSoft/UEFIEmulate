@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import contextlib
 import hashlib
+import itertools
 import random
 import time
 import unittest
@@ -179,6 +180,15 @@ class Endings(MachineTest):
                 with self.subTest(name=name, bits=bits):
                     self.assertEqual(self.run_code(body, bits=bits, seconds=0.2).kind, 'limit')
 
+    def test_wait_for_an_msr(self):
+        """Its instruction is skipped, which must not look like a state that came back"""
+        for bits in (32, 64):
+            machine, entry = self.machine('while (rdmsr(0x1A0) != 5) {} return 7;', bits)
+            values = itertools.count(6)
+            machine.msrs[0x1A0] = lambda _: next(values)
+            machine.seconds = 0.2
+            self.assertEqual(machine.call(entry).kind, 'limit')
+
     def test_counters_in_other_registers(self):
         for bits, registers in ((32, ('mm0', 'mm7', 'xmm0', 'xmm7')), (64, ('mm3', 'xmm0', 'xmm8', 'xmm15'))):
             for register in registers:
@@ -314,6 +324,30 @@ class Hardware(MachineTest):
             self.assertEqual(machine.call(entry).value, 16)
             self.assertEqual(seen, [0x700000009])
             self.assertEqual(list(machine.made_up), ['MSR 99h', 'MSR 78h'])
+
+    def test_clock(self):
+        """It goes on with each look, so that waits are soon over, and it is the same in every run"""
+        look = 'static u64 look(void)' \
+               '{ u32 a, d; __asm__ volatile("rdtsc" : "=a"(a), "=d"(d)); return (u64)d << 32 | a; }'
+        for bits in (32, 64):
+            body = 'u64 start = look(); while (look() - start < 34000000000) {} return (size)(look() >> 8);'
+            endings = [self.machine(body, bits, look) for _ in range(2)]
+            for machine, _ in endings:
+                machine.seconds = 5
+            values = [machine.call(entry)[:2] for machine, entry in endings]
+            self.assertEqual((values[0][0], values[0]), ('returned', values[1]))
+            machine, entry = self.machine('return (size)look();', bits, look)
+            before = machine.call(entry).value
+            machine.pass_time(1000)
+            self.assertAlmostEqual((machine.call(entry).value - before) / 3400, 1000, delta=500)
+
+    def test_upper_halves(self):
+        """In 64-bit code these instructions write whole registers"""
+        for name in ('rdtsc', 'rdtscp', 'rdmsr'):
+            body = 'u64 x, y, z = 0x99; __asm__ volatile("or $-1, %%%%rax; or $-1, %%%%rdx; %s" ' \
+                   ': "=a"(x), "=d"(y), "+c"(z)); return (x | y | z) >> 32;' % name
+            with self.subTest(name=name):
+                self.assertEqual(self.run_code(body, bits=64).value, 0)
 
     def test_devices(self):
         machine, entry = self.machine('volatile u32* r = (volatile u32*)a; r[2] = 9; return r[0] + r[1] + *(u8*)&r[4];')

@@ -11,6 +11,9 @@ from uefiemulate.machine import PAGE, Machine, with_patience
 SUCCESS, INVALID_PARAMETER, UNSUPPORTED, BUFFER_TOO_SMALL, NOT_READY, OUT_OF_RESOURCES = 0, 2, 3, 5, 6, 9
 DAMAGED, NOT_FOUND, ACCESS_DENIED, ALREADY_STARTED, SECURITY_VIOLATION = 10, 14, 15, 20, 26
 POST_CODES = 0x80  # The port
+# A module whose assertion failed shows up to so many codes again and again. They count if each one stands there for a
+# while, in microseconds, and nothing else came between the last ones
+MOST_CODES, MANY_CODES, LONG_WAIT = 8, 24, 100000
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
 WIDTHS = (1, 2, 4, 8)
@@ -37,6 +40,7 @@ class Options:
 
 class Phase:
     INTERFACE = 'interface'  # What the phase calls that by which modules find each other
+    REGISTERS = REGISTERS  # Where the registers begin
 
     def __init__(self, image, options, log):
         for name, limit in LIMITS.items():
@@ -53,7 +57,7 @@ class Phase:
 
     def run(self, data):
         """Runs the entry of a module, and then the notifications that it asked for"""
-        result = with_patience(self.options.seconds, lambda seconds: self._try(data, seconds))
+        result = with_patience(self.options.seconds, lambda seconds: (self._try(data, seconds), self.machine.seconds))
         for line in self.lines:
             self.log(line)
         return result
@@ -72,6 +76,7 @@ class Phase:
         self.machine.ports.update(self.options.ports)
         self.machine.listeners[POST_CODES] = self._note_code
         self.statuses, self.codes, self.used, self.stand_ins, self.missing = [], [], {}, [], []
+        self.shown, self.shown_at = [], 0  # The last codes that stood there for a while, and when the last one came
 
     # What is where
 
@@ -85,7 +90,7 @@ class Phase:
 
     def _map_registers(self, taken):
         """Puts registers around the flash and what else is `taken`, and where the user described some"""
-        machine, start = self.machine, REGISTERS
+        machine, start = self.machine, self.REGISTERS
         for first, end in sorted([(self.flash.base, FOUR_GB), *taken]):
             if start < first:
                 machine.device('registers', start, first)
@@ -158,6 +163,11 @@ class Phase:
     def _note_code(self, value):
         if not self.codes or self.codes[-1] != (POST_CODES, value):
             self.codes.append((POST_CODES, value))
+        if self.machine.clock - self.shown_at < LONG_WAIT:
+            self.shown.clear()
+        self.shown, self.shown_at = (self.shown + [value])[-MANY_CODES:], self.machine.clock
+        if len(self.shown) == MANY_CODES and any(self.shown[n:] == self.shown[:-n] for n in range(1, MOST_CODES + 1)):
+            self.machine.stop('loop', 0, 'it shows the same codes again and again')
 
     def _copy(self, target, source, size):
         self.machine.write(target, self.machine.read(source, size))

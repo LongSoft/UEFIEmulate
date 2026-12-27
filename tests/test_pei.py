@@ -274,6 +274,20 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
             self.assertEqual(result.ports, [(0x80, 0x42), (0x80, 0x43)])
             self.assertEqual(result.services, {'ReportStatusCode': 1})
 
+    def test_failed_assertion(self):
+        """Many modules show the same codes for ever then, with a long wait behind each"""
+        more = '''
+static u64 ticks(void) { u32 a, d; __asm__ volatile("rdtsc" : "=a"(a), "=d"(d)); return (u64)d << 32 | a; }
+static void show(u8 code) { post(code); for (u64 start = ticks(); ticks() - start < 1000000000;) {} }'''
+        for result in self.results('for (;;) { show(0xDE); show(0xAD); show(0xDE); show(5); }', more, seconds=20):
+            self.assertEqual((result.ending.kind, result.ending.reason),
+                             ('loop', 'it shows the same codes again and again'))
+            self.assertEqual([value for _, value in result.ports[:4]], [0xDE, 0xAD, 0xDE, 5])
+        for body in ('(void)show; for (int i = 0; i < 200; i++) post(i & 1); return 7;',
+                     'for (int i = 0; i < 60; i++) show(i); return 7;'):
+            for result in self.results(body, more):
+                self.assertEqual(result.ending[:2], ('returned', 7))
+
     def test_port_of_the_codes(self):
         """What the module reads there is up to the user, as with any port"""
         read = 'u8 value; __asm__ volatile("inb $0x80, %0" : "=a"(value));'

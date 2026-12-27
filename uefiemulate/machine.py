@@ -23,8 +23,13 @@ MOST_KINDS = 255
 LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
 END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
 RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
-# The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED
+# The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED. The engine gives the values of
+# the second two
 MOVING = re.compile(rb'(?=[\x66\x48-\x4F]{0,2}\x0F(?:(\x31|\x01\xF9)|\xC7[\xF0-\xFF]))', re.DOTALL)
+RDTSCP_LENGTH = 2  # Of what MOVING finds for it behind 0Fh
+MILLION = 1000000
+# The clock of the processor, and the microseconds that each look at any timer takes
+MEGAHERTZ, CLOCK_STEP = 3400, 286
 # 32-bit code finds segments over all of the memory, one for its data and one for itself
 SEGMENTS, SEGMENT = FUNCTIONS + FUNCTIONS_SIZE, struct.Struct('<2H4B')
 DATA, CODE, DATA_KIND, CODE_KIND = 0x08, 0x10, 0x93, 0x9B
@@ -46,12 +51,14 @@ IDLE = re.compile(rb'(?:\xF3?\x90'  # PAUSE and NOP
 FLOATS = (*(x86.UC_X86_REG_FP0 + i for i in range(8)), x86.UC_X86_REG_FPSW)  # The MMX registers are parts of them
 VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(16))  # Half as many for 32-bit code
 
-Registers = collections.namedtuple('Registers', 'mode size result stack place arguments shadow others')
+Registers = collections.namedtuple('Registers', 'mode size result upper count stack place arguments shadow others')
 REGISTERS = {
-    32: Registers(unicorn.UC_MODE_32, 4, x86.UC_X86_REG_EAX, x86.UC_X86_REG_ESP, x86.UC_X86_REG_EIP, (), 0,
+    32: Registers(unicorn.UC_MODE_32, 4, x86.UC_X86_REG_EAX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_ECX,
+                  x86.UC_X86_REG_ESP, x86.UC_X86_REG_EIP, (), 0,
                   (x86.UC_X86_REG_EBX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI,
                    x86.UC_X86_REG_EBP, x86.UC_X86_REG_EFLAGS, *FLOATS, *VECTORS[:8])),
-    64: Registers(unicorn.UC_MODE_64, 8, x86.UC_X86_REG_RAX, x86.UC_X86_REG_RSP, x86.UC_X86_REG_RIP,
+    64: Registers(unicorn.UC_MODE_64, 8, x86.UC_X86_REG_RAX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RCX,
+                  x86.UC_X86_REG_RSP, x86.UC_X86_REG_RIP,
                   (x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_R8, x86.UC_X86_REG_R9), 32,
                   (x86.UC_X86_REG_RBX, x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDI,
                    x86.UC_X86_REG_RBP, x86.UC_X86_REG_EFLAGS,
@@ -69,14 +76,14 @@ Ending = collections.namedtuple('Ending', 'kind value address reason')
 
 def with_patience(limit, run):
     """What run(seconds) gives, called with more and more time until its ending is no 'limit'. The engine can be
-    interrupted in the middle of an instruction, so a call can't go on after that, and everything has to start again"""
+    interrupted in the middle of an instruction, so a call can't go on after that, and everything has to start again.
+    run() also gives the time that the call really had, which can be more"""
     seconds = FIRST_TRY
-    while seconds < limit:
-        result = run(seconds)
-        if result.ending.kind != 'limit':
+    while True:
+        result, seconds = run(min(seconds, limit))
+        if result.ending.kind != 'limit' or seconds >= limit:
             return result
         seconds *= MORE
-    return run(limit)
 
 
 def _idle_loops(code):
@@ -202,6 +209,7 @@ class Machine:
     def __init__(self, bits, log):
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
         self.seconds = 60  # For each call
+        self.clock = MILLION  # See look_at_clock()
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
         self.listeners = {}  # {port: a function that is told what is written}
         self.made_up = collections.OrderedDict()  # {place: how often it was used}
@@ -348,8 +356,8 @@ class Machine:
         know what they are used for, and the jumps of loops that look endless"""
         content = self.read(address, size)
         for moving in MOVING.finditer(content):
-            at, name = address + moving.start(), 'time stamp counter' if moving.group(1) else 'random numbers'
-            self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_moving, name, at, at)
+            at, handler = address + moving.start(), self._on_time if moving.group(1) else self._on_chance
+            self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, len(moving.group(1) or b''), at, at)
         for at in _idle_loops(content):
             self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_jump, content[at], address + at, address + at)
         for code, handler in ((RDMSR, self._on_rdmsr), (WRMSR, self._on_wrmsr)):
@@ -386,23 +394,46 @@ class Machine:
     def _on_in(self, _uc, port, size, _):
         return self.get_port(port, size)
 
-    def _on_out(self, _uc, port, _size, value, _):
+    def _on_out(self, uc, port, _size, value, _):
         self.set_port(port, value)
+        if self._ending:
+            uc.emu_stop()
 
     def _on_cpuid(self, uc, _):
         """The engine describes a processor of its own"""
         self.make_up('CPUID function %Xh' % uc.reg_read(x86.UC_X86_REG_EAX))
         return 0  # So that the instruction still runs
 
-    def _on_moving(self, _uc, _address, _size, name):
-        self.make_up(name)
+    def _on_chance(self, _uc, _address, _size, _):
+        self.make_up('random numbers')
         self._changes += LOOK_STEPS
+
+    def _on_time(self, uc, address, size, length):
+        self.make_up('time stamp counter')
+        self._changes += LOOK_STEPS
+        self._give_number(self.look_at_clock() * MEGAHERTZ)
+        if length == RDTSCP_LENGTH:
+            uc.reg_write(self.registers.count, 0)
+        self.place = address + size
+
+    def _give_number(self, value):
+        """In EDX and EAX, as these instructions do. The upper halves of the registers become 0"""
+        self.uc.reg_write(self.registers.result, value & 0xFFFFFFFF)
+        self.uc.reg_write(self.registers.upper, value >> 32 & 0xFFFFFFFF)
+
+    def look_at_clock(self):
+        """The microseconds since the start of the board. They go on with each look only, and quickly, so that waits are
+        soon over and all runs are the same"""
+        self.clock += CLOCK_STEP
+        return self.clock
+
+    def pass_time(self, microseconds):
+        self.clock += microseconds
 
     def _on_rdmsr(self, uc, address, _size, _):
         number = uc.reg_read(x86.UC_X86_REG_ECX)
         value = self._get(self.msrs, number, 'MSR %Xh' % number)
-        uc.reg_write(x86.UC_X86_REG_EAX, value & 0xFFFFFFFF)
-        uc.reg_write(x86.UC_X86_REG_EDX, value >> 32)
+        self._give_number(value)
         self.place = address + len(RDMSR)
 
     def _on_wrmsr(self, uc, address, _size, _):
@@ -446,8 +477,27 @@ class Machine:
         self._enter(stack, CONTINUE, address, arguments)
         return PENDING
 
+    @property
+    def depth(self):
+        """How many functions run that a service called"""
+        return len(self._frames)
+
+    def kept(self):
+        """The registers that a function has to give back as they were, for leave()"""
+        return [(register, self.uc.reg_read(register)) for register in self.registers.others]
+
+    def leave(self, depth, kept, value):
+        """For a handler to return: the function that invoke() started at this depth is over, and all inside of it.
+        `kept` is what kept() gave before that"""
+        del self._frames[depth + 1:]
+        for register, old in kept:
+            self.uc.reg_write(register, old)
+        self.uc.reg_write(self.registers.result, value)
+        self.place = CONTINUE
+        return PENDING
+
     def stop(self, kind, value=0, reason=''):
-        """For a handler to return: nothing of the module runs any more"""
+        """For a handler to return: nothing of the module runs any more. One for a port can also only call it"""
         self._ending = Ending(kind, value, self.place, reason)
         return PENDING
 
@@ -561,11 +611,12 @@ class Machine:
         """Goes on for some steps. If a state comes back and nothing changed in between, it will come back for ever,
         also when the first step was done twice. What else ends the call on the way is in _ending"""
         seen, found, states = {}, [], []
-        registers = (self.registers.place, self.registers.stack, self.registers.result, *self.registers.others)
+        registers = (self.registers.stack, self.registers.result, *self.registers.others)
         self._touched.clear()
 
-        def on_step(uc, _address, _size, _):
-            state = tuple(uc.reg_read(r) for r in registers)
+        def on_step(uc, address, _size, _):
+            # Not the register for the place, which is behind an instruction that a handler took over
+            state = (address, *(uc.reg_read(r) for r in registers))
             if state in seen and not found:
                 found.append(self._changes - seen[state])
             seen[state] = self._changes

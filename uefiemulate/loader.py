@@ -18,8 +18,8 @@ MAX_FILE_SIZE = 0xFFFF00  # What a file in a volume can hold, behind its headers
 
 # content is what lies in memory from the address base on. file is the address of the file's first byte, which is behind
 # the base for a TE file, and entry is one too. is_fixed says that it can't be anywhere else, and is_flat that the file
-# lies in memory as it is, so it can run in flash
-Module = collections.namedtuple('Module', 'content base file entry bits is_te is_fixed is_flat')
+# lies in memory as it is, so it can run in flash. subsystem is the kind of module that it says to be
+Module = collections.namedtuple('Module', 'content base file entry bits is_te is_fixed is_flat subsystem')
 
 
 class DamagedModule(ValueError):
@@ -42,7 +42,8 @@ class _Headers:
     def read_te(self, data):
         fields = TE_HEADER.unpack_from(data)
         self.bits = bits_of(fields[1])
-        self.section_count, stripped, self.entry, self.base = fields[2], fields[4], fields[5], fields[7]
+        self.section_count, self.subsystem, stripped = fields[2:5]
+        self.entry, self.base = fields[5], fields[7]
         self.relocations = fields[8:10]
         self.is_fixed = self.relocations == (0, 0)
         self.sections = TE_HEADER.size
@@ -70,7 +71,7 @@ class _Headers:
         if self.bits == 32:
             self.base = struct.unpack_from('<I', data, optional + 28)[0]
             directories = optional + 96
-        self.size, self.headers_size = struct.unpack_from('<2I', data, optional + 56)
+        self.size, self.headers_size, _, self.subsystem = struct.unpack_from('<2IIH', data, optional + 56)
         self.relocations = (0, 0)
         if struct.unpack_from('<I', data, directories - 4)[0] > RELOCATION_DIRECTORY:
             self.relocations = struct.unpack_from('<2I', data, directories + 8 * RELOCATION_DIRECTORY)
@@ -157,4 +158,4 @@ def load(data, address=None):
     except struct.error:
         raise DamagedModule('it ends in the middle of its headers') from None
     return Module(bytes(content), base, base + headers.moved, base + headers.entry, headers.bits, headers.is_te,
-                  headers.is_fixed, is_flat)
+                  headers.is_fixed, is_flat, headers.subsystem)

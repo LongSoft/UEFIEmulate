@@ -3,19 +3,30 @@
 import collections
 import dataclasses
 import struct
+import time
 import uuid
 import zlib
 
-from uefiemulate import events, handles, loader, phase, provided, runtime, tables
-from uefiemulate.machine import KIND, PAGE, Ending, NoMemory
+from uefiemulate import events, handles, loader, needed, phase, provided, runtime, tables
+from uefiemulate.machine import KIND, MILLION, PAGE, Ending, NoMemory
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, NOT_FOUND,
                                OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
 BOOT, RUNTIME = b'BOOTSERV', b'RUNTSERV'  # The signatures of the tables
 LOADED_IMAGE_REVISION = 0x1000
+IMAGE_KINDS = {10: (1, 2), 12: (5, 6)}  # What kinds of memory the code and the data of a module get, by its subsystem
+DRIVER_KINDS = 3, 4
 LOW_MEMORY, LOW_MEMORY_SIZE = 0x60000, 0x40000  # Where the other processors of a real machine would start
 HANDLES_SIZE, HANDLE_SIZE = 0x100000, 16
-RESERVED_KIND, CODE_KIND, FREE_KIND = 0, 3, 7  # Of memory
+SCREEN, OLD_MEMORY, SHADOW_SIZE, MEGABYTE = 0xA0000, 0xC0000, 0x20000, 0x100000
+TIMER_PORTS, TIMER_HERTZ = (0x408, 0x508, 0x808, 0x1808), 3579545  # Of the power management, which is at one of them
+# The event timer has the length of its steps in femtoseconds at the top of its first register
+EVENT_TIMER, EVENT_TIMER_COUNT, EVENT_TIMER_HERTZ = 0xFED00000, 0xFED000F0, 14318180
+EVENT_TIMER_ABOUT = 69841279 << 32 | 0x8086A201
+REFRESH_PORT, REFRESH = 0x61, 0x10
+# What AMD's processors say of the clock in each of their states: a factor in the low byte and a divisor above it
+CLOCK_MSRS, CLOCK = range(0xC0010064, 0xC001006C), 1 << 63 | 0x0888  # 88h / 8 * 200 MHz, as in the machine
+RESERVED_KIND, FREE_KIND = 0, 7  # Of memory
 ANYWHERE, BELOW, AT = 0, 1, 2  # Where pages have to be
 CACHEABLE = 0xF  # In each way that there is
 ALL_HANDLES, BY_NOTIFY, BY_PROTOCOL = 0, 1, 2
@@ -43,19 +54,23 @@ class Options(phase.Options):
 
 
 class Driver:
-    """A module in memory. `name` is the GUID of its file, or '' for the module that the user named. That one can have
-    no `file` in the tree"""
+    """A module in memory. `name` is the GUID of its file, or '' for the module that the user named, and for what that
+    one loads itself. There may be no `file` for it in the tree"""
     def __init__(self, name, module, handle, file):
         self.name, self.entry, self.handle, self.file = name, module.entry, handle, file
+        self.is_main, self.kinds = not name, IMAGE_KINDS.get(module.subsystem, DRIVER_KINDS)
+        self.before = None  # How deep in others it runs, and the registers before it, if another one started it
         self.start, self.end = module.base, module.base + len(module.content)
 
     def holds(self, address):
         return self.start <= address < self.end
 
 
-class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phase.Phase):
+class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided.Provided, phase.Phase):
     INTERFACE = 'protocol'
-    STACK_AND_FUNCTIONS = ((0x10000, 0x41), (0x100000, 0x100))  # What the machine has below the heap, in pages
+    REGISTERS = 0x80000000  # Some chipsets have those for PCI Express here
+    PHASE = needed.DXE
+    STACK_AND_FUNCTIONS = ((0x10000, 0x41), (0xC0000, 0x40), (0x100000, 0x100))  # What is below the heap, in pages
 
     def __init__(self, image, options, log, tree=None):
         """The files of the tree are the drivers that the module can depend on"""
@@ -63,34 +78,51 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
         self.tree = tree
         self.signals = [events.groups(name) for name in options.events]
 
+    def run(self, data):
+        self.left_out = {}
+        return super().run(data)
+
     def _try(self, data, seconds):
-        module = loader.load(data)
+        """Starts again without a driver that takes too long"""
+        while True:
+            try:
+                return self._run_all(data, seconds)
+            except needed.TooLong as error:
+                self.left_out[error.file] = error.driver
+
+    def _run_all(self, data, seconds):
+        started, module = time.monotonic(), loader.load(data)
         self._make_machine(module.bits, seconds)
-        self.handles, self.drivers, self.running = handles.Handles(), [], None
+        self.handles, self.drivers, self.running, self.loaded = handles.Handles(), [], [], {}
         self.pools, self.map_key, self.count = {}, 0, 0
         self.installed, self.found, self.calls, self.watched = [], [], collections.Counter(), {}
-        self.guids = {}
+        self.guids, self.unmet = {}, []
         self._start_events()
         self._start_runtime()
+        self._start_needed()
         self.main = self._place(module, data)
         try:
             self._start_tables(self._service_table(BOOT, BOOT_SERVICES),
                                self._service_table(RUNTIME, RUNTIME_SERVICES))
             self._start_volumes()
-            ending = self._start()
+            ending = self._start(started)
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
-                      dict(self.calls), self.missing, [], self._waits_for(), self.variable_uses, [], self.stand_ins,
-                      dict(self.machine.made_up), self.machine.ignored_writes)
+                      dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
+                      self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes)
 
-    def _start(self):
-        files = self.tree.files if self.tree else ()
+    def _start(self, started):
         for guid in self.options.first:
-            file = next((file for file in files if file.guid == guid and file.module), None)
+            file = self._file(guid) if self.tree else None
             if file is None:
                 raise ValueError('%s has no module that could run first' % guid)
-            self._run(self._load(guid, file.module, file))
+            self._run_file(file, '')
+        if not self.options.alone:
+            self._meet(self.main.file)
+        self.unmet = self._unmet(self.main.file)
+        # A second try would need this time again
+        self.machine.seconds = max(self.machine.seconds, min(time.monotonic() - started, self.options.seconds))
         ending = self._run(self.main)
         if ending.kind != 'returned' or ending.value & self._error(0):
             return ending  # The core forgets a driver that returns an error
@@ -98,16 +130,16 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
 
     def _run(self, driver):
         """Runs the entry of a driver"""
-        self.running, self.level = driver, events.APPLICATION
+        self.running, self.level = [driver], events.APPLICATION
         self._install_image(driver)
         ending = self.machine.call(driver.entry, driver.handle, self.system)
         return self._call_due() or ending if ending.kind == 'returned' else ending
 
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
-        found = [one for one in self.handles.of(guid) if one.owner is self.main]
+        found = [one for one in self.handles.of(guid) if one.owner and one.owner.is_main]
         address = self.machine.number(found[0].address + number * self.machine.registers.size) if found else 0
-        if not self.main.holds(address):
+        if not self._in_main(address):
             raise ValueError('the module has no function %d in the protocol %s' % (number, guid))
         return self.machine.call(address, *arguments)
 
@@ -116,6 +148,7 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
     def _place(self, module, data):
         """Puts the flash, the registers and the module where they belong"""
         self.flash.map(self.machine)
+        self._describe_hardware()
         self.low = self.machine.add_region(LOW_MEMORY, LOW_MEMORY_SIZE)
         self.handle_places = self.machine.allocate(HANDLES_SIZE)
         file = next((file for file in self.tree.files if file.module == data), None) if self.tree else None
@@ -128,6 +161,37 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
             driver = self._load('', data, file)
         self._map_registers(taken)
         return driver
+
+    def _describe_hardware(self):
+        """What nearly every machine has: the end of the flash below 1 MB, timers that go on, and a clock"""
+        end = self.flash.image[-SHADOW_SIZE:]
+        self.refresh = 0
+        self.machine.map('memory for old programs', OLD_MEMORY, bytes(MEGABYTE - OLD_MEMORY - len(end)) + end)
+        self.machine.device('the old screen', SCREEN, OLD_MEMORY)
+        for port in TIMER_PORTS:
+            self._make_up_register('ports', port, 'timer at port %Xh' % port, self._timer(TIMER_HERTZ))
+        self._make_up_register('ports', REFRESH_PORT, 'refresh signal at port 61h', self._refresh)
+        for at, name, answer in ((EVENT_TIMER, 'what the event timer is', lambda: EVENT_TIMER_ABOUT),
+                                 (EVENT_TIMER_COUNT, 'event timer', self._timer(EVENT_TIMER_HERTZ))):
+            self._make_up_register('memory', at, name, answer)
+            self._make_up_register('memory', at + 4, name, lambda answer=answer: answer() >> 32)
+        for number in CLOCK_MSRS:
+            self._make_up_register('msrs', number, 'MSR %Xh' % number, lambda: CLOCK)
+
+    def _make_up_register(self, kind, number, name, answer):
+        """If the user gave it no value, answer() does"""
+        def look(written):
+            if written is None:
+                self.machine.make_up(name)
+                return answer()
+        getattr(self.machine, kind).setdefault(number, look)
+
+    def _timer(self, hertz):
+        return lambda: self.machine.look_at_clock() * hertz // MILLION
+
+    def _refresh(self):
+        self.refresh ^= REFRESH
+        return self.refresh
 
     def _load(self, name, data, file):
         """Puts a driver into memory"""
@@ -161,12 +225,13 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
             self.guids[guid] = self._put_new(uuid.UUID(guid).bytes_le)
         return self.guids[guid]
 
-    def _install_image(self, driver):
+    def _install_image(self, driver, parent=0):
         """The protocol by which a driver finds itself"""
         path = self._put_new(provided.path_to(provided.FILE_NODE, driver.file.guid if driver.file else ''))
         device = self.volume_handles[driver.file.volume] if driver.file else 0
-        fields = self._structure((LOADED_IMAGE_REVISION, 4), 0, self.system, device, path, 0, (0, 4), 0, driver.start,
-                                 (driver.end - driver.start, 8), (CODE_KIND, 4), (KIND, 4), 0)
+        code, data = driver.kinds
+        fields = self._structure((LOADED_IMAGE_REVISION, 4), parent, self.system, device, path, 0, (0, 4), 0,
+                                 driver.start, (driver.end - driver.start, 8), (code, 4), (data, 4), 0)
         self.handles.add(driver.handle, provided.LOADED_IMAGE, self._put_new(fields), None)
 
     # Who does what
@@ -174,10 +239,13 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
     def _caller(self):
         """The driver that called the service that runs now"""
         address = self.machine.number(self.machine.stack)
-        return next((driver for driver in self.drivers if driver.holds(address)), self.running)
+        return next((driver for driver in self.drivers if driver.holds(address)), self.running[-1])
 
     def _is_main(self):
-        return self._caller() is self.main
+        return self._caller().is_main
+
+    def _in_main(self, address):
+        return any(driver.is_main and driver.holds(address) for driver in self.drivers)
 
     def _note_use(self, name):
         if self._is_main():
@@ -190,7 +258,7 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
     def _note_found(self, interface):
         """Watches the functions of another driver's protocol that the module got"""
         owner = interface.owner
-        if owner is self.main or not self._is_main():
+        if owner and owner.is_main or not self._is_main():
             return
         entry = (interface.guid, owner.name if owner else '')
         if entry not in self.found:
@@ -325,7 +393,7 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
     def _add(self, handle, guid, address, owner):
         interface = self.handles.add(handle, guid, address, owner)
         self.lines.append('%s installs %s' % (owner.name or 'the module' if owner else 'the emulator', guid))
-        if owner is self.main:
+        if owner and owner.is_main:
             self.installed.append(guid)
         self._announce(interface)
 
@@ -539,10 +607,66 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
 
     # Modules, and all else
 
-    def _exit(self, handle, status, _size, _text):
-        if handle != self.running.handle:
+    def _load_image(self, _policy, parent, path, source, size, result):
+        """Another module, or a copy of one. It counts as a part of the one that loads it"""
+        if parent not in self.handles or not result:
             return self._error(INVALID_PARAMETER)
-        return self.machine.stop('returned', status)
+        caller = self._caller()
+        file = self._file_at(path) if path and self.tree else None
+        data = self.machine.read(source, size) if source else file.module if file else None
+        if not data:
+            return self._error(NOT_FOUND)
+        try:
+            if loader.load(data).bits != self.machine.bits:
+                return self._error(UNSUPPORTED)
+            driver = self._load(caller.name, data, file or caller.file)
+        except loader.DamagedModule:
+            return self._error(UNSUPPORTED)
+        except NoMemory:
+            return self._error(OUT_OF_RESOURCES)
+        self.loaded[driver.handle] = driver
+        self._install_image(driver, parent)
+        self.machine.put(result, driver.handle)
+        return SUCCESS
+
+    def _file_at(self, path):
+        """The File that a device path leads to, or None"""
+        nodes = self._path_nodes(path)
+        if not nodes or nodes[-1][:2] != bytes([provided.MEDIA, provided.FILE_NODE]) or len(nodes[-1]) != 20:
+            return None
+        return self._file(str(uuid.UUID(bytes_le=nodes[-1][4:])).upper())
+
+    def _start_image(self, handle, size, text):
+        driver = self.loaded.get(handle)
+        if driver is None:
+            return self._error(INVALID_PARAMETER)
+        for pointer in (size, text):
+            if pointer:
+                self.machine.put(pointer, 0)
+        level, driver.before = self.level, (self.machine.depth, self.machine.kept())
+        self.running.append(driver)
+
+        def after(value):
+            self.running.pop()
+            self.level = level
+            if value & self._error(0):
+                self._unload_image(handle)
+            return self._run_due(lambda: value)
+        return self.machine.invoke(driver.entry, (handle, self.system), after)
+
+    def _unload_image(self, handle):
+        if self.loaded.pop(handle, None) is None:
+            return self._error(INVALID_PARAMETER)
+        self.handles.remove(self.handles.get(handle, provided.LOADED_IMAGE))
+        return SUCCESS
+
+    def _exit(self, handle, status, _size, _text):
+        driver = self.running[-1]
+        if handle != driver.handle:
+            return self._error(INVALID_PARAMETER)
+        if driver.before is None:
+            return self.machine.stop('returned', status)
+        return self.machine.leave(*driver.before, status)
 
     def _count_up(self, result):
         if not result:
@@ -555,6 +679,10 @@ class Dxe(events.Events, runtime.Runtime, tables.Tables, provided.Provided, phas
         if not data or not size or not result:
             return self._error(INVALID_PARAMETER)
         self.machine.put(result, zlib.crc32(self.machine.read(data, size)), 4)
+        return SUCCESS
+
+    def _stall(self, microseconds):
+        self.machine.pass_time(microseconds)
         return SUCCESS
 
     def _nothing_to_do(self, *_):
@@ -576,9 +704,10 @@ BOOT_SERVICES = (
     Service('RegisterProtocolNotify', 'nnn', Dxe._notify), Service('LocateHandle', '4nnnn', Dxe._locate_handle),
     Service('LocateDevicePath', 'nnn', Dxe._locate_device_path),
     Service('InstallConfigurationTable', 'nn', Dxe._install_table),
-    Service('LoadImage'), Service('StartImage'), Service('Exit', 'nnnn', Dxe._exit), Service('UnloadImage'),
+    Service('LoadImage', '1nnnnn', Dxe._load_image), Service('StartImage', 'nnn', Dxe._start_image),
+    Service('Exit', 'nnnn', Dxe._exit), Service('UnloadImage', 'n', Dxe._unload_image),
     Service('ExitBootServices'), Service('GetNextMonotonicCount', 'n', Dxe._count_up),
-    Service('Stall', 'n', Dxe._nothing_to_do), Service('SetWatchdogTimer', 'n', Dxe._nothing_to_do),
+    Service('Stall', 'n', Dxe._stall), Service('SetWatchdogTimer', 'n', Dxe._nothing_to_do),
     Service('ConnectController'), Service('DisconnectController'), Service('OpenProtocol', 'nnnnn4', Dxe._open),
     Service('CloseProtocol', 'nnnn', Dxe._close), Service('OpenProtocolInformation', 'nnnn', Dxe._opened),
     Service('ProtocolsPerHandle', 'nnn', Dxe._protocols_on),

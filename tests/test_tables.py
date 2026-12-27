@@ -130,14 +130,21 @@ static u8* hob(u8* at, u16 kind)
     return 0;''', self.MORE, image)
 
     def test_settings(self):
-        """The part for PEI goes to its driver for DXE, with the empty space that it asks for"""
-        head = uuid.UUID(SETTINGS).bytes_le + struct.pack('<2IQ', 7, 48, 0)
-        for more in (struct.pack('<2I', 48, 16), struct.pack('<2I', 16, 0)):
-            data = (head + more).ljust(48, b'\5')
-            file = images.file(ONE, images.PEIM, images.section(images.RAW_SECTION, data))
-            image = images.volume([images.file(TWO, images.DXE_DRIVER, images.section(images.RAW_SECTION, data)), file],
+        """The part for PEI goes to its driver for DXE, with the empty space that it asks for. That is at another place
+        in each version. If there are several, the platform's is the largest"""
+        def settings(version, more, size=48):
+            return (uuid.UUID(SETTINGS).bytes_le + struct.pack('<2I', version, size) + more).ljust(size, b'\5')
+
+        def holder(guid, kind, data):
+            return images.file(guid, kind, images.section(images.RAW_SECTION, data))
+        for number, data in enumerate((settings(4, struct.pack('<I', 16)), settings(5, struct.pack('<I', 16)),
+                                       settings(6, struct.pack('<QI', 0, 16)),
+                                       settings(7, struct.pack('<Q2I', 0, 48, 16)))):
+            image = images.volume([holder(TWO, images.DXE_DRIVER, data),
+                                   holder(THREE, images.PEIM, settings(7, b'', 44)), holder(ONE, images.PEIM, data)],
                                   0x2000)
-            self.check('''
+            with self.subTest(number=number):
+                self.check('''
     u8* one = hob(find(system, &HOBS), 4);
     CHECK(one && *(u16*)(one + 2) == 24 + 48 + 16 && same(one + 8, &SETTINGS, 16) && *(u32*)(one + 24) == 0x3C7D193C);
     CHECK(one[24 + 47] == 5 && one[24 + 48] == 0);
@@ -180,6 +187,7 @@ typedef struct {
     u64 base = 0, where = 0xFED40000;
     CHECK(dxe && dxe->header.signature == 0x565245535f455844 && dxe->get((size)self, &one) == 0 && one.kind == 2);
     CHECK(one.base <= (size)self && (size)self < one.base + one.bytes);
+    CHECK(*(volatile u32*)(size)0x80000000 == 0 && dxe->get(0x80000000, &one) == 0 && one.kind == 3);
     CHECK(dxe->get(0xFED00000, &one) == 0 && one.kind == 3 && dxe->get(0x123456789000, &one) == ERROR(NOT_FOUND));
     CHECK(dxe->map(&count, &all) == 0 && count > 3);
     for (size i = 0; i < count; i++)
@@ -242,6 +250,19 @@ static const Guid METRONOME = { 0x26BACCB2, 0x6F42, 0x11D4, { 0xBC, 0xE7, 0x00, 
                                                 'A46423E3-4617-49F1-B9FF-D1BFA9115839',
                                                 '26BACCB2-6F42-11D4-BCE7-0080C73C8881'])
 
+    def test_outside_of_smm(self):
+        """A driver for both phases learns by this protocol which one it is in"""
+        more = 'static const Guid SMM = ' \
+               '{ 0xF4CCBFB7, 0xF6E0, 0x47FD, { 0x9D, 0xD4, 0x10, 0xA8, 0xF1, 0x50, 0xC1, 0x91 } };'
+        for result in self.check('''
+    struct { size (*inside)(void*, u8*); size (*table)(void*, void**); } *it = 0;
+    u8 is_inside = 5;
+    void* table = 0;
+    CHECK(boot->locate(&SMM, 0, (void**)&it) == 0 && it->inside(it, &is_inside) == 0 && !is_inside);
+    CHECK(it->table(it, &table) == ERROR(UNSUPPORTED) && it->inside(it, 0) == ERROR(INVALID));
+    return 0;''', more):
+            self.assertEqual(result.stand_ins, [])
+
     def test_status_codes(self):
         more = 'static const Guid CODES = ' \
                '{ 0xD2B2B828, 0x0826, 0x48A7, { 0xB3, 0xDF, 0x98, 0x3C, 0, 0x60, 0x24, 0xF0 } };'
@@ -250,6 +271,73 @@ static const Guid METRONOME = { 0x26BACCB2, 0x6F42, 0x11D4, { 0xBC, 0xE7, 0x00, 
     CHECK(boot->locate(&CODES, 0, (void**)&it) == 0 && it->report(1, 0x03040002, 0, 0, 0) == 0);
     return 0;''', more):
             self.assertEqual((result.statuses, result.stand_ins), ([(1, 0x03040002)], []))
+
+
+class Hardware(drivers.Drivers):
+    """What nearly every machine has"""
+    def test_timers(self):
+        """Drivers wait for these in endless loops"""
+        read = '''
+static u32 in(u16 port) { u32 a; __asm__ volatile("inl %%dx, %%eax" : "=a"(a) : "d"(port)); return a; }
+static u8 one(u16 port) { u8 a; __asm__ volatile("inb %%dx, %%al" : "=a"(a) : "d"(port)); return a; }'''
+        for result in self.check('''
+    static const u16 ports[] = { 0x408, 0x508, 0x808, 0x1808 };
+    for (int i = 0; i < 4; i++)
+        for (u32 start = in(ports[i]); ((in(ports[i]) - start) & 0xFFFFFF) < 0x20000;)
+            ;
+    for (int i = 0; i < 6; i++)
+        while ((one(0x61) & 0x10) != (i & 1 ? 0x10 : 0))
+            ;
+    for (u32 start = *(volatile u32*)(size)0xFED000F0; *(volatile u32*)(size)0xFED000F0 - start < 0x20000;)
+        ;
+    return 0;''', read):
+            self.assertIn('timer at port 1808h', result.made_up)
+        for result in self.results('return in(0x408);', read, ports={0x408: 7}):
+            self.assertEqual((result.ending.value, result.made_up), (7, {}))
+
+    def test_timers_agree(self):
+        """Drivers measure one timer by another"""
+        read = '''
+static u32 in(u16 port) { u32 a; __asm__ volatile("inl %%dx, %%eax" : "=a"(a) : "d"(port)); return a; }
+static u32 ticks(void) { u32 a, d; __asm__ volatile("rdtsc" : "=a"(a), "=d"(d)); return a; }
+static int is_near(u32 value, u32 wanted) { return value > wanted - wanted / 20 && value < wanted + wanted / 20; }'''
+        self.check('''
+    volatile u32* timer = (volatile u32*)(size)0xFED00000;
+    CHECK(timer[1] == 69841279 && (timer[0] >> 16) != 0);
+    u32 one = ticks(), two = in(0x408), three = timer[0xF0 / 4];
+    boot->stall(100000);
+    CHECK(is_near(ticks() - one, 340000000));
+    CHECK(is_near(in(0x408) - two, 357954));
+    CHECK(is_near(timer[0xF0 / 4] - three, 1431818));
+    return 0;''', read)
+
+    def test_clock_of_the_processor(self):
+        """Drivers for AMD's processors divide by a part of this register"""
+        read = '''
+static u32 msr(u32 number)
+{
+    u32 low, high;
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(number));
+    return low + (high >> 31);
+}'''
+        for result in self.check('''
+    for (u32 i = 0; i < 8; i++) {
+        u32 it = msr(0xC0010064 + i);
+        CHECK((it >> 8 & 0x3F) && (it & 0xFF) / (it >> 8 & 0x3F) * 200 > 1000);
+    }
+    return 0;''', read):
+            self.assertIn('MSR C0010064h', result.made_up)
+        for result in self.results('return msr(0xC0010064);', read, msrs={0xC0010064: 0x1234}):
+            self.assertEqual((result.ending.value, result.made_up), (0x1234, {}))
+
+    def test_first_megabyte(self):
+        """The end of the flash is there too, and what is in front of it is empty"""
+        image = bytes(range(256)) * 0x400
+        self.check('''
+    CHECK(*(volatile u32*)(size)0xFFFFC == *(volatile u32*)(size)0xFFFFFFFC);
+    CHECK(*(volatile u32*)(size)0xE0004 == 0x07060504);
+    CHECK(*(volatile u32*)(size)0xC0000 == 0 && *(volatile u32*)(size)0xB8000 == 0);
+    return 0;''', image=image)
 
 
 class Volumes(drivers.Drivers):
@@ -266,7 +354,8 @@ struct Volume {
     u32 key_size;
     void* parent;
     void *info, *set_info;
-};'''
+};
+static __attribute__((noinline)) void leave(System* system, void* self) { system->boot->exit(self, 0x77, 0, 0); }'''
 
     def run_in_image(self, body, *files):
         """The driver is a file with a raw section of its own, and behind it is a packed volume with these files"""
@@ -278,8 +367,8 @@ struct Volume {
                 inner = images.section(images.VOLUME_SECTION, images.volume(files, 0x2000, name=FOUR))
                 image = images.volume([images.file(ONE, images.DXE_DRIVER, own),
                                        images.file(THREE, images.VOLUME, images.packed(inner))], 0x10000)
-                result = self.run_one(module, image)[1]
-                self.assertEqual(result.ending[:2], ('returned', 0), result.ending)
+                self.result = self.run_one(module, image)[1]
+                self.assertEqual(self.result.ending[:2], ('returned', 0), self.result.ending)
 
     def test_own_file(self):
         """A driver finds the volume it comes from by its image, and there its other sections"""
@@ -300,6 +389,36 @@ struct Volume {
     bytes = 2;
     CHECK(volume->section(volume, &ONE, 0x19, 0, (void**)&data, &bytes, &status) == 4 && bytes == 4 && small[1] == 'i');
     return 0;''')
+
+    def test_copy(self):
+        """Some drivers start a changed copy of themselves, and are over when that is"""
+        for source in ('0, 0', 'data, bytes'):
+            self.run_in_image('''
+    void *it = 0, *handle = 0, *copy = 0;
+    Image *image = 0, *other = 0;
+    Volume* volume = 0;
+    u8* data = 0;
+    size bytes = 0;
+    u32 status;
+    CHECK(boot->get(self, &IMAGE, (void**)&image) == 0);
+    if (boot->locate(&ONE, 0, &it) == 0) {
+        CHECK(it != self && image->parent == it && boot->raise_tpl(16) == 4);
+        CHECK(boot->install(&handle, &TWO, 0, self) == 0);
+        leave(system, self);
+    }
+    CHECK(boot->get(image->device, &VOLUME, (void**)&volume) == 0);
+    CHECK(volume->section(volume, (Guid*)(image->path + 4), 0x10, 0, (void**)&data, &bytes, &status) == 0);
+    CHECK(boot->install(&handle, &ONE, 0, self) == 0);
+    CHECK(boot->start((void*)5, 0, 0) == ERROR(INVALID));
+    CHECK(boot->load(0, self, image->path, %s, &copy) == 0 && copy && copy != self);
+    CHECK(boot->get(copy, &IMAGE, (void**)&other) == 0 && other->base != image->base && other->device == image->device);
+    CHECK(boot->start(copy, 0, 0) == 0x77 && boot->raise_tpl(4) == 4);
+    CHECK(boot->locate(&TWO, 0, &it) == 0 && it == copy && boot->unload(copy) == 0);
+    CHECK(boot->get(copy, &IMAGE, (void**)&other) == ERROR(INVALID) || !other);
+    CHECK(boot->load(0, self, 0, 0, 0, &copy) == ERROR(NOT_FOUND));
+    CHECK(boot->load(0, self, 0, "MZ", 2, &copy) == ERROR(UNSUPPORTED));
+    return 0;''' % source)
+            self.assertEqual(self.result.installed, [ONE, TWO])
 
     def test_files(self):
         self.run_in_image('''

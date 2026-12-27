@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import unittest
+import unittest.mock
+import uuid
+
+import drivers
+import images
+import trees
+from drivers import FOUR, ONE, THREE, TWO
+from uefiemulate import depex, machine, needed, tree
+
+FIVE, SIX, SEVEN = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (5, 6, 7))
+BEFORE, AFTER, PUSH, AND, OR, NOT, TRUE, FALSE, END, FIRST = (bytes([code]) for code in range(10))
+
+
+def push(guid, code=PUSH):
+    return code + uuid.UUID(guid).bytes_le
+
+
+class Expressions(unittest.TestCase):
+    def test_values(self):
+        for expression, value in ((push(ONE), True), (push(TWO), False), (push(ONE) + push(TWO) + AND, False),
+                                  (push(ONE) + push(TWO) + OR, True), (push(TWO) + NOT, True), (TRUE, True),
+                                  (FALSE, False), (push(ONE) + push(TWO) + NOT + AND, True), (FIRST + push(ONE), True),
+                                  (push(ONE, BEFORE), True), (push(TWO, AFTER), True)):
+            with self.subTest(expression=expression.hex()):
+                self.assertIs(depex.is_met(expression + END, {ONE}), value)
+                self.assertIs(depex.is_met(expression + END + b'\0\0', {ONE}), value)
+
+    def test_guids(self):
+        expression = push(TWO) + push(ONE) + AND + push(TWO) + OR + END
+        self.assertEqual((depex.guids(expression), depex.after(expression)), ([TWO, ONE], None))
+        self.assertEqual((depex.guids(push(ONE, AFTER) + END), depex.after(push(ONE, AFTER) + END)), ([], ONE))
+        self.assertEqual((depex.guids(push(ONE, BEFORE) + END), depex.after(push(ONE, BEFORE) + END)), ([], None))
+
+    def test_damaged(self):
+        for expression in (b'', push(ONE), push(ONE)[:9], AND + END, push(ONE) + AND + END, b'\x33' + END, END,
+                           push(ONE) + push(TWO) + END, NOT + END):
+            with self.subTest(expression=expression.hex()):
+                for function in (depex.guids, depex.after, lambda data: depex.is_met(data, {ONE})):
+                    with self.assertRaises(ValueError):
+                        function(expression)
+
+
+def file(guid, module, expression=None, kind=images.DXE_DRIVER, name=None):
+    parts = [images.section(images.DXE_DEPEX, expression + END)] if expression else []
+    parts += [images.section(images.PE32, module)] + ([images.name(name)] if name else [])
+    return images.file(guid, kind, images.sections(*parts))
+
+
+class Candidates(unittest.TestCase):
+    def test_order(self):
+        def names(number, *files):
+            found = tree.read(*trees.tree(images.volume(files, 0x10000))).files
+            return [one.guid for one in needed.candidates(found, ONE, {FOUR})][:number]
+        with_it = uuid.UUID(ONE).bytes_le
+        self.assertEqual(names(
+            9, file(ONE, b'MZ' + bytes(100)), file(TWO, b'MZ' + with_it + bytes(9), push(THREE)),
+            file(THREE, b'MZ' + with_it + bytes(9), push(FOUR)), file(FOUR, b'MZ' + with_it, push(ONE)),
+            file(FIVE, b'MZ' + with_it + bytes(7)), file(SIX, b'MZ' + with_it, kind=images.PEIM)), [FIVE, THREE, TWO])
+
+
+INSTALL = 'void* handle = 0; return boot->install(&handle, &%s, 0, 0);'
+LOCATE = 'void* it; return boot->locate(&%s, 0, &it);'
+
+
+class Needed(drivers.Drivers):
+    def image(self, bits, body, expression, *others, a_priori=()):
+        """The module, and an image with it as the first driver and others behind it: (GUID, body, expression). The
+        drivers a_priori are in the list of those that run before all others"""
+        module = drivers.build(body, bits=bits)
+        files = [file(guid, drivers.build(text, bits=bits), needs, name='Driver %d' % number)
+                 for number, (guid, text, needs) in enumerate(others)]
+        content = images.section(images.RAW_SECTION, b''.join(uuid.UUID(guid).bytes_le for guid in a_priori))
+        files += [images.file(needed.A_PRIORI, images.FREEFORM, content)] if a_priori else []
+        return module, images.volume([file(SEVEN, module, expression)] + files, 0x40000)
+
+    def run_with(self, body, expression, *others, a_priori=(), **options):
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                module, image = self.image(bits, body, expression, *others, a_priori=a_priori)
+                yield self.run_one(module, image, **options)[1]
+
+    def ran(self, result):
+        return [(one.guid, one.wanted_for, one.ending.kind) for one in result.drivers]
+
+    def test_one(self):
+        for result in self.run_with(LOCATE % 'ONE', push(ONE), (TWO, INSTALL % 'ONE', None),
+                                    (THREE, 'return 0;', None)):
+            self.assertEqual(result.ending[:2], ('returned', 0))
+            self.assertEqual(result.drivers, [needed.Driver(TWO, 'Driver 0', ONE, result.drivers[0].ending)])
+            self.assertEqual((result.unmet, result.found, result.installed), ([], [(ONE, TWO)], []))
+
+    def test_chain(self):
+        for result in self.run_with('return 0;', push(ONE) + push(FOUR) + AND, (FOUR, INSTALL % 'ONE', push(TWO)),
+                                    (FIVE, INSTALL % 'THREE', None), (SIX, INSTALL % 'TWO', push(THREE))):
+            self.assertEqual(self.ran(result),
+                             [(FIVE, THREE, 'returned'), (SIX, TWO, 'returned'), (FOUR, ONE, 'returned')])
+            self.assertEqual(result.unmet, [FOUR])
+
+    def test_wrong_candidate(self):
+        """One that only looks for the protocol comes first, as it is smaller"""
+        longer = 'static volatile int more[900] = { 1 }; more[1]++; ' + INSTALL % 'ONE'
+        for result in self.run_with('return 0;', push(ONE), (TWO, longer, None), (THREE, LOCATE % 'ONE', None)):
+            self.assertEqual(self.ran(result), [(THREE, ONE, 'returned'), (TWO, ONE, 'returned')])
+            self.assertEqual(result.missing, [])
+
+    def test_circle(self):
+        for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', push(TWO)),
+                                    (THREE, INSTALL % 'TWO', push(THREE)), (FOUR, INSTALL % 'THREE', push(TWO))):
+            self.assertEqual([one.guid for one in result.drivers], [FOUR, THREE, TWO])
+            self.assertEqual((result.ending[:2], result.unmet), (('returned', 0), []))
+
+    def test_fault(self):
+        for result in self.run_with('return 0;', push(ONE), (TWO, '*(volatile int*)8 = 1; ' + INSTALL % 'ONE', None)):
+            self.assertEqual(self.ran(result), [(TWO, ONE, 'fault')])
+            self.assertEqual((result.ending[:2], result.unmet), (('returned', 0), [ONE]))
+
+    def test_no_end(self):
+        """It is over soon, everything starts again without it, and the next one gets its turn"""
+        endless = 'volatile u32 a = 0; for (;;) { a++; if (a == 0xFFFFFFFF) break; } ' + INSTALL % 'ONE'
+        longer = 'static volatile int more[900] = { 1 }; more[1]++; ' + INSTALL % 'ONE'
+        for result in self.run_with('return 0;', push(ONE), (TWO, endless, None), (THREE, longer, None),
+                                    needed_seconds=0.2):
+            self.assertEqual(self.ran(result), [(TWO, ONE, 'limit'), (THREE, ONE, 'returned')])
+            self.assertEqual((result.ending[:2], result.unmet), (('returned', 0), []))
+
+    def test_unusable_driver(self):
+        """One for another processor, and a damaged one"""
+        for bits in self.BITS:
+            module = drivers.build('return 0;', bits=bits)
+            for other in (drivers.build(INSTALL % 'ONE', bits=96 - bits), module[:0x100]):
+                files = [images.file(guid, images.DXE_DRIVER, images.sections(*parts)) for guid, parts in (
+                    (SEVEN, [images.section(images.DXE_DEPEX, push(ONE) + END), images.section(images.PE32, module)]),
+                    (TWO, [images.section(images.PE32, other + uuid.UUID(ONE).bytes_le)]))]
+                result = self.run_one(module, images.volume(files, 0x10000))[1]
+                self.assertEqual((self.ran(result), result.unmet), ([(TWO, ONE, 'fault')], [ONE]))
+
+    def test_time_of_the_module(self):
+        """It gets as much as the drivers before it took, as they all have to run again if that isn't enough"""
+        wait = 'for (volatile u32 i = 0; i < %d; i++);'
+        first = 'u8 a; __asm__ volatile("inb $0x99, %%%%al" : "=a"(a)); (void)a; %s' % (wait % 30000000)
+        looks = []
+        with unittest.mock.patch.object(machine, 'FIRST_TRY', 0.02):
+            for result in self.run_with(wait % 6000000 + 'return 0;', push(ONE),
+                                        (TWO, first + INSTALL % 'ONE', None), ports={0x99: looks.append}):
+                self.assertEqual((result.ending.kind, len(looks)), ('returned', 1))
+                looks.clear()
+
+    def test_most_candidates(self):
+        others = [(guid, LOCATE % 'ONE', None) for guid in (TWO, THREE, FOUR)]
+        for result in self.run_with('return 0;', push(ONE), *others, most_candidates=2):
+            self.assertEqual([one.ending.kind for one in result.drivers], ['returned', 'returned', 'limit'])
+
+    def test_alone(self):
+        for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', None), alone=True):
+            self.assertEqual((result.drivers, result.unmet, result.ending.kind), ([], [ONE], 'returned'))
+
+    def test_first(self):
+        """Also with what it depends on itself, and only once"""
+        for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', push(TWO)),
+                                    (THREE, INSTALL % 'TWO', None), first=[TWO]):
+            self.assertEqual(self.ran(result), [(THREE, TWO, 'returned'), (TWO, '', 'returned')])
+        with self.assertRaises(ValueError):
+            self.run_one(*self.image(64, 'return 0;', None), first=[FOUR])
+
+    def test_after(self):
+        for result in self.run_with('return 0;', push(TWO, AFTER), (TWO, INSTALL % 'ONE', None)):
+            self.assertEqual(self.ran(result), [(TWO, '', 'returned')])
+
+    def test_a_priori(self):
+        """Such a driver is the first to be tried, whatever it depends on, even if that is what it installs itself"""
+        for result in self.run_with('return 0;', push(ONE), (TWO, LOCATE % 'ONE', None),
+                                    (THREE, INSTALL % 'ONE', push(ONE)), a_priori=[THREE]):
+            self.assertEqual(self.ran(result), [(THREE, ONE, 'returned')])
+        for result in self.run_with(INSTALL % 'ONE', push(ONE), (TWO, LOCATE % 'ONE', None), a_priori=[SEVEN]):
+            self.assertEqual((result.drivers, result.unmet), ([], []))
+
+    def test_order_a_priori(self):
+        """What such a driver depends on comes from those in front of it in the list only"""
+        for result in self.run_with('return 0;', push(ONE) + push(TWO) + AND, (THREE, INSTALL % 'ONE', push(TWO)),
+                                    (FOUR, INSTALL % 'TWO', push(TWO)), a_priori=[FOUR, THREE]):
+            self.assertEqual(self.ran(result), [(FOUR, TWO, 'returned'), (THREE, ONE, 'returned')])
+        for result in self.run_with('return 0;', push(ONE), (THREE, INSTALL % 'ONE', push(TWO)),
+                                    (FOUR, INSTALL % 'TWO', push(TWO)), a_priori=[THREE, FOUR]):
+            self.assertEqual(self.ran(result), [(THREE, ONE, 'returned')])
+
+    def test_driver_for_two_phases(self):
+        """It has an expression for each one, and this is the one for DXE"""
+        for bits in self.BITS:
+            module = drivers.build('return 0;', bits=bits)
+            parts = [images.section(0x1C, push(ONE) + END), images.section(images.DXE_DEPEX, push(TWO) + END),
+                     images.section(images.PE32, module)]
+            image = images.volume([images.file(SEVEN, 0x0C, images.sections(*parts))], 0x10000)
+            self.assertEqual(self.run_one(module, image)[1].unmet, [TWO])
+
+    def test_what_is_there(self):
+        """The protocols of the emulator need no driver, and neither do those the user wants a stand-in for"""
+        security = 'A46423E3-4617-49F1-B9FF-D1BFA9115839'
+        for result in self.run_with('return 0;', push(security) + push(ONE) + AND, (TWO, INSTALL % 'ONE', None),
+                                    stand_ins={ONE: 0}):
+            self.assertEqual((result.drivers, result.unmet), ([], []))
+
+    def test_damaged_expression(self):
+        for result in self.run_with('return 0;', b'\x44'):
+            self.assertEqual(result.ending[:2], ('returned', 0))
+            self.assertIn('expression', ' '.join(self.log))
+
+
+if __name__ == '__main__':
+    unittest.main()
