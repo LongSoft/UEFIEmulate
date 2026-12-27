@@ -22,6 +22,9 @@ def flash(*files, size=0x10000, name=None):
 
 
 class Interface(unittest.TestCase):
+    def test_boot_mode_is_the_first_option(self):
+        self.assertEqual((pei.Options(0x11).boot_mode, pei.Options().boot_mode), (0x11, 0))
+
     def test_names_that_others_use(self):
         """A program that looks into the flash or sets the options needs only this module"""
         self.assertEqual(pei.Flash(flash()).base, FOUR_GB - 0x12000)

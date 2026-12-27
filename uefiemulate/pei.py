@@ -42,6 +42,10 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 class Options(phase.Options):
     boot_mode: int = 0
 
+    def __init__(self, boot_mode=0, **options):  # The boot mode comes first, so Options(0x11) sets it
+        super().__init__(**options)
+        self.boot_mode = boot_mode
+
 
 class Pei(phase.Phase):
     INTERFACE = 'PPI'
