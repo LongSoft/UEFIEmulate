@@ -701,7 +701,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _unload_image(self, handle):
         if self.loaded.pop(handle, None) is None:
             return self._error(INVALID_PARAMETER)
-        self.handles.remove(self.handles.get(handle, provided.LOADED_IMAGE))
+        interface = self.handles.get(handle, provided.LOADED_IMAGE)  # A module may have uninstalled it already
+        if interface is not None:
+            self.handles.remove(interface)
         return SUCCESS
 
     def _exit(self, handle, status, _size, _text):

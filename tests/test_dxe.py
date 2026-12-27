@@ -237,6 +237,19 @@ class Modules(drivers.Drivers):
     CHECK(image->base[0] == 'M' && image->base[1] == 'Z' && image->code_kind == 3 && image->data_kind == 4);
     return 0;''')
 
+    def test_unload_after_the_image_lost_its_protocol(self):
+        """A module can take the LoadedImage protocol off the handle of an image, and that image still unloads once"""
+        self.check('''
+    void* handle = 0;
+    Image* image = 0, *loaded = 0;
+    CHECK(boot->get(self, &IMAGE, (void**)&image) == 0);
+    CHECK(boot->load(0, self, 0, image->base, image->bytes, &handle) == 0);
+    CHECK(boot->get(handle, &IMAGE, (void**)&loaded) == 0 && loaded != image);
+    CHECK(boot->uninstall(handle, &IMAGE, loaded) == 0);
+    CHECK(boot->unload(handle) == 0);
+    CHECK(boot->unload(handle) == ERROR(INVALID));
+    return 0;''')
+
     def test_tables(self):
         """Their headers are as the specification says"""
         self.check('''
