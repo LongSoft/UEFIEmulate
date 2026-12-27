@@ -30,7 +30,8 @@ MOST_NODES = 1000  # In a device path
 # one that ran. installed are the GUIDs of its protocols, and found has the (GUID, provider) of those that it got, where
 # the provider is the GUID of a driver or '' for the emulator. calls says how often it called each function of another
 # driver, as {(GUID, number): times}. missing are the GUIDs that it looked for in vain, unmet those that it depends on
-# and nobody has, and waits_for the names of events that never came. drivers are those that ran before it
+# and nobody has (None if no tree says what it depends on), and waits_for the names of events that never came.
+# drivers are those that ran before it
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
                                           'made_up_before stand_ins_before')
@@ -122,7 +123,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             self._run_file(file, '', self._phase_of(file))
         if not self.options.alone:
             self._meet(self.main.file, self.PHASE)
-        self.unmet = self._unmet(self.main.file)
+        self.unmet = self._unmet(self.main.file) if self.main.file is not None else None  # None: nothing is known
         # A second try would need this time again
         self.machine.seconds = max(self.machine.seconds, min(time.monotonic() - started, self.options.seconds))
         ending = self._run(self.main)

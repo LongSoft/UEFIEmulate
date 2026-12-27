@@ -111,7 +111,8 @@ among the other drivers of the image:
 4. A protocol that nobody installs is in the output as "Depends on", and the module runs all the same.
 
 Many of them fail without their hardware. What they did until then stays, and the output says how each one ended. An
-empty list of "Depends on" means that all protocols were there, not that they work as on a board.
+empty list of "Depends on" means that all protocols were there, not that they work as on a board. Without a tree of the
+image, the output says "Depends on: unknown" instead.
 
 ## What the result means
 
@@ -178,7 +179,8 @@ runner.close()
 ```
 
 `image` and `module` are bytes. `call()` calls a function of a protocol that the driver installed, by its number in the
-interface. `close()` frees the memory of the emulated machine, which is a lot.
+interface. A protocol that an SMM driver installed inside SMM is not found by it, and `call()` raises `ValueError` for
+it. `close()` frees the memory of the emulated machine, which is a lot.
 
 For an SMM driver, `runner.smi(which, buffer=b'', registers=None)` calls its SMI handlers after `run()`, as `--smi` does.
 It returns `Smi(ending, buffer, outside)`, where `outside` is a list of `Access(kind, address, size, place, times)`:

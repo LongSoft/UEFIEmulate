@@ -342,6 +342,25 @@ class Command(unittest.TestCase):
         self.assertIn('--uefiextract', errors)
         self.assertIn('--alone', errors)
 
+    def test_tree_of_a_file_module(self):
+        """The tree of the image is read for a file module, also with --alone, and tells what the module needs"""
+        module = drivers.build('return 7;')
+        depex = images.section(images.DXE_DEPEX, b'\2' + uuid.UUID(TWO).bytes_le + b'\x08')
+        image = images.volume([images.file(ONE, images.DXE_DRIVER,
+                                           images.sections(depex, images.section(images.PE32, module)))], 0x10000)
+        content, data = trees.tree(image)
+        arguments = [self.file('module.efi', module), '--tree', self.file('tree.utef', content),
+                     '--tree-data', self.file('tree.data', data)]
+        code, out, errors = self.run_it(*arguments, '--alone', kind='dxe')
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('Depends on: protocol %s, which nobody installs' % str(uuid.UUID(TWO)).upper(), out)
+
+    def test_dependencies_unknown_without_a_tree(self):
+        path = self.file('module.efi', drivers.build('return 7;'))
+        for arguments in ([], ['--alone']):
+            with self.subTest(arguments=arguments):
+                self.assertIn('Depends on: unknown', self.run_it(path, *arguments, kind='dxe')[1])
+
     def test_variables(self):
         body = 'u8 data[4]; size bytes = 4; u32 marks = 0; static const u16 name[] = { 65, 58, 66, 0 };' \
                'size status = system->runtime->variable(name, &ONE, &marks, &bytes, data);' \

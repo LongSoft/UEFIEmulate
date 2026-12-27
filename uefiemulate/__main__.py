@@ -218,9 +218,9 @@ def named(a):
     is_guid, has_image = GUID.fullmatch(a.module), a.image or a.tree
     if not has_image and (is_guid or a.kind != 'pei' and a.first):
         raise Unusable('a module can only be named by its GUID with --image')
-    if not is_guid and not (has_image and needs_drivers(a)):
+    if not is_guid and not a.tree and not (a.image and needs_drivers(a)):
         return Found(read(a.module), image, {}, [])
-    if not is_guid:
+    if not is_guid:  # The tree is read even when the drivers are left out, as it says what the module needs
         module, files = read(a.module), tree_of(image, a)
         show(files.problems, a.log)
         return Found(module, image or image_of(files, a), {}, files.problems, files)
@@ -299,6 +299,9 @@ def run(arguments):
 
 
 def main(arguments=None):
+    for stream in (sys.stdout, sys.stderr):  # A name that the terminal's encoding can't show is written out
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(errors='backslashreplace')
     try:
         return run(arguments)
     except Unusable as error:
