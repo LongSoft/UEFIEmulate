@@ -262,6 +262,21 @@ class Modules(drivers.Drivers):
     CHECK(boot->unload(handle) == ERROR(INVALID));
     return 0;''')
 
+    def test_image_starts_one_time(self):
+        """An image may only be started one time: a second StartImage is an invalid parameter, and its entry does not run"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                small = drivers.build('return 0;', '', bits)  # Its file bytes, as LoadImage takes them
+                more = 'static const u8 FILE[] = { %s };' % ', '.join(str(byte) for byte in small)
+                body = '''
+    void* copy = 0;
+    CHECK(boot->load(0, self, 0, (void*)FILE, sizeof(FILE), &copy) == 0);
+    CHECK(boot->start(copy, 0, 0) == 0);
+    CHECK(boot->start(copy, 0, 0) == ERROR(INVALID));
+    return 0;'''
+                runner, result = self.run_one(drivers.build(body, more, bits))
+                self.assertEqual(result.ending[:2], ('returned', 0), 'line %d' % (result.ending.value - drivers.FAILED))
+
     def test_tables(self):
         """Their headers are as the specification says"""
         self.check('''

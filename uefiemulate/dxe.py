@@ -696,7 +696,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
 
     def _start_image(self, handle, size, text):
         driver = self.loaded.get(handle)
-        if driver is None:
+        if driver is None or driver.before is not None:  # An image starts one time only, and then it has `before`
             return self._error(INVALID_PARAMETER)
         for pointer in (size, text):
             if pointer:
