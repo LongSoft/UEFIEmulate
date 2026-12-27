@@ -484,7 +484,7 @@ class Smm(dxe.Dxe):
         if self._is_service(address):
             return
         inside = self._is_smram(address)
-        if self._was_inside and not inside and not self._is_stack(address):
+        if self._was_inside and not inside:
             self._note('run', address, 0, BUFFER if self._from_buffer(address) else self._here)
         self._was_inside, self._here = inside, address
 

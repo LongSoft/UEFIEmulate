@@ -719,6 +719,23 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.ending[:2], ('returned', 0x55))
                 self.assertTrue(any('1234' in name for name in smi.made_up), smi.made_up)
 
+    def test_code_that_the_handler_runs_on_its_stack_is_listed(self):
+        """The stack lies outside of SMRAM, so code that runs from it is a call of code outside of SMRAM"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) {
+    volatile unsigned char code[1] = { 0xC3 };
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    ((void (*)(void))code)();
+    return 0x55;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42)
+                self.assertEqual(smi.ending[:2], ('returned', 0x55))
+                runs = [access.address for access in smi.outside if access.kind == 'run']
+                self.assertTrue(any(0x100000 <= address < 0x200000 for address in runs), smi.outside)
+
     def test_buffer_as_the_address_in_a_register(self):
         more = '''
 static Smm* table;
