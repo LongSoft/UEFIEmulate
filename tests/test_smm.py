@@ -390,3 +390,230 @@ class Needed(Runs):
                              [(FIVE, THREE, ('returned', 0)), (FIVE, TWO, ('returned', 0))])
             self.assertFalse(result.unmet)
 
+
+GUID_HANDLER = '''
+    void* handle = 0;
+    table = smm;
+    CHECK(smm->handler(on_smi, &ONE, &handle) == 0);
+    return 0;'''
+NUMBER_HANDLER = '''
+    Source* it = 0;
+    size number = 0x42;
+    void* handle = 0;
+    table = smm;
+    CHECK(smm->locate(&SOFTWARE, 0, (void**)&it) == 0 && it->add(it, on_smi, &number, &handle) == 0);
+    return 0;'''
+
+
+class Calls(Runs):
+    """Calling the handlers of SMIs: a buffer from outside, what the handlers do outside of SMRAM, and the registers"""
+    def start(self, body, more, bits):
+        runner, result = self.run_one(build(body, more, bits))
+        self.assertEqual(result.ending[:2], ('returned', 0))
+        return runner
+
+    def test_changes_the_buffer(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    volatile u8* data = buffer;
+    for (size i = 0; i < *bytes; i++)
+        data[i] ^= 0xFF;
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00\x01\x02')
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual(smi.buffer, b'\xff\xfe\xfd')
+                self.assertEqual({one.place for one in smi.outside}, {'buffer'})
+                self.assertIn('write', {one.kind for one in smi.outside})
+
+    def test_follows_a_pointer_in_the_buffer(self):
+        """The pointer came from outside, and so does what it points to"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u32* target = *(u32**)buffer;
+    return *target;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, more, bits)
+                runner.machine.put(0x8000000, 0x1234, 4)
+                smi = runner.smi(ONE, (0x8000000).to_bytes(bits // 8, 'little'))
+                self.assertEqual(smi.ending[:2], ('returned', 0x1234))
+                self.assertIn(smm.Access('read', 0x8000000, 4, 'buffer', 1), smi.outside)
+
+    def test_calls_code_outside_of_smram(self):
+        """The code is in the buffer, which is outside, so the call is listed with the buffer as its place"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    size (*code)(void) = (size (*)(void))buffer;
+    code();
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\xc3')
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual([(one.kind, one.place) for one in smi.outside], [('run', 'buffer')])
+
+    def test_writes_smram_through_a_pointer(self):
+        """Dedicated RAM is not listed for itself, but a write through a pointer that came from outside is"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u32* target = *(u32**)buffer;
+    *target = 0x5A5A;
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, more, bits)
+                smi = runner.smi(ONE, (0x20F00000).to_bytes(bits // 8, 'little'))
+                self.assertEqual(runner.machine.number(0x20F00000, 4), 0x5A5A)
+                self.assertIn(smm.Access('write', 0x20F00000, 4, 'buffer', 1), smi.outside)
+
+    def test_access_outside_that_comes_from_the_handler(self):
+        """Without a pointer from the buffer, an access outside of SMRAM is listed with the place of its instruction"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    *(volatile u32*)0x8000000 = 1;
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE)
+                self.assertEqual([(one.kind, one.address, one.size) for one in smi.outside], [('write', 0x8000000, 4)])
+                self.assertIsInstance(smi.outside[0].place, int)
+
+    def test_empty_buffer(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    return buffer == 0 && *bytes == 0 ? 0 : ERROR(1);
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE)
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual(smi.buffer, b'')
+                self.assertEqual({one.place for one in smi.outside}, {'buffer'})
+
+    def test_registers_from_the_saved_state(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    static const Guid PROCESSOR = { 0xEB346B97, 0x975F, 0x4A9F, { 0x8B, 0x22, 0xF8, 0xE9, 0x2B, 0xB3, 0xD5, 0x69 } };
+    struct State { size (*read)(struct State*, size width, u32 which, size processor, void* value); } *state = 0;
+    u64 value = 0;
+    if (table->locate(&PROCESSOR, 0, (void**)&state) || state->read(state, 8, 39, 0, &value))
+        return ERROR(1);
+    return (size)value;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42, registers={'RBX': 0x1234})
+                self.assertEqual(smi.ending[:2], ('returned', 0x1234))
+
+    def test_buffer_as_the_address_in_a_register(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    static const Guid PROCESSOR = { 0xEB346B97, 0x975F, 0x4A9F, { 0x8B, 0x22, 0xF8, 0xE9, 0x2B, 0xB3, 0xD5, 0x69 } };
+    struct State { size (*read)(struct State*, size width, u32 which, size processor, void* value); } *state = 0;
+    u64 address = 0;
+    if (table->locate(&PROCESSOR, 0, (void**)&state) || state->read(state, 8, 39, 0, &address))
+        return ERROR(1);
+    return *(u32*)(size)address;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42, (0x55).to_bytes(4, 'little'),
+                                                                 {'RBX': smm.BUFFER})
+                self.assertEqual(smi.ending[:2], ('returned', 0x55))
+                self.assertIn('buffer', {one.place for one in smi.outside if one.kind == 'read'})
+
+    def test_number_is_in_port_b2h(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u8 value = 0;
+    table->ports.read(&table->ports, 1, 0xB2, 1, &value);
+    return value;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(NUMBER_HANDLER, more, bits)
+                self.assertEqual(runner.smi(0x42).ending[:2], ('returned', 0x42))
+                self.assertNotIn(smm.SMI_PORT, runner.machine.ports)
+
+    def test_context_has_the_number(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    return *(const size*)context;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                self.assertEqual(self.start(NUMBER_HANDLER, more, bits).smi(0x42).ending[:2], ('returned', 0x42))
+
+    def test_number_nobody_registered(self):
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(NUMBER_HANDLER, more, bits)
+                with self.assertRaisesRegex(ValueError, '43h.*42h'):
+                    runner.smi(0x43)
+
+    def test_guid_nobody_registered(self):
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        runner = self.start(GUID_HANDLER, more, 64)
+        with self.assertRaisesRegex(ValueError, 'no handler'):
+            runner.smi(TWO)
+
+    def test_handler_that_never_reads_the_buffer(self):
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'secret')
+                self.assertEqual((smi.ending[:2], smi.buffer, smi.outside), (('returned', 0), b'secret', []))
+
+    def test_repeats_are_counted(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    volatile u8* data = buffer;
+    for (u8 i = 0; i < 4; i++)
+        data[0] = i;
+    return 0;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00\x00')
+                self.assertEqual([(one.kind, one.place, one.times) for one in smi.outside], [('write', 'buffer', 4)])
+
+    def test_listening_stops_after_the_call(self):
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        runner = self.start(GUID_HANDLER, more, 64)
+        runner.smi(ONE, b'a')
+        self.assertIsNone(runner._listening)
+

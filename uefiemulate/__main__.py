@@ -84,6 +84,19 @@ def hob(text):
     return found.group(1).upper(), bytes.fromhex(found.group(2))
 
 
+def which_handler(text):
+    """The GUID of handlers, or the number of a software SMI"""
+    return guid(text) if GUID.fullmatch(text) else number(text)
+
+
+def register_setting(text):
+    """(NAME, value) of a register that the processor saved, where the value is a number or the buffer"""
+    name, sign, value = text.partition('=')
+    if not sign or name.upper() not in smm.REGISTER_NUMBERS:
+        raise argparse.ArgumentTypeError('%r is not of the form NAME=VALUE, with a register such as RBX' % text)
+    return name.upper(), (smm.BUFFER if value.lower() == smm.BUFFER else number(value))
+
+
 def seconds(text):
     try:
         value = float(text)
@@ -101,10 +114,24 @@ def parser():
     add_options(one, 'PPI')
     one.add_argument('--boot-mode', type=number, default=0, metavar='N')
     for kind, name, more in (('dxe', 'DXE driver', ''), ('smm', 'SMM driver', '''
-The handlers that it registers are listed, and none of them is called.''')):
-        add_driver_options(kinds.add_parser(kind, help='run a %s' % name, epilog=EPILOG, description=DESCRIPTION % (
-            name + ', and before it those of the image that it depends on,') + more))
+The handlers that it registers are listed. None of them is called unless --smi asks for one.''')):
+        one = kinds.add_parser(kind, help='run a %s' % name, epilog=EPILOG, description=DESCRIPTION % (
+            name + ', and before it those of the image that it depends on,') + more)
+        add_driver_options(one)
+        if kind == 'smm':
+            add_call_options(one)
     return top
+
+
+def add_call_options(one):
+    """What calls the handlers that an SMM driver registered, once it ran"""
+    one.add_argument('--smi', type=which_handler, metavar='NUMBER|GUID', help='call the handlers of this software SMI, '
+                     'by its number, or the handlers of this GUID, after the module ran')
+    one.add_argument('--buffer', metavar='FILE', help='the buffer that the handlers get, from this file, which lies '
+                     'outside of SMRAM')
+    one.add_argument('--register', type=register_setting, action='append', default=[], metavar='NAME=VALUE',
+                     help='a register that the processor saved, such as RBX; the value buffer is the address of the '
+                     'buffer')
 
 
 def add_driver_options(one):
@@ -237,6 +264,12 @@ def runner_of(a, found, log):
 
 def run(arguments):
     a = parser().parse_args(arguments)
+    smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
+    if smi is None and (buffer_file or registers):
+        raise Unusable('--buffer and --register go with --smi, which calls the handlers')
+    if smi is not None and a.utef:
+        raise Unusable('--utef has no place yet for the calls of handlers: leave out --utef, or leave out --smi')
+    buffer = read(buffer_file) if buffer_file else b''
     try:
         found = named(a)
     except tree.NoTree as error:
@@ -247,16 +280,21 @@ def run(arguments):
         raise Unusable(error) from None
     try:
         result = runner.run(found.module)
+        called = runner.smi(smi, buffer, dict(registers)) if smi is not None else None
     except ValueError as error:
         raise Unusable('%s: %s' % (a.module, error)) from None
     finally:
         runner.close()
     code = report.exit_code(result)
+    if called is not None and report.smi_code(called, result.bits) != report.RETURNED:
+        code = report.ENDED_OTHERWISE
     if a.utef:
         described = report.described(found.image) if found.image else None
         sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))
     else:
         print(report.as_text(result))
+        if called is not None:
+            print('\n'.join(report.smi_lines(called, smi, result.bits, bool(buffer))))
     return code
 
 

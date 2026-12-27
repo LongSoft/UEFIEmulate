@@ -383,6 +383,20 @@ class Machine:
         elif callable(values[number]):
             values[number](value)
 
+    def listen(self, on_step, on_access):
+        """Until the function that this returns is called, on_step(address) is told of each instruction that runs, and
+        on_access(kind, address, size) of each read and write that the code makes"""
+        hooks = [self.uc.hook_add(unicorn.UC_HOOK_CODE, lambda _uc, address, *_: on_step(address)),
+                 self.uc.hook_add(unicorn.UC_HOOK_MEM_READ,
+                                  lambda _uc, _access, address, size, *_: on_access('read', address, size)),
+                 self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE,
+                                  lambda _uc, _access, address, size, *_: on_access('write', address, size))]
+
+        def stop():
+            for hook in hooks:
+                self.uc.hook_del(hook)
+        return stop
+
     def make_up(self, name):
         """Notes that a module used something that nobody described"""
         if name not in self.made_up and len(self.made_up) >= MOST_NAMES:

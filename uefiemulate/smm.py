@@ -6,8 +6,8 @@ import contextlib
 import struct
 import uuid
 
-from uefiemulate import dxe, events, handles, needed, provided, runtime
-from uefiemulate.machine import PAGE
+from uefiemulate import dxe, events, handles, needed, provided, runtime, statuses
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE
 from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED,
                                Service)
 from uefiemulate.tables import HOB_LIST, HOBS_SIZE, REVISION, TABLE_HEADER
@@ -44,6 +44,17 @@ REGISTER_NAMES = {4: 'GDTBASE', 5: 'IDTBASE', 6: 'LDTBASE', 7: 'GDTLIMIT', 8: 'I
                   **dict(enumerate('RAX RBX RCX RDX RSP RBP RSI RDI RIP'.split(), 38)), 51: 'RFLAGS', 52: 'CR0',
                   53: 'CR3', 54: 'CR4'}
 IS_64_BIT, PROCESSOR_ID = 513, 514  # Registers that no processor has
+REGISTER_NUMBERS = {name: number for number, name in REGISTER_NAMES.items()}
+SMI_PORT = 0xB2  # Where a handler of a software SMI finds its number
+BUFFER = 'buffer'  # As the value of a register that the processor saved: the address of the buffer
+MOST_TAKEN = 64  # Values that a handler read from the buffer, and that may be pointers
+
+# What a handler did outside of SMRAM: kind is 'read', 'write' or 'run' (a call of code), at address, with the size of
+# the access (0 for a call). place is the address of the instruction that did it, or BUFFER if the access is to the
+# buffer or through a pointer that came from it. times is how often the same access was made
+Access = collections.namedtuple('Access', 'kind address size place times')
+# How the handler ended, what the buffer holds after the call, and the Accesses
+Smi = collections.namedtuple('Smi', 'ending buffer outside')
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -76,6 +87,7 @@ class Smm(dxe.Dxe):
         self.is_inside, self.is_locked = False, False
         self.handlers = {}  # {handle: Handler}
         self.saved = {}  # {number of a register that the processor saved: value}
+        self._listening = None  # What stops the listening to a handler, while one is called
         self.intervals, self.next_port = 0, FREE_PORTS
         result = super()._run_all(data, seconds)
         return Result(*result, [one for one in self.handlers.values() if self._in_main(one.function)])
@@ -355,6 +367,126 @@ class Smm(dxe.Dxe):
 
     def _report_inside(self, _this, *about):
         return self._report(*about)
+
+    # Calling handlers from outside, as an SMI does
+
+    def smi(self, which, buffer=b'', registers=None):
+        """Calls the handlers of an SMI, after the module ran. `which` is the GUID of handlers, or the number of a
+        software SMI, which port B2h shows to its handler. The buffer is in memory outside of SMRAM. `registers` are
+        those that the processor saved, by name, and BUFFER as the value of one of them is the address of the buffer.
+        The handlers are called in the order they were registered, until one returns success or an error.
+        ValueError if none is registered for `which`. Returns Smi"""
+        is_number = isinstance(which, int)
+        found = self._handlers_for(which)
+        if not found:
+            raise ValueError(self._nothing_for(which, is_number))
+        size = self.machine.registers.size
+        base = self.machine.allocate(size + len(buffer))  # The size of the buffer, and then the buffer
+        self.machine.put(base, len(buffer))
+        data = base + size if buffer else 0
+        if buffer:
+            self.machine.write(data, buffer)
+        saved = {}
+        for name, value in (registers or {}).items():
+            if name.upper() not in REGISTER_NUMBERS:
+                raise ValueError('%r is no register' % name)
+            saved[REGISTER_NUMBERS[name.upper()]] = data if value == BUFFER else value
+        previous, port = self.saved, self.machine.ports.get(SMI_PORT)
+        self.saved = {**previous, **saved}
+        if is_number:
+            self.machine.ports[SMI_PORT] = which
+        self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
+        self._span = base, base + size + len(buffer)
+        self._listening = self.machine.listen(self._on_step, self._on_access)
+        try:
+            with self._in_smm():
+                ending = self._call_handlers(found, is_number, data, base)
+        finally:
+            self._listening()
+            self._listening = None
+            self.saved = previous
+            if is_number:
+                if port is None:
+                    self.machine.ports.pop(SMI_PORT, None)
+                else:
+                    self.machine.ports[SMI_PORT] = port
+        outside = [Access(*key, times) for key, times in self._seen.items()]
+        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside)
+
+    def _handlers_for(self, which):
+        """(handle, Handler) of the handlers for a software SMI with this number, or for this GUID"""
+        if isinstance(which, int):
+            kind, name = 'software', which
+        else:
+            kind, name = BY_GUID, str(uuid.UUID(which)).upper()
+        return [(handle, one) for handle, one in self.handlers.items() if (one.kind, one.name) == (kind, name)]
+
+    def _nothing_for(self, which, is_number):
+        if is_number:
+            listed = ['%Xh' % one.name for one in self.handlers.values() if one.kind == 'software']
+            text, kinds = 'software SMI %Xh' % which, 'software SMIs'
+        else:
+            listed = [one.name for one in self.handlers.values() if one.kind == BY_GUID]
+            text, kinds = 'GUID %s' % which, 'GUIDs'
+        return 'no handler for %s; %s with handlers: %s' % (text, kinds, ', '.join(listed) or 'none')
+
+    def _call_handlers(self, found, is_number, data, base):
+        """Calls them in turn. A number gets the context that was registered, and a GUID the buffer and its size"""
+        ending = None
+        for handle, one in found:
+            if is_number:
+                arguments = (handle, self._put_new(one.context), 0, 0)
+            else:
+                arguments = (handle, 0, data, base)
+            ending = self.machine.call(one.function, *arguments)
+            if ending.kind != 'returned':
+                break
+            if ending.value == SUCCESS or statuses.is_error(ending.value, self.machine.bits):
+                break
+        return ending
+
+    def _on_step(self, address):
+        """Each call of code outside of SMRAM is listed, from the instruction that made it. The functions of the
+        emulator are not code of a handler"""
+        if self._is_service(address):
+            return
+        inside = self._is_smram(address)
+        if self._was_inside and not inside and not self._is_stack(address):
+            self._note('run', address, 0, BUFFER if self._from_buffer(address) else self._here)
+        self._was_inside, self._here = inside, address
+
+    def _on_access(self, kind, address, size):
+        if self._is_stack(address) or self._is_service(address):
+            return
+        if self._from_buffer(address):
+            start, end = self._span
+            if kind == 'read' and size == self.machine.registers.size and start <= address < end:
+                value = self.machine.number(address)
+                if value >= PAGE and len(self._taken) < MOST_TAKEN:
+                    self._taken.append(value)
+            self._note(kind, address, size, BUFFER)
+        elif not self._is_smram(address):
+            self._note(kind, address, size, self._here)
+
+    def _note(self, kind, address, size, place):
+        self._seen[(kind, address, size, place)] += 1
+
+    def _from_buffer(self, address):
+        """Whether the address is in the buffer, or near a value that a handler read from it"""
+        start, end = self._span
+        return start <= address < end or any(value <= address < value + PAGE for value in self._taken)
+
+    @staticmethod
+    def _is_smram(address):
+        return SMRAM <= address < SMRAM + SMRAM_SIZE
+
+    @staticmethod
+    def _is_stack(address):
+        return STACK <= address < STACK + STACK_SIZE
+
+    @staticmethod
+    def _is_service(address):
+        return FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE
 
 
 def _inner(name, kinds, work):

@@ -3,7 +3,7 @@
 import hashlib
 
 import uefiemulate
-from uefiemulate import events, pei, statuses, utef
+from uefiemulate import events, pei, smm, statuses, utef
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
@@ -15,6 +15,30 @@ def exit_code(result):
     endings = [result.ending, *(ending for _, ending in result.notifications)]
     is_fine = all(one.kind == 'returned' and not statuses.is_error(one.value, result.bits) for one in endings)
     return RETURNED if is_fine else ENDED_OTHERWISE
+
+
+def smi_code(called, bits):
+    """The same rule as for the entry: the handler has to return without an error"""
+    is_fine = called.ending.kind == 'returned' and not statuses.is_error(called.ending.value, bits)
+    return RETURNED if is_fine else ENDED_OTHERWISE
+
+
+def smi_lines(called, which, bits, given):
+    """What calling the handlers of an SMI gave, as text for people. `given` says whether there was a buffer"""
+    name = 'guid %s' % which if isinstance(which, str) else 'software SMI %Xh' % which
+    lines = ['Called: ' + name, 'Handler: ' + text_of(called.ending, bits)]
+    if given:
+        lines.append('Buffer after the call: %s' % called.buffer.hex())
+    for one in called.outside:
+        where = 'the buffer' if one.place == smm.BUFFER else 'code at %Xh' % one.place
+        if one.kind == 'run':
+            text = 'runs code at %Xh, from %s' % (one.address, where)
+        else:
+            text = '%s %d bytes at %Xh, from %s' % (one.kind, one.size, one.address, where)
+        lines.append('Outside: %s%s' % (text, ', %d times' % one.times if one.times > 1 else ''))
+    if given and not any(one.kind == 'read' and one.place == smm.BUFFER for one in called.outside):
+        lines.append('The handler never read the buffer')
+    return lines
 
 
 def text_of(ending, bits):

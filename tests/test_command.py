@@ -442,6 +442,98 @@ class Command(unittest.TestCase):
         self.assertEqual(self.run_it(*arguments, '--alone', kind='smm')[0], 2)
         self.assertEqual(self.run_it(*arguments, '--event', 'nonsense', kind='smm')[0], 1)
 
+    def test_smi(self):
+        """A handler gets the file as its buffer, and what it does outside of SMRAM is listed"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    volatile u8* data = buffer;
+    for (size i = 0; i < *bytes; i++)
+        data[i] ^= 0xFF;
+    return 0;
+}'''
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more, bits))
+                buffer = self.file('buffer.bin', b'\x00\x01')
+                found, out, errors = self.run_it(path, '--smi', ONE, '--buffer', buffer, kind='smm')
+                self.assertEqual((found, errors), (0, ''))
+                self.assertIn('Called: guid %s\nHandler: returned 0h (success)\n' % ONE, out)
+                self.assertIn('Buffer after the call: fffe\n', out)
+                self.assertIn('Outside: write 1 bytes at ', out)
+                self.assertIn('from the buffer', out)
+                self.assertNotIn('never read', out)
+
+    def test_smi_by_number(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    return *(const size*)context;
+}'''
+        path = self.file('smm.efi', test_smm.build(test_smm.NUMBER_HANDLER, more))
+        found, out, errors = self.run_it(path, '--smi', '42', kind='smm')
+        self.assertEqual((found, errors), (0, ''))
+        self.assertIn('Called: software SMI 42h\nHandler: returned 42h\n', out)
+
+    def test_smi_nobody_registered(self):
+        """One line on stderr, with the numbers that are registered, and no output of the module"""
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        path = self.file('smm.efi', test_smm.build(test_smm.NUMBER_HANDLER, more))
+        code, out, errors = self.run_it(path, '--smi', '43', kind='smm')
+        self.assertEqual((code, out), (1, ''))
+        self.assertRegex(errors, '43h.*42h')
+        self.assertEqual(len(errors.strip().splitlines()), 1, errors)
+
+    def test_smi_that_never_reads_the_buffer(self):
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more))
+        buffer = self.file('buffer.bin', b'secret')
+        found, out, _ = self.run_it(path, '--smi', ONE, '--buffer', buffer, kind='smm')
+        self.assertEqual(found, 0)
+        self.assertIn('The handler never read the buffer', out)
+
+    def test_smi_registers(self):
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    static const Guid PROCESSOR = { 0xEB346B97, 0x975F, 0x4A9F, { 0x8B, 0x22, 0xF8, 0xE9, 0x2B, 0xB3, 0xD5, 0x69 } };
+    struct State { size (*read)(struct State*, size width, u32 which, size processor, void* value); } *state = 0;
+    u64 value = 0;
+    if (table->locate(&PROCESSOR, 0, (void**)&state) || state->read(state, 8, 39, 0, &value))
+        return ERROR(1);
+    return (size)value;
+}'''
+        path = self.file('smm.efi', test_smm.build(test_smm.NUMBER_HANDLER, more))
+        found, out, errors = self.run_it(path, '--smi', '42', '--register', 'RBX=1234', kind='smm')
+        self.assertEqual((found, errors), (0, ''))
+        self.assertIn('Handler: returned 1234h\n', out)
+        code, _, errors = self.run_it(path, '--smi', '42', '--register', 'NOPE=1', kind='smm')
+        self.assertEqual(code, 1)
+        self.assertEqual(len(errors.strip().splitlines()), 1, errors)
+
+    def test_smi_with_an_error(self):
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return ERROR(14); }'
+        path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more))
+        found, out, _ = self.run_it(path, '--smi', ONE, kind='smm')
+        self.assertEqual(found, 2)
+        self.assertIn('Handler: returned', out)
+        self.assertIn('(not found)', out)
+
+    def test_smi_with_utef(self):
+        """The stream has no place yet for the calls of handlers"""
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more))
+        code, out, errors = self.run_it(path, '--smi', ONE, '--utef', kind='smm')
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('--utef', errors)
+
     def test_wrong_arguments_of_a_driver(self):
         path = self.file('module.efi', drivers.build('return 0;'))
         wrong = [(['--variable', text], 'GUID:NAME=HEX') for text in ('A=00', ONE + ':A=0', ONE + ':=00', ONE + ':A')]

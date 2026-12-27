@@ -4,7 +4,7 @@ Runs single UEFI modules on an emulated processor, and tells what they did. It i
 without a board, and for asking the code of a firmware what it thinks about a changed image.
 
 PEI modules, DXE drivers and SMM drivers work, 32-bit and 64-bit ones. The SMI handlers that an SMM driver registers are
-listed, but not called.
+listed, and called only when the command asks for one with `--smi`.
 
 It doesn't start a whole firmware or an operating system. QEMU does that.
 
@@ -63,6 +63,29 @@ Only for `dxe` and `smm`:
 | `--variable GUID:NAME=HEX` | a UEFI variable that is there. All others are missing |
 | `--hob GUID=HEX` | a HOB with this content, by which PEI told the driver something. Can be given more than once |
 | `--late-volumes` | leaves the volumes of the image out of the list of HOBs. Some drivers only check volumes that PEI didn't know |
+
+Only for `smm`:
+
+| Option | What it does |
+|---|---|
+| `--smi NUMBER` or `--smi GUID` | after the module ran, calls the handlers of this software SMI, by its number, or of this GUID. They are called in the order they were registered, until one returns success or an error. Those of the drivers that the module depends on are called too |
+| `--buffer FILE` | the buffer that the handlers get: the bytes of the file, in memory outside of SMRAM. A GUID handler gets the buffer and its size. A software SMI's handler gets the context that it registered with, and port B2h shows its number |
+| `--register NAME=VALUE` | a register that the processor saved, such as `RBX`. The value `buffer` is the address of the buffer. Can be given more than once |
+
+After the result of the module, a call prints which handler ran, how it ended, the buffer after the call, and what it
+did outside of SMRAM:
+
+- `Outside: write 4 bytes at 8000000h, from the buffer` is an access to the buffer, or through a pointer that the
+  handler read from the buffer: a value of the size of a pointer and at least a page large, and the memory within a page
+  after it. What the caller of the SMI controls is listed as coming from the buffer.
+- `Outside: read 4 bytes at 8000000h, from code at 2000123h` is an access to memory outside of SMRAM and of the stack,
+  made by the instruction at the place given. Functions of the emulator are not listed.
+- `Outside: runs code at 1000h, from the buffer` is a call of code outside of SMRAM.
+- `The handler never read the buffer` is printed when a buffer was given, and no handler read from it.
+
+Calls are listed only while a handler runs. The exit code follows the rule above, with 2 for a handler that returns an
+error and 1 when no handler is registered for the number or GUID. `--utef` has no place yet for these calls, so it can't
+be given with `--smi`.
 
 All numbers but the seconds are hexadecimal.
 
@@ -129,8 +152,8 @@ SMM drivers have all of that, and besides:
 - **Protocols of SMM** are apart from the others: what is installed inside isn't found outside. The emulator has the
   ones for the saved state of the processor, CPU I/O, variables and status codes, and those by which a driver registers
   for an SMI: by software, sleep, a timer, USB, a GPI, the two buttons or an I/O trap.
-- **Handlers** are in the output with what they are for and where their function is. An SMI that the driver triggers is
-  "Made up", and calls none of them.
+- **Handlers** are in the output with what they are for and where their function is. With `--smi` one of them is called,
+  with a buffer from outside of SMRAM. An SMI that the driver triggers is "Made up", and calls none of them.
 - **The boot services** are gone after the event `ready-to-lock`. A driver that calls one later ends with a fault.
 
 A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
@@ -156,6 +179,11 @@ runner.close()
 
 `image` and `module` are bytes. `call()` calls a function of a protocol that the driver installed, by its number in the
 interface. `close()` frees the memory of the emulated machine, which is a lot.
+
+For an SMM driver, `runner.smi(which, buffer=b'', registers=None)` calls its SMI handlers after `run()`, as `--smi` does.
+It returns `Smi(ending, buffer, outside)`, where `outside` is a list of `Access(kind, address, size, place, times)`:
+`kind` is `read`, `write` or `run`, and `place` is the address of the instruction, or `'buffer'`. It raises `ValueError`
+if no handler is registered for `which`.
 
 The value of a port, an MSR or a register in memory can be a function. It gets what the module writes, or `None` for a
 read, and returns what is read. A stand-in can be a function of the number of the called function and its arguments.
