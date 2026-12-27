@@ -291,6 +291,8 @@ def run(arguments):
     if a.utef:
         if result.codes_left:
             raise Unusable('--utef can\'t hold the codes that the module showed past those listed: leave out --utef')
+        if any(name == '' for _, name, _ in getattr(result, 'variables', ())):
+            raise Unusable("--utef can't write a variable with no name: leave out --utef")
         described = report.described(found.image) if found.image else None
         sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))
     else:

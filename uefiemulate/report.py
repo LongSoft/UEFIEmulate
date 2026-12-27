@@ -220,7 +220,8 @@ def as_stream(result, exit_code, module, image, problems):
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
-    lines += [{'kind': 'code', 'type': _hex(kind), 'value': _hex(value)} for kind, value in result.statuses]
+    lines += [{'kind': 'code', 'type': _hex(kind), 'value': _hex(value), **({'x-times': times} if times > 1 else {})}
+              for (kind, value), times in result.statuses.items()]
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in result.ports]
     if is_pei:
         lines += [{'kind': 'hob', 'type': kind, 'bytes': content.hex()} for kind, content in result.hobs]

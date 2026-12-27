@@ -93,6 +93,25 @@ class Command(unittest.TestCase):
             {'kind': 'state', 'boot_mode': '0x20', 'ignored_writes': 0},
             {'kind': 'end', 'exit': 'done', 'exit_code': 0}])
 
+    def test_utef_counts_a_status_code_that_came_again(self):
+        """A status code that the module reports more than once has its count in UTEF"""
+        body = '(*pei)->report(pei, 2, 0x4711, 0, 0, 0); (*pei)->report(pei, 2, 0x4711, 0, 0, 0); return 0;'
+        code, lines = self.stream(self.file('module.efi', self.module(body)))
+        self.assertEqual(code, 0)
+        self.assertEqual([line.get('x-times') for line in lines if 'type' in line], [2])
+
+    def test_utef_refuses_a_variable_with_no_name(self):
+        """UTEF has no text for a variable whose name is empty, so a run that asks for one is refused"""
+        body = 'u16 name[1] = { 0 }; u32 attributes = 0; size bytes = 0;' \
+               ' system->runtime->variable(name, &ONE, &attributes, &bytes, 0); return 0;'
+        path = self.file('module.efi', drivers.build(body))
+        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = command.main(['dxe', path, '--utef'])
+        out.flush()
+        self.assertEqual((code, out.buffer.getvalue()), (1, b''))
+        self.assertIn("--utef can't write a variable with no name", errors.getvalue())
+
     def test_utef_refuses_codes_past_the_limit(self):
         """UTEF holds all the codes that a module shows, so a module that shows more than those listed is refused"""
         path = self.file('module.efi', self.module('u32 i; for (i = 0; i < 12000; i++) post(i & 0xFF); return 0;'))
@@ -347,10 +366,13 @@ class Command(unittest.TestCase):
         self.assertIn('Ran before: %s for the protocol %s' % (FOUR, ONE), out)
 
     def test_notification_of_a_driver_before_fails(self):
-        """It is listed with its driver, and under the number of that driver in UTEF. It does not count for the exit code"""
-        more = 'static const Guid END = { 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };' \
-               'static void bad(void* event, void* context) { (void)event; (void)context; *(volatile int*)8 = 1; }'
-        needed = 'void* h = 0, *ev = 0; boot->event_ex(0x200, 8, bad, 0, &END, &ev); return boot->install(&h, &ONE, 0, 0);'
+        """It is listed with its driver, and under the number of that driver in UTEF. It does not count for the exit
+        code"""
+        more = ('static const Guid END = '
+                '{ 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };'
+                'static void bad(void* event, void* context) { (void)event; (void)context; *(volatile int*)8 = 1; }')
+        needed = ('void* h = 0, *ev = 0; boot->event_ex(0x200, 8, bad, 0, &END, &ev);'
+                  ' return boot->install(&h, &ONE, 0, 0);')
         image = self.driver_image(needed, 'return 0;', other_more=more)
         arguments = [THREE, '--image', image, '--uefiextract', self.extractor(), '--event', 'end-of-dxe']
         code, out, _ = self.run_it(*arguments, kind='dxe')
