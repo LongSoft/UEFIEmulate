@@ -237,6 +237,19 @@ class Needed(drivers.Drivers):
         result = self.pair(main, other)
         self.assertEqual((result.made_up, result.made_up_before), ({}, {'port 1234h': 1}))
 
+    def test_notification_of_a_driver_before(self):
+        """A notification of a driver before the module gets the time of such a driver, and what it ends with is kept"""
+        END = ('static const Guid END = '
+               '{ 0x02CE967A, 0xDD7E, 0x4FFC, { 0x9E, 0xE7, 0x81, 0x0C, 0xF0, 0x47, 0x08, 0x80 } };'
+               'static volatile int spin; static void wait(void* e, void* c) { for (;;) spin++; }')
+        other = drivers.build('void* h = 0, *ev = 0; boot->event_ex(0x200, 8, wait, 0, &END, &ev);'
+                              ' return boot->install(&h, &TWO, 0, 0);', PORTS + END)
+        main = drivers.build('return 0;', PORTS)
+        result = self.pair(main, other, seconds=20, needed_seconds=0.5, events=('end-of-dxe',))
+        self.assertEqual(result.ending[:2], ('returned', 0))
+        self.assertEqual([(kind, reason) for _, (kind, _, _, reason) in result.notifications],
+                         [('limit', 'it was still running after 0.5 s')])
+
     def test_stand_in_asked_for_by_a_driver_before(self):
         main = drivers.build('return 0;', PORTS)
         other = drivers.build('void* it = 0; boot->locate(&THREE, 0, &it); void* h = 0;'

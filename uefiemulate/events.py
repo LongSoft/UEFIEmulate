@@ -10,6 +10,7 @@ TIMER, RUNTIME, RUNTIME_CONTEXT, ON_WAIT, ON_SIGNAL = 0x80000000, 0x40000000, 0x
 ON_EXIT_BOOT, ON_ADDRESS_CHANGE = 0x201, 0x60000202
 APPLICATION, HIGHEST = 4, 31  # Levels. A notification has one between them
 CANCEL, PERIODIC, RELATIVE = 0, 1, 2  # What a timer does
+MOST_NOTIFICATIONS = 1000  # In a run. Nobody has so many, unless each one signals the next
 
 END_OF_DXE = '02CE967A-DD7E-4FFC-9EE7-810CF0470880'
 READY_TO_BOOT, AFTER_READY_TO_BOOT = '7CE88FB3-4BD7-4679-87A8-A8D8DEE50D2B', '3A2A00AD-98B9-4CDF-A478-702777F1C10B'
@@ -56,14 +57,19 @@ class Events:
     def _start_events(self):
         self.level, self.events, self.registrations = APPLICATION, {}, {}
         self.due = []  # The (event, cause) of each notification that has to come
-        self.endings = []  # The (cause, Ending) of each one of the module's that ran
+        self.endings = []  # The (cause, Ending) of each one of the module's that ran, and of other drivers' that failed
+        self.told = 0  # How many notifications came in this run
 
     # Notifications
 
     def _next_due(self):
-        """The one of the highest level that may come now, and the first of these"""
+        """The one of the highest level that may come now, and the first of these. After MOST_NOTIFICATIONS, none"""
         best = max(self.due, key=lambda one: one[0].level, default=None)
         if best is None or best[0].level <= self.level:
+            return None
+        self.told += 1
+        if self.told > MOST_NOTIFICATIONS:
+            self.due.clear()  # `_call_due` ends the run with this
             return None
         self.due.remove(best)
         event, cause = best
@@ -93,10 +99,12 @@ class Events:
         while True:
             due = self._next_due()
             if due is None:
+                if self.told > MOST_NOTIFICATIONS:
+                    return Ending('limit', 0, 0, 'it asks for one notification after another')
                 return None
             event, cause = due
             self.level = event.running_level
-            ending = self.machine.call(event.function, *event.arguments)
+            ending = self._call_notification(event)
             self.level = APPLICATION
             if ending.kind == 'returned' and not event.has_status:
                 ending = ending._replace(value=0)
@@ -107,8 +115,19 @@ class Events:
                 self.lines.append('a notification of another driver, for %s, ended otherwise: %s' % (
                     cause, ending.reason))
 
-    def _note_ending(self, event, cause, ending):
+    def _call_notification(self, event):
+        """Runs the function of a notification. One of a driver before the module gets the time of such a driver"""
         if self._in_main(event.function):
+            return self.machine.call(event.function, *event.arguments)
+        seconds, self.machine.seconds = self.machine.seconds, self.options.needed_seconds
+        try:
+            return self.machine.call(event.function, *event.arguments)
+        finally:
+            self.machine.seconds = seconds
+
+    def _note_ending(self, event, cause, ending):
+        """The module's endings are all kept. Those of other drivers are kept if they did not return without an error"""
+        if self._in_main(event.function) or ending.kind != 'returned' or ending.value & self._error(0):
             self.endings.append((cause, ending))
 
     def _signal(self, event, cause):

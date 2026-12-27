@@ -103,6 +103,17 @@ static void work(void* event, void* context)
             self.assertEqual(result.ending.kind, 'waits')
             self.assertIn('event', result.ending.reason)
 
+    def test_endless_notifications(self):
+        """A notification that signals its own event again comes for ever, so the run ends after a number of them"""
+        for result in self.results('''
+    void* again;
+    the_system = system;
+    boot->event(ON_SIGNAL, CALLBACK, signal, 0, &again);
+    boot->signal(again);
+    return 0;''', EVENTS):
+            self.assertEqual(result.ending.kind, 'limit')
+            self.assertIn('notification', result.ending.reason)
+
     def test_wrong_events(self):
         self.check('''
     void* one;
