@@ -10,6 +10,8 @@ from uefiemulate.tree import COMBINED_SMM_DRIVER, DXE_DEPEX, DXE_DRIVER, SMM_DEP
 A_PRIORI = 'FC510EE7-FFDC-11D4-BD41-0080C73C8881'  # The file with the list of drivers that run before all others
 GUID_SIZE = 16
 MOST_NESTED_DRIVERS = 100  # Drivers that each need the next one, one behind the other. Deeper, they are not run
+MOST_DEPEX_NAMES = 1024  # Protocols that a driver's dependency expression names. With more, it is not run: checking
+# them takes time that grows with the square of their number
 # The kind of expression that a phase looks at, the kinds of files that it runs, and the phases whose protocols its
 # drivers can depend on too
 Phase = collections.namedtuple('Phase', 'depex files others', defaults=((),))
@@ -150,6 +152,12 @@ class Needed:
         if self.nested >= MOST_NESTED_DRIVERS:
             self._note_driver(key, Driver(file.guid, file.name, wanted_for, Ending(
                 'limit', 0, 0, 'its dependencies are nested more than %d deep' % MOST_NESTED_DRIVERS), file.reference))
+            return
+        data = expression(file, phase)
+        if data is not None and len(depex.guids(data)) > MOST_DEPEX_NAMES:
+            self._note_driver(key, Driver(file.guid, file.name, wanted_for, Ending(
+                'limit', 0, 0, 'its dependency expression names more than %d protocols' % MOST_DEPEX_NAMES),
+                file.reference))
             return
         self.ran[key] = None
         self.nested += 1

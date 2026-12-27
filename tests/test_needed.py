@@ -322,6 +322,17 @@ class Needed(drivers.Drivers):
                 result = self.pair(main, other)
                 self.assertEqual(result.ending[0], 'fault')
 
+    def test_depex_with_too_many_names_is_not_run(self):
+        """A driver whose dependency expression names more protocols than the check takes is left out, as the check
+        takes time that grows with the square of their number"""
+        # One more than the check takes
+        names = ['%08X-0000-4000-8000-%012X' % (n, n) for n in range(1, 1026)]
+        expression = push(names[0]) + b''.join(push(name) + AND for name in names[1:])
+        for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', expression)):
+            driver, = result.drivers
+            self.assertEqual((driver.guid, driver.ending.kind), (TWO, 'limit'))
+            self.assertIn('more than 1024 protocols', driver.ending.reason)
+
     def test_stand_in_that_a_driver_before_asked_for_and_the_module_too(self):
         """A stand-in that a driver before the module asked for is the module's too, when the module asks for it"""
         other = drivers.build('void* h = 0, *i = 0; boot->locate(&ONE, 0, &i);'
@@ -342,7 +353,8 @@ class Needed(drivers.Drivers):
         self.assertEqual(result.stand_ins_before, [ONE])
         content = report.as_stream(result, 0, {}, None, [])
         self.assertEqual(schema.faults(content), [])
-        self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'stand-in', 'x-before': True}, utef.read(content).lines)
+        self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'stand-in', 'x-before': True},
+                      utef.read(content).lines)
 
     def test_chain_too_long(self):
         """Drivers that each need the next one run up to a depth. Those deeper are not run, and it is said"""
