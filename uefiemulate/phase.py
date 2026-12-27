@@ -171,11 +171,15 @@ class Phase:
         """Whether the module is the one that asks for what is being done. In a phase of one module, it always is"""
         return True
 
+    def _start_codes(self):
+        """A driver starts with no codes: codes make a loop only with the codes of the same driver"""
+        self.shown, self.shown_at = [], self.machine.clock
+
     def _note_code(self, value):
-        if not self._is_own(self.machine.place):
-            return  # What a driver before the module showed is not the module's
-        if not self.codes or self.codes[-1] != (POST_CODES, value):
-            self.codes.append((POST_CODES, value))
+        if self._is_own(self.machine.place):  # What a driver before the module showed is not the module's to list
+            if not self.codes or self.codes[-1] != (POST_CODES, value):
+                self.codes.append((POST_CODES, value))
+        # A loop is a loop of the run, whoever shows its codes: a driver before the module that is stuck stops the run
         if self.machine.clock - self.shown_at < LONG_WAIT:
             self.shown.clear()
         self.shown, self.shown_at = (self.shown + [value])[-MANY_CODES:], self.machine.clock

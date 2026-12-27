@@ -135,6 +135,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _run(self, driver):
         """Runs the entry of a driver"""
         self.running, self.level = [driver], events.APPLICATION
+        self._start_codes()
         checking, self._checking = self._checking, None  # What the driver's code does is asked for by the code itself
         try:
             self._install_image(driver)

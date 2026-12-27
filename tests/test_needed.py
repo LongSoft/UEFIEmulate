@@ -186,6 +186,15 @@ class Needed(drivers.Drivers):
                                     first=[TWO]):
             self.assertEqual((result.unmet, result.stand_ins, result.stand_ins_before), ([], [ONE], []))
 
+    def test_loop_before_the_module(self):
+        """A driver before the module that shows the same codes again and again is in a loop, as the module would be.
+        The module runs without it, and the protocol that the driver installed before is there"""
+        body = 'void* handle = 0; CHECK(boot->install(&handle, &TWO, 0, 0) == 0);' \
+               ' for (;;) { __asm__ volatile("outb %0, %1" : : "a"((u8)0xDE), "Nd"((u16)0x80)); boot->stall(500000);' \
+               ' __asm__ volatile("outb %0, %1" : : "a"((u8)0xAD), "Nd"((u16)0x80)); boot->stall(500000); }'
+        for result in self.run_with(LOCATE % 'TWO', push(TWO), (ONE, body, None)):
+            self.assertEqual((result.ending[:2], self.ran(result)), (('returned', 0), [(ONE, TWO, 'loop')]))
+
     def test_first(self):
         """Also with what it depends on itself, and only once"""
         for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', push(TWO)),
