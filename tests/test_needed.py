@@ -306,6 +306,22 @@ class Needed(drivers.Drivers):
                 self.assertEqual(result.ending[:2], ('returned', 0))
                 self.assertNotIn(TWO, result.installed)
 
+    def test_jump_with_the_stack_unreadable_into_a_needed_driver(self):
+        """A jump into a function of a needed driver, with the stack pointer at 8, is a fault of the module and not a
+        traceback of the emulator"""
+        table = 'static void* table[1]; static void work(void) { }'
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                register = 'rsp' if bits == 64 else 'esp'
+                main = drivers.build('void* i = 0; void (*fn)(void) = 0;'
+                                     ' boot->locate(&TWO, 0, &i); fn = *(void (**)(void))i;'
+                                     ' __asm__ volatile("mov $8, %%' + register + '\\n\\tjmp *%0" : : "r"(fn));'
+                                     ' return 0;', PORTS, bits)
+                other = drivers.build('void* h = 0; table[0] = (void*)work;'
+                                      ' boot->install(&h, &TWO, 0, table); return 0;', PORTS + table, bits)
+                result = self.pair(main, other)
+                self.assertEqual(result.ending[0], 'fault')
+
     def test_stand_in_that_a_driver_before_asked_for_and_the_module_too(self):
         """A stand-in that a driver before the module asked for is the module's too, when the module asks for it"""
         other = drivers.build('void* h = 0, *i = 0; boot->locate(&ONE, 0, &i);'
