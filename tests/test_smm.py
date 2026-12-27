@@ -49,6 +49,19 @@ class Smm(Runs):
                 self.assertEqual(result.ending[0], 'fault')
                 self.assertIn('no memory is left', result.ending.reason)
 
+    def test_exit_after_ready_to_lock(self):
+        """Exit is a boot service, and a call to it after ready-to-lock is the fault that the others are"""
+        more = ('static const Guid BOOT = '
+                '{ 0x7CE88FB3, 0x4BD7, 0x4679, { 0x87, 0xA8, 0xA8, 0xD8, 0xDE, 0xE5, 0x0D, 0x2B } };'
+                'static System* all; static void* me;'
+                'static void on_boot(void* event, void* context) { all->boot->exit(me, 0, 0, 0); }')
+        for result in self.results('''
+    void* key = 0;
+    all = system; me = self;
+    return boot->event_ex(0x200, 8, on_boot, 0, &BOOT, &key);''', more, events=('ready-to-lock', 'ready-to-boot')):
+            self.assertEqual(result.ending.kind, 'fault')
+            self.assertIn('Exit', result.ending.reason)
+
     def test_table(self):
         self.check('''
     static const Guid HOBS = { 0x7739F24C, 0x93D7, 0x11D4, { 0x9A, 0x3A, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D } };

@@ -516,8 +516,10 @@ class Machine:
         return PENDING
 
     def stop(self, kind, value=0, reason=''):
-        """For a handler to return: nothing of the module runs any more. One for a port can also only call it"""
-        self._ending = Ending(kind, value, self.place, reason)
+        """For a handler to return: nothing of the module runs any more. One for a port can also only call it. What
+        happened first is the ending, as a call after a fault that the module makes to leave is no way out of it"""
+        if self._ending is None:
+            self._ending = Ending(kind, value, self.place, reason)
         return PENDING
 
     def check_time(self):
