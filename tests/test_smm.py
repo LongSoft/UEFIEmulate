@@ -41,6 +41,14 @@ class Runs(drivers.Drivers):
 
 
 class Smm(Runs):
+    def test_too_big_for_smram(self):
+        """A module that is larger than SMRAM is a fault, and not a traceback"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                result = self.run_one(build('return big[5];', 'static volatile u8 big[0x1100000];', bits))[1]
+                self.assertEqual(result.ending[0], 'fault')
+                self.assertIn('no memory is left', result.ending.reason)
+
     def test_table(self):
         self.check('''
     static const Guid HOBS = { 0x7739F24C, 0x93D7, 0x11D4, { 0x9A, 0x3A, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D } };

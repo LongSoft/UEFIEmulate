@@ -139,6 +139,8 @@ class Region:
 
     def take(self, pages, kind=KIND, at=None, last=None):
         """The address of so many pages that were free, or None. They lie at an address, or not behind the last byte"""
+        if pages > len(self._kinds):
+            return None  # No memory is that big, and no bytes are made for so many pages
         if at is not None:
             index = self._index(at)
             if at < self.start or any(self._kinds[index:index + pages]) or index + pages > len(self._kinds):

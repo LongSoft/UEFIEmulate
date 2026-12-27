@@ -98,8 +98,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self._start_events()
         self._start_runtime()
         self._start_needed()
-        self.main = self._place(module, data)
         try:
+            self.main = self._place(module, data)  # Memory can run out here, as the module is in its place already
             self._start_tables(self._service_table(BOOT, BOOT_SERVICES),
                                self._service_table(RUNTIME, RUNTIME_SERVICES))
             self._start_volumes()

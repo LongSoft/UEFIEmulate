@@ -60,6 +60,12 @@ def as_text(result):
     return '\n'.join(lines)
 
 
+def _shown(text):
+    """Text as it is shown: what could act on a terminal, or is no plain ASCII, is written out as an escape"""
+    return ''.join(letter if letter.isascii() and letter.isprintable()
+                   else letter.encode('unicode_escape').decode('ascii') for letter in text)
+
+
 def _codes_text(result):
     return ['Status code: %Xh of the type %Xh' % (value, kind) for kind, value in result.statuses] + \
            ['Port %Xh: %Xh' % one for one in result.ports]
@@ -96,7 +102,7 @@ def _dxe_text(result):
               for guid, provider in result.found]
     lines += ['Called: function %d of the protocol %s, %d times' % (number, guid, times)
               for (guid, number), times in result.calls.items()]
-    lines += ['Variable: %s %s of %s' % (what, name, guid) for guid, name, what in result.variables]
+    lines += ['Variable: %s %s of %s' % (what, _shown(name), guid) for guid, name, what in result.variables]
     lines += ['Handler: %s, at %Xh' % (_handler_name(one), one.function) for one in _handlers(result)]
     lines += ['Waits for: ' + name for name in result.waits_for]
     return lines + _services_text(result, 'protocol')

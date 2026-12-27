@@ -57,6 +57,16 @@ class Memory(drivers.Drivers):
     CHECK(boot->pool(DATA, (size)1 << 30, (void**)&one) == ERROR(RESOURCES));
     return 0;''')
 
+    def test_sizes_no_memory_is_that_big(self):
+        """Sizes that are no sizes of memory are refused, and nothing is given"""
+        self.check('''
+    u64 any = 0; void *one = 0;
+    CHECK(boot->pages(ANYWHERE, DATA, (size)-1, &any) == ERROR(RESOURCES) && any == 0);
+    CHECK(boot->pages(ANYWHERE, DATA, (size)1 << 31, &any) == ERROR(RESOURCES) && any == 0);
+    CHECK(boot->pool(DATA, (size)-1, (void**)&one) == ERROR(RESOURCES) && one == 0);
+    CHECK(boot->pool(DATA, (size)1 << 31, (void**)&one) == ERROR(RESOURCES) && one == 0);
+    return 0;''')
+
     def test_map(self):
         """It has what was allocated, and another key as soon as something changes"""
         self.check('''

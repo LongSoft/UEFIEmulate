@@ -6,6 +6,7 @@ import uuid
 import drivers
 import images
 from drivers import FOUR, ONE, THREE, TWO
+from uefiemulate import report
 
 SETTINGS = '3C7D193C-682C-4C14-A68F-552DEA4F437E'
 
@@ -84,6 +85,32 @@ class Variables(drivers.Drivers):
     u64 all, left, largest;
     CHECK(system->runtime->variable_info(7, &all, &left, &largest) == 0 && all > left && left > largest && largest);
     return 0;''', variables={(ONE, 'One'): (3, b'1')})
+
+    def test_too_big(self):
+        """One variable is no larger than the largest, and the storage takes only so many of them"""
+        self.check('''
+    Runtime* run = system->runtime;
+    static u8 big[0x10000];
+    u64 all, left, largest;
+    CHECK(run->set_variable(L"Big", &ONE, BOOT, 0x10000, big) == ERROR(RESOURCES));
+    CHECK(run->set_variable(L"Big", &ONE, BOOT, 0xF000, big) == 0);
+    CHECK(run->set_variable(L"B", &ONE, BOOT, 0xF000, big) == 0);
+    CHECK(run->set_variable(L"C", &ONE, BOOT, 0xF000, big) == 0);
+    CHECK(run->set_variable(L"D", &ONE, BOOT, 0xF000, big) == 0);
+    CHECK(run->set_variable(L"E", &ONE, BOOT, 0xF000, big) == ERROR(RESOURCES));
+    CHECK(run->set_variable(L"D", &ONE, BOOT, 0, 0) == 0 && run->set_variable(L"E", &ONE, BOOT, 0xF000, big) == 0);
+    CHECK(run->variable_info(7, &all, &left, &largest) == 0 && left < 0x10000);
+    return 0;''', self.MORE)
+
+    def test_names_are_shown_as_escapes(self):
+        """A name that a terminal would act on, or that no plain ASCII shows, is written out in the report"""
+        for result in self.results('''
+    Runtime* run = system->runtime;
+    CHECK(run->set_variable(L"\\x1b[2\\x20ac", &ONE, BOOT, 2, "ab") == 0);
+    return 0;''', self.MORE):
+            text = report.as_text(result)
+            self.assertNotIn('\x1b', text)
+            self.assertIn(r'\x1b[2\u20ac', text)
 
     def test_time(self):
         for result in self.check('''

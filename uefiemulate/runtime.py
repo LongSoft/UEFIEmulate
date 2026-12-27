@@ -2,7 +2,8 @@
 """The runtime services: variables, the time and resets"""
 import struct
 
-from uefiemulate.phase import INVALID_PARAMETER, NOT_FOUND, SECURITY_VIOLATION, SUCCESS, UNSUPPORTED, Service
+from uefiemulate.phase import (INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SECURITY_VIOLATION, SUCCESS, UNSUPPORTED,
+                               Service)
 
 # Attributes of a variable
 AT_BOOT, AT_RUNTIME, COUNTED, SIGNED, APPEND, NEWLY_SIGNED = 0x02, 0x04, 0x10, 0x20, 0x40, 0x80
@@ -13,6 +14,11 @@ MOST_LETTERS = 1024  # Of a name
 NOW = struct.pack('<H6BIh2B', 2020, 1, 1, 12, 0, 0, 0, 0, 0x7FF, 0, 0)
 CLOCK = struct.pack('<2IB', 1, 50000000, 0)
 READ, MISSING, WRITTEN, DELETED = 'read', 'missing', 'written', 'deleted'
+
+
+def _size_of(name, data):
+    """What a variable takes of the storage, with its header and its name"""
+    return VARIABLE_HEADER + 2 * len(name) + len(data)
 
 
 class Runtime:
@@ -84,12 +90,22 @@ class Runtime:
         old_attributes, old = self.variables.get(key, (attributes, b''))
         if attributes != old_attributes:
             return self._error(INVALID_PARAMETER)
+        new = old + data if is_more else data
+        if self._is_too_big(key, new):
+            return self._error(OUT_OF_RESOURCES)
         self._note_variable(key, WRITTEN)
-        self.variables[key] = attributes, old + data if is_more else data
+        self.variables[key] = attributes, new
         return SUCCESS
 
+    def _is_too_big(self, key, data):
+        """Whether a variable would be larger than the largest one, or the storage would be full with it"""
+        size = _size_of(key[1], data)
+        others = sum(_size_of(name, value) for (guid, name), (_, value) in self.variables.items()
+                     if (guid, name) != key)
+        return size > LARGEST_VARIABLE or others + size > STORAGE
+
     def _variable_room(self, _attributes, storage, left, largest):
-        used = sum(VARIABLE_HEADER + 2 * len(name) + len(data) for (_, name), (_, data) in self.variables.items())
+        used = sum(_size_of(name, data) for (_, name), (_, data) in self.variables.items())
         for pointer, value in ((storage, STORAGE), (left, max(0, STORAGE - used)), (largest, LARGEST_VARIABLE)):
             self.machine.put(pointer, value, 8)
         return SUCCESS
