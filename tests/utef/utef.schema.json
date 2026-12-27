@@ -266,7 +266,7 @@
     "packing": {
      "enum": [
       "efi11", "tiano", "lzma", "lzma-intel-legacy", "lzma-x86", "gzip", "zlib", "brotli", "lzma-split-code",
-      "lz4", "zstd", "unknown"
+      "lz4", "zstd", "xz", "huffman", "xor", "chunks", "unknown"
      ]
     },
     "inner": {"$ref": "#/$defs/range"},
