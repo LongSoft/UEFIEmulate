@@ -481,9 +481,41 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.buffer, b'\xff\xfe\xfd')
                 self.assertNotIn(None, {one.place for one in smi.outside})  # The write of the first block has a place
 
+    def test_size_of_the_buffer_is_not_reading_it(self):
+        """A handler that reads only the size of the buffer did not read the buffer, and the report says so"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    (void)handle; (void)context; (void)buffer;
+    return *bytes == 3 ? 0 : 1;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00\x01\x02')
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertIn('The handler never read the buffer', report.smi_lines(smi, ONE, bits, True))
+
+    def test_reads_through_a_service_are_reading_the_buffer(self):
+        """A handler that reads the buffer through the processor's memory service did read it"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u32 value = 0;
+    (void)handle; (void)context; (void)bytes;
+    if (table->memory.read(&table->memory, 2, (size)buffer, 1, &value) != 0) return 1;
+    return value == 0x03020100 ? 0 : 2;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(GUID_HANDLER, more, bits).smi(ONE, b'\x00\x01\x02\x03\x04\x05\x06\x07')
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertNotIn('The handler never read the buffer', report.smi_lines(smi, ONE, bits, True))
+
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""
-        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', [smm.Access('read', 0x1000, 4, None, 1)], {})
+        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', [smm.Access('read', 0x1000, 4, None, 1)], {}, False)
         lines = report.smi_lines(called, ONE, 32, False)
         self.assertIn('Outside: read 4 bytes at 1000h, from unknown code', lines)
 
@@ -617,7 +649,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(runner.smi(0x42).ending[:2], ('returned', 0x55))
 
     def test_no_room_for_the_call(self):
-        """Without room in memory for the buffer or for the call, the call is refused with a value error, not a traceback"""
+        """Without room in memory for the buffer or for the call, the call is refused with a value error"""
         for bits in self.BITS:
             with self.subTest(bits=bits):
                 more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, ' \

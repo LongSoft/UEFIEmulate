@@ -54,7 +54,8 @@ MOST_TAKEN = 64  # Values that a handler read from the buffer, and that may be p
 # buffer or through a pointer that came from it. times is how often the same access was made
 Access = collections.namedtuple('Access', 'kind address size place times')
 # How the handler ended, what the buffer holds after the call, and the Accesses
-Smi = collections.namedtuple('Smi', 'ending buffer outside made_up')  # made_up: what the call made up, and how often
+# made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
+Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer')
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -399,7 +400,8 @@ class Smm(dxe.Dxe):
         if is_number:
             self.machine.ports[SMI_PORT] = which
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
-        self._span = base, base + size + len(buffer)
+        self._span, self._data_range = (base, base + size + len(buffer)), (data, data + len(buffer))
+        self._read_buffer = False  # Whether a read reached the bytes of the buffer, and not only its size
         self._listening = self.machine.listen(self._on_step, self._on_access)
         made_before = dict(self.machine.made_up)
         try:
@@ -420,7 +422,7 @@ class Smm(dxe.Dxe):
         outside = [Access(*key, times) for key, times in self._seen.items()]
         made = {name: times - made_before.get(name, 0) for name, times in self.machine.made_up.items()
                 if times > made_before.get(name, 0)}
-        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made)
+        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made, self._read_buffer)
 
     def _handlers_for(self, which):
         """(handle, Handler) of the handlers for a software SMI with this number, or for this GUID"""
@@ -440,9 +442,9 @@ class Smm(dxe.Dxe):
         return 'no handler for %s; %s with handlers: %s' % (text, kinds, ', '.join(listed) or 'none')
 
     def _software_context(self, number):
-        """An EFI_MM_SW_CONTEXT for a software SMI, as CommBuffer, and the size of it, as CommBufferSize: the index of the
-        CPU (0), the command, which is the value of the SMI port (8 bits), and the data port (0). The structure is padded
-        to the size of a pointer, and its size is a value at the address behind it"""
+        """An EFI_MM_SW_CONTEXT for a software SMI, as CommBuffer, and the size of it, as CommBufferSize: the index of
+        the CPU (0), the command, which is the value of the SMI port (8 bits), and the data port (0). The structure is
+        padded to the size of a pointer, and its size is a value at the address behind it"""
         size = self.machine.registers.size
         aligned = -(-(size + 2) // size) * size
         content = bytes(size) + bytes([number & 0xFF, 0])
@@ -452,8 +454,8 @@ class Smm(dxe.Dxe):
         return address, address + aligned
 
     def _call_handlers(self, found, which, data, base):
-        """Calls them in turn. A number gets the context that was registered, and the EFI_MM_SW_CONTEXT of its SMI as the
-        buffer, and a GUID the buffer and its size"""
+        """Calls them in turn. A number gets the context that was registered, and the EFI_MM_SW_CONTEXT of its SMI as
+        the buffer, and a GUID the buffer and its size"""
         ending = None
         for handle, one in found:
             if handle not in self.handlers:
@@ -485,6 +487,9 @@ class Smm(dxe.Dxe):
             return
         if self._from_buffer(address):
             start, end = self._span
+            first, last = self._data_range
+            if kind == 'read' and address < last and address + size > first:
+                self._read_buffer = True
             if kind == 'read' and size == self.machine.registers.size and start <= address < end:
                 value = self.machine.number(address)
                 if value >= PAGE and len(self._taken) < MOST_TAKEN:

@@ -211,6 +211,7 @@ class Machine:
     def __init__(self, bits, log):
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
         self.seconds = 60  # For each call
+        self._told = None  # The listener of an SMI, which hears of what the services read and write
         self.clock = MILLION  # See look_at_clock()
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
         self.listeners = {}  # {port: a function that is told what is written}
@@ -397,10 +398,19 @@ class Machine:
                                   lambda _uc, _access, address, size, *_: on_access('write', address, size))]
         self.uc.ctl_flush_tb()  # Code that the engine translated before, without this hook, would not be told of
 
+        self._told = on_access
+
         def stop():
+            self._told = None
             for hook in hooks:
                 self.uc.hook_del(hook)
         return stop
+
+    def announce(self, kind, address, size):
+        """Tells the listener of an SMI, if there is one, of a read or a write that a service makes for the module. The
+        hooks of the engine do not see those, as the service works in Python"""
+        if self._told is not None and size > 0:
+            self._told(kind, address, size)
 
     def make_up(self, name):
         """Notes that a module used something that nobody described. What code before the module used is kept apart"""

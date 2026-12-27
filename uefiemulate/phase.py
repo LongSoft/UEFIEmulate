@@ -223,6 +223,7 @@ class Phase:
     def _read_block(self, get, width, address, count, buffer):
         """The numbers of a kind up to 3 are at one address after another. Those above repeat one of the two sides"""
         size = WIDTHS[width & 3]
+        self._tell_of_block(width, count, size, address, buffer, 'read', 'write')
         for i in range(count):
             self.machine.check_time()
             source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
@@ -230,10 +231,17 @@ class Phase:
 
     def _write_block(self, put, width, address, count, buffer):
         size = WIDTHS[width & 3]
+        self._tell_of_block(width, count, size, address, buffer, 'write', 'read')
         for i in range(count):
             self.machine.check_time()
             target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
             put(target, self.machine.number(source, size), size)
+
+    def _tell_of_block(self, width, count, size, address, buffer, address_kind, buffer_kind):
+        """A block service touches two places, and the listener of an SMI is told of each as one access"""
+        if count:
+            self.machine.announce(address_kind, address, size if width & 4 else count * size)
+            self.machine.announce(buffer_kind, buffer, size if width & 8 else count * size)
 
     def _read_memory_block(self, *arguments):
         self._read_block(self.machine.get, *arguments)

@@ -40,7 +40,7 @@ def smi_lines(called, which, bits, given):
             text = '%s %d bytes at %Xh, from %s' % (one.kind, one.size, one.address, where)
         lines.append('Outside: %s%s' % (text, ', %d times' % one.times if one.times > 1 else ''))
     lines += ['Made up by the handler: %s, used %d times' % one for one in called.made_up.items()]
-    if given and not any(one.kind == 'read' and one.place == smm.BUFFER for one in called.outside):
+    if given and not called.read_buffer:
         lines.append('The handler never read the buffer')
     return lines
 
