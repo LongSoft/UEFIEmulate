@@ -35,7 +35,7 @@ def run(command):
 
 
 def build(source, bits=32, base=0x400000, has_relocations=True, options=()):
-    """A PE file with this C code, whose function `entry` comes first"""
+    """A PE file with this C code, whose function `entry` comes first. The same code gives the same bytes"""
     target, machine = TARGETS[bits]
     with tempfile.TemporaryDirectory() as folder:
         paths = [os.path.join(folder, 'module.' + kind) for kind in ('c', 'obj', 'efi')]
@@ -46,7 +46,7 @@ def build(source, bits=32, base=0x400000, has_relocations=True, options=()):
         # Sections aligned alike in the file and in memory can run where the file lies, as in flash
         run([linker(), '/subsystem:efi_boot_service_driver', '/driver', '/entry:entry', '/nodefaultlib',
              '/safeseh:no', '/machine:' + machine, '/base:%#x' % base, '/align:4096', '/filealign:4096',
-             '/dynamicbase' if has_relocations else '/fixed', '/out:' + paths[2], paths[1]])
+             '/dynamicbase' if has_relocations else '/fixed', '/timestamp:0', '/out:' + paths[2], paths[1]])
         with open(paths[2], 'rb') as f:
             return f.read()
 
