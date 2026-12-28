@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import random
 import struct
+import time
 import unittest
 
 import images
@@ -27,6 +28,24 @@ class Volumes(unittest.TestCase):
         self.assertEqual(volumes.volumes(b'_FVH' + good), [4])
         for size in range(0x60):
             self.assertEqual(volumes.volumes(good[:size]), [])
+
+    def test_image_full_of_headers(self):
+        """The sum of a header takes long to make, so what is far too large for one is none"""
+        image = b'\xfe\xff\x10\0\0\0\0\0_FVH\0\0\0\0' * 0x20000  # The size of one is the header size of another
+        started = time.monotonic()
+        self.assertEqual(volumes.volumes(image), [])
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_header_with_many_blocks(self):
+        good = images.volume([], 0x10000)
+        for count, is_there in ((500, True), (520, False)):
+            header_size = 0x40 + 8 * count
+            header = good[:0x30] + struct.pack('<H', header_size) + bytes(2) + good[0x34:0x38]
+            header += struct.pack('<2I', 1, 0x80) * (count) + bytes(8)
+            total = -sum(struct.unpack('<%dH' % (header_size // 2), header)) & 0xFFFF
+            image = header[:0x32] + struct.pack('<H', total) + header[0x34:] + good[header_size:]
+            with self.subTest(count=count):
+                self.assertEqual(volumes.volumes(image), [0] if is_there else [])
 
     def test_files(self):
         """In both versions of the file system, without pad files"""

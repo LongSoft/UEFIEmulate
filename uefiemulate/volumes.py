@@ -8,7 +8,7 @@ FFS1, FFS2 = '7A9354D9-0468-444A-81CE-0BF617D890DF', '8C8CE578-8A3D-4F1C-9935-89
 FFS3 = '5473C07A-3DCB-4DCA-BD6F-1E9689E7349A'
 
 SIGNATURE, SIGNATURE_OFFSET = b'_FVH', 0x28
-MIN_VOLUME_HEADER = 0x48
+MIN_VOLUME_HEADER, MAX_VOLUME_HEADER = 0x48, 4096  # Real ones have one or two kinds of blocks. This has room for 500
 FILE_SYSTEM, VOLUME_SIZE, VOLUME_ATTRIBUTES, HEADER_SIZE, EXTENDED_HEADER = 0x10, 0x20, 0x2C, 0x30, 0x34
 REVISION, BLOCK_MAP = 0x37, 0x38
 ERASED_TO_ONES = 0x800  # An attribute of volumes
@@ -41,7 +41,7 @@ def volume_size(image, start):
     if start < 0 or start + MIN_VOLUME_HEADER > len(image):
         return 0
     size, header_size = _number(image, start + VOLUME_SIZE, 8), _number(image, start + HEADER_SIZE, 2)
-    if header_size < MIN_VOLUME_HEADER or not header_size <= size <= len(image) - start:
+    if not MIN_VOLUME_HEADER <= header_size <= MAX_VOLUME_HEADER or not header_size <= size <= len(image) - start:
         return 0
     return 0 if sum(struct.unpack_from('<%dH' % (header_size // 2), image, start)) & 0xFFFF else size
 
