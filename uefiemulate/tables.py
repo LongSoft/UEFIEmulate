@@ -29,7 +29,7 @@ LATER_EMPTY_SPACE = 36
 MEMORY_SPACE, REGISTER_SPACE = 2, 3  # Kinds of address space
 CACHED, UNCACHED = 8, 1
 SPACE_FOR_DEVICES = (0xD0000000, 0xE0000000)  # Where devices get addresses that nobody chose
-AT = 2
+BELOW, AT, BELOW_FROM_TOP = 1, 2, 4  # Ways to ask for an address, and all others take any
 
 
 def settings(tree):
@@ -53,7 +53,7 @@ class Tables:
         self.vendor = self._put_new(VENDOR.encode('utf-16-le') + b'\0\0')
         self.system, self.table_list = self.machine.allocate(PAGE), self.machine.allocate(PAGE)
         self.tables = {}  # {GUID: address} of the configuration tables
-        self.next_space = SPACE_FOR_DEVICES[0]
+        self.next_space, self.space_below = SPACE_FOR_DEVICES[0], SPACE_FOR_DEVICES[0]
         self.tables[DXE_SERVICES_TABLE] = self._service_table(DXE, DXE_SERVICES, DXE_REVISION)
         self.tables[HOB_LIST] = self._make_hobs()
         self._write_system_table()
@@ -71,15 +71,21 @@ class Tables:
             self.machine.put(table + CRC_OFFSET, zlib.crc32(self.machine.read(table, size)), 4)
 
     def _write_system_table(self):
-        entries = [uuid.UUID(guid).bytes_le + self._structure(address) for guid, address in self.tables.items()]
         consoles = (0,) * 6
-        fields = self._structure(self.vendor, (REVISION, 4), *consoles, self.runtime, self.boot, len(self.tables),
-                                 self.table_list)
-        size = TABLE_HEADER.size + len(fields)
+        fields = self._structure(self.vendor, (REVISION, 4), *consoles, self.runtime, self.boot, 0, 0)
+        self.system_size = TABLE_HEADER.size + len(fields)
+        with self.machine.quietly():
+            self.machine.write(self.system, TABLE_HEADER.pack(SYSTEM, REVISION, self.system_size, 0, 0) + fields)
+        self._list_tables()
+
+    def _list_tables(self):
+        """Writes the last two fields of the system table. The module can have changed the others"""
+        entries = [uuid.UUID(guid).bytes_le + self._structure(address) for guid, address in self.tables.items()]
+        fields = self._structure(len(self.tables), self.table_list)
         with self.machine.quietly():
             self.machine.write(self.table_list, b''.join(entries))
-            self.machine.write(self.system, TABLE_HEADER.pack(SYSTEM, REVISION, size, 0, 0) + fields)
-        self._seal(self.system, size)
+            self.machine.write(self.system + self.system_size - len(fields), fields)
+        self._seal(self.system, self.system_size)
 
     def _install_table(self, guid, address):
         """Drivers that wait for a table hear of it as a group of events"""
@@ -95,7 +101,7 @@ class Tables:
             self.tables[guid] = address
         else:
             del self.tables[guid]
-        self._write_system_table()
+        self._list_tables()
         self._signal_group(guid, guid)
         return self._run_due()
 
@@ -149,24 +155,37 @@ class Tables:
         return self._give_pool(b''.join(self._described_space(*space) for space in spaces), result)
 
     def _allocate_space(self, how, kind, alignment, size, place, _image, _device):
-        """Gives an address at which registers are. One that the driver chose is always free"""
+        """Gives an address at which registers are. One that the driver chose is always free. For some ways to ask,
+        `place` has the highest address that the space can have"""
         if not place or not size:
             return self._error(INVALID_PARAMETER)
         if how == AT:
             return SUCCESS
+        last = self.machine.number(place, 8) if how in (BELOW, BELOW_FROM_TOP) else None
         if kind == MEMORY_SPACE:
-            address = self.machine.heap.take(-(-size // PAGE))
+            address = self.machine.heap.take(-(-size // PAGE), last=last)
         else:
-            unit = 1 << max(alignment, 12) if alignment < 64 else PAGE
-            address = -(-self.next_space // unit) * unit
-            if address + size > SPACE_FOR_DEVICES[1]:
-                address = None
-            else:
-                self.next_space = address + size
+            address = self._take_registers(size, 1 << max(alignment, 12) if alignment < 64 else PAGE, last)
         if address is None:
-            return self._error(OUT_OF_RESOURCES)
+            return self._error(NOT_FOUND)
         self.machine.put(place, address, 8)
         return SUCCESS
+
+    def _take_registers(self, size, unit, last):
+        """An address that nobody got before, or None. If there is none for devices up to the last one, it is one
+        below those, from the top down"""
+        address = -(-self.next_space // unit) * unit
+        end = address + size
+        if end <= SPACE_FOR_DEVICES[1] and (last is None or end - 1 <= last):
+            self.next_space = end
+            return address
+        if last is None:
+            return None
+        address = (min(self.space_below, last + 1) - size) // unit * unit
+        if address < self.REGISTERS:
+            return None
+        self.space_below = address
+        return address
 
     def _allow(self, *_):
         return SUCCESS

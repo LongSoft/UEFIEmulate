@@ -206,8 +206,24 @@ static u8* hob(u8* at, u16 kind)
     CHECK(sum == now);
     return 0;''', self.MORE)
 
-    def test_dxe_services(self):
-        more = self.MORE + '''
+    def test_console_stays_after_a_new_table(self):
+        """UEFI 2.11, 7.5.6: a new table changes only the list of these tables"""
+        self.check('''
+    static Boot copy;
+    boot->copy(&copy, boot, sizeof(Boot));
+    system->out = (void*)0x1234;
+    system->out_handle = (void*)0x5678;
+    system->boot = &copy;
+    CHECK(boot->table(&ONE, &copy) == 0 && system->table_count == 3 && find(system, &ONE) == &copy);
+    CHECK(system->out == (void*)0x1234 && system->out_handle == (void*)0x5678 && system->boot == &copy);
+    CHECK(boot->table(&ONE, 0) == 0 && system->table_count == 2 && system->out == (void*)0x1234);
+    u32 sum = system->header.crc, now = 0;
+    system->header.crc = 0;
+    boot->crc(system, sizeof(System), &now);
+    CHECK(sum == now);
+    return 0;''', self.MORE)
+
+    SERVICES = '''
 typedef struct { u64 base, bytes, can, does; u32 kind; void *image, *device; } Space;
 typedef struct {
     Header header;
@@ -223,6 +239,31 @@ typedef struct {
     void* io[4];
     size (*dispatch)(void);
 } Dxe;'''
+
+    def test_memory_space_below_an_address(self):
+        """PI, volume 2, AllocateMemorySpace: kinds 1 and 4 have the highest address in BaseAddress"""
+        self.check('''
+    Dxe* dxe = find(system, &DXE);
+    u64 last = 0, base, free = 0;
+    for (u32 how = 1; how <= 4; how += 3) {
+        for (int i = 0; i < 3; i++, last = base) {
+            base = 0x90000000;
+            CHECK(dxe->allocate(how, 3, 16, 0x20000, &base, self, 0) == 0);
+            CHECK(base >= 0x80000000 && base + 0x1FFFF <= 0x90000000 && base % 0x10000 == 0 && base != last);
+            CHECK(*(volatile u32*)(size)base == 0);
+        }
+        base = 0xDFFFFFFF;
+        CHECK(dxe->allocate(how, 3, 12, 0x1000, &base, self, 0) == 0 && base >= 0x80000000 && base <= 0xDFFFF000);
+        base = 0x1000;
+        CHECK(dxe->allocate(how, 3, 12, 0x1000, &base, self, 0) == ERROR(NOT_FOUND) && base == 0x1000);
+        CHECK(boot->pages(ANYWHERE, DATA, 4, &free) == 0 && boot->free_pages(free, 4) == 0);
+        base = free + 0x1FFF;
+        CHECK(dxe->allocate(how, 2, 12, 0x1000, &base, self, 0) == 0 && base >= free && base <= free + 0x1000);
+    }
+    return 0;''', self.MORE + self.SERVICES)
+
+    def test_dxe_services(self):
+        more = self.MORE + self.SERVICES
         self.check('''
     Dxe* dxe = find(system, &DXE);
     Space one, *all = 0;
