@@ -392,6 +392,15 @@ class Shapes(Case):
         return {'kind': 'item', 'path': path, 'type': 'cpd-partition', 'subtype': 'unknown', 'at': at, 'header': 0,
                 'body': size, 'place': place, **more}
 
+    def test_order_of_items(self):
+        """It is that of the paths, also if the lines come level by level"""
+        lines = [self.item('0.0', 0, 16), self.item('0.1', 16, 16), self.item('0.0.0', 8, 8), self.item('0.1.0', 16, 4),
+                 self.item('0.0.0.0', 12, 4)]
+        found = items(utef.read(self.tree(*lines)))
+        for order in (found, sorted(found, key=lambda one: one['path'])):
+            near, _ = utef.find(order, {'place': [{'at': 16, 'size': 0}], 'type': 'padding'})
+            self.assertEqual(near['path'], '0.1.0')
+
     def test_children(self):
         first, second = self.item('0.0', 0, 0x10), self.item('0.1', 0x20, 0x10)
         utef.read(self.tree(first, second))  # What nobody covers in between is no fault

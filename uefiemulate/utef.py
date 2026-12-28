@@ -156,8 +156,8 @@ def find(items, reference):
             continue
         (start, size), (wanted, wanted_size) = its[last], place[last]
         if start <= wanted and wanted + wanted_size <= start + size:
-            rank = (last, -size)
-            if best is None or rank >= best_rank:  # Of two of the same size, the inner one comes later
+            rank = (last, -size, [int(row) for row in item['path'].split('.')])
+            if best is None or rank > best_rank:  # Of two of the same size, the later one of the tree
                 best, best_rank = item, rank
     return best, False
 
