@@ -515,6 +515,26 @@ static void on_signal(void* event, void* context)
                 self.assertEqual([one.ending.kind for one in result.drivers], ['fault'])
                 self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
 
+    FAULTS = '''
+static Boot* all;
+static size by_service(void) { u8 here[4]; all->copy(here, (void*)0x10, 4); return here[0]; }
+static size by_itself(void) { return *(volatile u8*)0x10; }
+static void* mine[] = { (void*)by_service, (void*)by_itself };'''
+
+    def test_fault_in_a_function_of_a_driver_before(self):
+        """The ending names the driver, also if a service got the bad pointer from it"""
+        for number in (0, 1):
+            for bits in self.BITS:
+                with self.subTest(number=number, bits=bits):
+                    other = drivers.build('void* h = 0; all = boot; return boot->install(&h, &ONE, 0, mine);',
+                                          self.FAULTS, bits)
+                    module = drivers.build('size (**it)(void) = 0; CHECK(boot->locate(&ONE, 0, (void**)&it) == 0);'
+                                           'return it[%d]() + 1;' % number, bits=bits)
+                    image = images.volume([file(TWO, module, push(ONE)), file(THREE, other)], 0x40000)
+                    ending = self.run_one(module, image)[1].ending
+                    self.assertEqual(ending.kind, 'fault')
+                    self.assertTrue(ending.reason.endswith(', in the driver ' + THREE), ending.reason)
+
     def test_writes_to_flash_by_a_driver_before(self):
         """They are not the module's"""
         write = '*(volatile u32*)0xFFFFFFF0 = 1; '

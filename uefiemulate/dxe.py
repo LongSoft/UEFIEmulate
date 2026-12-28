@@ -123,10 +123,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             self._start_tables(self._service_table(BOOT, BOOT_SERVICES),
                                self._service_table(RUNTIME, RUNTIME_SERVICES))
             self._start_volumes()
-            ending = self._start(started)
-            other = next((one for one in self.drivers if one.holds(ending.address)), self.main)
-            if not other.is_main and ending.kind != 'returned':
-                ending = ending._replace(reason='%s, in the driver %s' % (ending.reason, other.file.title))
+            ending = self._with_driver(self._start(started))
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         return Result(*map(phase.plain, (  # A call that comes later changes nothing in it
@@ -138,6 +135,15 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 notifications=self.endings, statuses=self.statuses_left, installed=self.installed, found=self.found,
                 missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before),
             dict(self.statuses))))
+
+    def _with_driver(self, ending):
+        """An ending that a driver before the module brought about names it, also if that was in a service it called"""
+        if ending.kind == 'returned' or not ending.address:
+            return ending
+        driver = self._driver_at(ending.address)
+        if driver.is_main:
+            return ending
+        return ending._replace(reason='%s, in the driver %s' % (ending.reason, driver.file.title))
 
     def _start_notes(self):
         super()._start_notes()
