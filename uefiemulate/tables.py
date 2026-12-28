@@ -66,17 +66,19 @@ class Tables:
 
     def _seal(self, table, size):
         """Writes the sum of a table into its header"""
-        self.machine.put(table + CRC_OFFSET, 0, 4)
-        self.machine.put(table + CRC_OFFSET, zlib.crc32(self.machine.read(table, size)), 4)
+        with self.machine.quietly():
+            self.machine.put(table + CRC_OFFSET, 0, 4)
+            self.machine.put(table + CRC_OFFSET, zlib.crc32(self.machine.read(table, size)), 4)
 
     def _write_system_table(self):
         entries = [uuid.UUID(guid).bytes_le + self._structure(address) for guid, address in self.tables.items()]
-        self.machine.write(self.table_list, b''.join(entries))
         consoles = (0,) * 6
         fields = self._structure(self.vendor, (REVISION, 4), *consoles, self.runtime, self.boot, len(self.tables),
                                  self.table_list)
         size = TABLE_HEADER.size + len(fields)
-        self.machine.write(self.system, TABLE_HEADER.pack(SYSTEM, REVISION, size, 0, 0) + fields)
+        with self.machine.quietly():
+            self.machine.write(self.table_list, b''.join(entries))
+            self.machine.write(self.system, TABLE_HEADER.pack(SYSTEM, REVISION, size, 0, 0) + fields)
         self._seal(self.system, size)
 
     def _install_table(self, guid, address):

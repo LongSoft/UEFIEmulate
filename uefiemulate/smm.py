@@ -8,7 +8,7 @@ import struct
 import uuid
 
 from uefiemulate import dxe, events, handles, needed, provided, runtime, statuses
-from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE, NoMemory
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE, STACK_TOP, NoMemory
 from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED,
                                Service)
 from uefiemulate.tables import HOB_LIST, HOBS_SIZE, REVISION, TABLE_HEADER
@@ -156,10 +156,11 @@ class Smm(dxe.Dxe):
         return self.machine.read(self.hobs.start, min(self.hobs.end + 8 - self.hobs.start, HOBS_SIZE))
 
     def _write_smm_tables(self):
-        self.machine.write(self.smm_table_list, b''.join(
-            uuid.UUID(guid).bytes_le + self._structure(address) for guid, address in self.smm_tables.items()))
-        self.machine.put(self.table_count, len(self.smm_tables))
-        self._seal(self.smm_table, self.machine.number(self.smm_table + TABLE_SIZE, 4))
+        with self.machine.quietly():
+            self.machine.write(self.smm_table_list, b''.join(
+                uuid.UUID(guid).bytes_le + self._structure(address) for guid, address in self.smm_tables.items()))
+            self.machine.put(self.table_count, len(self.smm_tables))
+            self._seal(self.smm_table, self.machine.number(self.smm_table + TABLE_SIZE, 4))
 
     def _install_smm_table(self, _table, guid, address, _size):
         if not guid:
@@ -455,9 +456,7 @@ class Smm(dxe.Dxe):
         size = self.machine.registers.size
         aligned = -(-(size + 2) // size) * size
         content = bytes(size) + bytes([number & 0xFF, 0])
-        address = self.machine.allocate(aligned + size)
-        self.machine.write(address, content + bytes(aligned - len(content)))
-        self.machine.put(address + aligned, aligned)
+        address = self._put_new(content + bytes(aligned - len(content)) + aligned.to_bytes(size, 'little'))
         return address, address + aligned
 
     def _call_handlers(self, found, which, data, base):
@@ -490,17 +489,16 @@ class Smm(dxe.Dxe):
         self._was_inside, self._here = inside, address
 
     def _on_access(self, kind, address, size):
-        if self._is_stack(address) or self._is_service(address):
+        if self._is_service(address) or STACK <= self.machine.stack <= address < STACK_TOP:
             return
-        if self._from_buffer(address):
-            start, end = self._span
+        is_from_buffer = self._from_buffer(address)
+        if self._is_stack(address) and not is_from_buffer:
+            return
+        if is_from_buffer:
             first, last = self._data_range
             if kind == 'read' and address < last and address + size > first:
                 self._read_buffer = True
-            if kind == 'read' and size == self.machine.registers.size and start <= address < end:
-                value = self.machine.number(address)
-                if value >= PAGE:
-                    self._take(value)
+                self._take_pointers(address, size)
             self._note(kind, address, size, BUFFER)
         elif not self._is_smram(address):
             self._note(kind, address, size, self._here)
@@ -511,6 +509,15 @@ class Smm(dxe.Dxe):
             self._seen[key] += 1
         else:
             self._left_out += 1
+
+    def _take_pointers(self, address, size):
+        """What a read of the buffer got, as pointers. One read can get several of them"""
+        width, (first, last) = self.machine.registers.size, self._data_range
+        start = address + max(0, -(-(first - address) // width)) * width  # The first one that is all in the buffer
+        content = self.machine.read(start, max(0, min(address + size, last) - start) // width * width)
+        for value, in dict.fromkeys(struct.iter_unpack('<Q' if width == 8 else '<I', content)):
+            if value >= PAGE:
+                self._take(value)
 
     def _take(self, value):
         """Keeps a value that a handler read from the buffer, as a pointer that may be followed, in order"""

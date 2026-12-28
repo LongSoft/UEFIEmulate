@@ -132,8 +132,7 @@ class Provided:
         if address is None and found.at is not None:
             address = self.flash.address_of(found.at, len(found.content))
         if address is None:
-            address = self.machine.allocate(len(found.content))
-            self.machine.write(address, found.content)
+            address = self._put_new(found.content)
         self.volume_places[volume] = address
         self.machine.put(result, address, 8)
         return SUCCESS

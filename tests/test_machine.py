@@ -629,6 +629,36 @@ class FlashWrites(unittest.TestCase):
         self.assertEqual(ending.kind, 'returned')
         self.assertEqual(heard, [('write', 0x3000010, 4)])
 
+    def test_an_instruction_that_reads_and_writes_flash_is_heard_of_once(self):
+        """The instruction is made again for the write, and its read is not heard of a second time"""
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                machine = Machine(bits, lambda line: None)
+                self.addCleanup(machine.close)
+                machine.map('flash', 0x3000000, bytes(0x1000), is_flash=True)
+                machine.map('module', 0x2000000, b'\xb8\x10\x00\x00\x03\x83\x00\x01\x83\x00\x01\xc3')
+                heard = []  # Of mov eax, 3000010h; add dword [eax], 1, two times; ret
+                machine.listen(lambda address: None,
+                               lambda kind, address, size: address >> 24 == 3 and heard.append(kind))
+                self.assertEqual(machine.call(0x2000000).kind, 'returned')
+                self.assertEqual(heard, ['read', 'write'] * 2)
+
+    def test_what_the_listener_reads_is_not_heard_of(self):
+        """The listener can look at memory itself, and is not called for that"""
+        machine = Machine(32, lambda line: None)
+        self.addCleanup(machine.close)
+        machine.map('data', 0x3000000, bytes(0x1000))
+        heard = []
+
+        def on_access(kind, address, size):
+            heard.append((kind, address, size, machine.read(address, size)))
+        machine.listen(lambda address: None, on_access)
+        machine.read(0x3000000, 2)
+        with machine.quietly():
+            machine.read(0x3000000, 3)
+        machine.write(0x3000000, b'1234')
+        self.assertEqual(heard, [('read', 0x3000000, 2, b'\0\0'), ('write', 0x3000000, 4, b'1234')])
+
 
 class FunctionArea(unittest.TestCase):
     def test_wild_address_in_the_function_area_faults(self):

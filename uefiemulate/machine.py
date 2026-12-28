@@ -2,6 +2,7 @@
 """One processor with its memory, on which functions of a module run. What a real machine would have and this one
 doesn't is made up, and each such place is named in `made_up`"""
 import collections
+import contextlib
 import gc
 import itertools
 import re
@@ -17,6 +18,7 @@ MB = 0x100000
 # Where a module finds what the machine has of its own, all below the memory of its caller
 FUNCTIONS, FUNCTIONS_SIZE, FUNCTION_SIZE = 0x10000, 0x40000, 16
 STACK, STACK_SIZE = 0x100000, MB
+STACK_TOP = STACK + STACK_SIZE - PAGE  # Where it is empty, at the start of a call
 HEAP, HEAP_SIZE = 0x4000000, 0x10000000
 KIND = 4  # Of memory that nobody said more about, by the numbers of the UEFI specification
 MOST_KINDS = 255
@@ -209,7 +211,8 @@ class Arguments:
         if number < len(registers.arguments):
             return self._machine.uc.reg_read(registers.arguments[number])
         # Registers have their room on the stack too, behind the address that the function returns to
-        return self._machine.number(self._stack + (1 + number) * registers.size)
+        with self._machine.quietly():
+            return self._machine.number(self._stack + (1 + number) * registers.size)
 
 
 class Machine:
@@ -217,6 +220,8 @@ class Machine:
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
         self.seconds = 60  # For each call
         self._told = None  # The listener of an SMI, which hears of what the services read and write
+        self._quiet = 0  # How many quietly() keep it from hearing now
+        self._last_read = None  # The (address, size) of the last read of an instruction that it heard of
         self.clock = MILLION  # See look_at_clock()
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
         self.listeners = {}  # {port: a function that is told what is written}
@@ -315,6 +320,11 @@ class Machine:
         self.uc.ctl_flush_tb()  # The engine may know this place from before
 
     def read(self, address, size):
+        content = self._peek(address, size)
+        self.announce('read', address, size)
+        return content
+
+    def _peek(self, address, size):
         if size > LARGEST:
             raise BadPointer(address, size)
         try:
@@ -323,6 +333,10 @@ class Machine:
             raise BadPointer(address, size) from None
 
     def write(self, address, data):
+        self._poke(address, data)
+        self.announce('write', address, len(data))
+
+    def _poke(self, address, data):
         if any(start < address + len(data) and address < start + size for start, size in self._flash):
             self._count_ignored()
             return
@@ -399,15 +413,22 @@ class Machine:
 
     def listen(self, on_step, on_access):
         """Until the function that this returns is called, on_step(address) is told of each instruction that runs, and
-        on_access(kind, address, size) of each read and write that the code makes"""
+        on_access(kind, address, size) of each read and write that the code makes, or a service for it. What on_access
+        itself reads is not told of"""
+        def on_quiet_access(*about):
+            with self.quietly():
+                on_access(*about)
+        self._last_read = None
         hooks = [self.uc.hook_add(unicorn.UC_HOOK_CODE, lambda _uc, address, *_: on_step(address)),
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_READ,
-                                  lambda _uc, _access, address, size, *_: on_access('read', address, size)),
+                                  lambda _uc, _access, address, size, *_: self._heard_read(on_quiet_access, address,
+                                                                                          size)),
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE,
-                                  lambda _uc, _access, address, size, *_: self._heard_write(on_access, address, size))]
+                                  lambda _uc, _access, address, size, *_: self._heard_write(on_quiet_access, address,
+                                                                                            size))]
         self.uc.ctl_flush_tb()  # Code that the engine translated before, without this hook, would not be told of
 
-        self._told = on_access
+        self._told = on_quiet_access
 
         def stop():
             self._told = None
@@ -418,8 +439,17 @@ class Machine:
     def announce(self, kind, address, size):
         """Tells the listener of an SMI, if there is one, of a read or a write that a service makes for the module. The
         hooks of the engine do not see those, as the service works in Python"""
-        if self._told is not None and size > 0:
+        if self._told is not None and not self._quiet and size > 0:
             self._told(kind, address, size)
+
+    @contextlib.contextmanager
+    def quietly(self):
+        """For what the emulator reads and writes for itself, such as its own tables: no listener is told of it"""
+        self._quiet += 1
+        try:
+            yield
+        finally:
+            self._quiet -= 1
 
     def make_up(self, name):
         """Notes that a module used something that nobody described. What code before the module used is kept apart"""
@@ -563,7 +593,7 @@ class Machine:
         """Runs a function until it returns, or until its time is over"""
         self._frames.clear()
         self._ending = None
-        self._enter(STACK + STACK_SIZE - PAGE, END, address, arguments)
+        self._enter(STACK_TOP, END, address, arguments)
         self._end = time.monotonic() + self.seconds
         while True:
             is_over = self._run(self._end - time.monotonic())
@@ -592,9 +622,10 @@ class Machine:
         on_stack = arguments[len(by_register):]
         stack -= self.registers.shadow + size * len(on_stack)
         stack &= ~15
-        for i, value in enumerate(on_stack):
-            self.put(stack + self.registers.shadow + i * size, value)
-        self.put(stack - size, return_address)
+        with self.quietly():
+            for i, value in enumerate(on_stack):
+                self.put(stack + self.registers.shadow + i * size, value)
+            self.put(stack - size, return_address)
         self.uc.reg_write(self.registers.stack, stack - size)
         self.place = address
 
@@ -643,7 +674,7 @@ class Machine:
             for start, flash_size in self._flash:
                 first, end = max(start, address), min(start + flash_size, address + size)
                 if first < end:
-                    old.append((first, self.read(first, end - first)))
+                    old.append((first, self._peek(first, end - first)))
         self._count_ignored()
         hook = self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, remember)
         for address, size in self._flash:
@@ -658,6 +689,13 @@ class Machine:
                 self.uc.mem_write(address, data)
             for address, size in self._flash:
                 self.uc.mem_protect(address, size, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+
+    def _heard_read(self, on_access, address, size):
+        """An instruction whose write flash refuses is made again by _ignore_write, with its read, which is heard of
+        one time only"""
+        if not self._unlocked or (address, size) != self._last_read:
+            on_access('read', address, size)
+        self._last_read = address, size
 
     def _heard_write(self, on_access, address, size):
         """A write that flash refuses is made again by _ignore_write, and only that write is heard of"""
@@ -681,7 +719,9 @@ class Machine:
             states.append(state)
 
         def on_write(_uc, _access, address, size, value, _):
-            if not self._keeps_nothing(address, size) and self.number(address, size) != value & (1 << 8 * size) - 1:
+            if self._keeps_nothing(address, size):
+                return
+            if int.from_bytes(self._peek(address, size), 'little') != value & (1 << 8 * size) - 1:
                 self._changes += LOOK_STEPS  # More than the hardware can add in so few steps
 
         self._is_suspect = True  # So that no jump stops these steps

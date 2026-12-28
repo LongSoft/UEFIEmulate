@@ -234,7 +234,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _put_new(self, data):
         """The address of new memory with these bytes"""
         address = self.machine.allocate(len(data))
-        self.machine.write(address, data)
+        with self.machine.quietly():
+            self.machine.write(address, data)
         return address
 
     def _guid_place(self, guid):
@@ -263,7 +264,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._now()
         self._asking = True
         try:
-            address = self.machine.number(stack)
+            with self.machine.quietly():
+                address = self.machine.number(stack)
         except BadPointer:
             return self._now()
         finally:
@@ -348,7 +350,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _pointer_at(self, place):
         """The pointer that is there, or None if that is no memory: a driver can install what is no pointer"""
         try:
-            return self.machine.number(place)
+            with self.machine.quietly():
+                return self.machine.number(place)
         except BadPointer:
             return None
 
@@ -387,7 +390,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         """Empties them, as the next one who gets them could wonder about what is there"""
         for region in self.regions:
             if region.start <= address < region.end and region.free(address, pages):
-                self.machine.write(address, bytes(pages * PAGE))
+                with self.machine.quietly():
+                    self.machine.write(address, bytes(pages * PAGE))
                 self.map_key += 1
                 return SUCCESS
         return self._error(NOT_FOUND)
@@ -425,7 +429,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         address = self._new_pool(len(data))
         if address is None:
             return self._error(OUT_OF_RESOURCES)
-        self.machine.write(address, data)
+        with self.machine.quietly():
+            self.machine.write(address, data)
         self.machine.put(result, address)
         return SUCCESS
 
@@ -464,7 +469,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         """All that a protocol has. One that the user wants a stand-in for, or that the emulator has itself, is there
         from the first look on"""
         if not self.handles.of(guid):
-            address = self._stand_in_table(guid) if guid in self.options.stand_ins else self._provide(guid)
+            with self.machine.quietly():
+                address = self._stand_in_table(guid) if guid in self.options.stand_ins else self._provide(guid)
             if address is not None:
                 self._announce(self.handles.add(self._new_handle(), guid, address, None))
         elif guid in self.stand_ins_before and self._is_own_call():
@@ -678,7 +684,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         best, best_nodes = None, []
         for one in self._interfaces(guid):
             own = self.handles.get(one.handle, provided.DEVICE_PATH)
-            nodes = self._path_nodes(own.address) if own else None
+            with self.machine.quietly():
+                nodes = self._path_nodes(own.address) if own else None
             if nodes is not None and wanted[:len(nodes)] == nodes and (best is None or len(nodes) > len(best_nodes)):
                 best, best_nodes = one, nodes
         if best is None:

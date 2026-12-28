@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """The runtime services: variables, the time and resets"""
 import struct
+import uuid
 
 from uefiemulate.phase import (INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SECURITY_VIOLATION, SUCCESS, UNSUPPORTED,
                                Service)
@@ -67,7 +68,7 @@ class Runtime:
         next_guid, next_name = keys[number]
         status = self._fill(size, name, next_name.encode('utf-16-le') + b'\0\0')
         if status == SUCCESS:
-            self.machine.write(guid, self.machine.read(self._guid_place(next_guid), 16))
+            self.machine.write(guid, uuid.UUID(next_guid).bytes_le)
         return status
 
     def _set_variable(self, name, guid, attributes, size, address):

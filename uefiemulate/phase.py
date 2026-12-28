@@ -128,8 +128,9 @@ class Phase:
     def _put_into_memory(self, data):
         address = self.machine.allocate(len(loader.load(data).content))
         module = loader.load(data, address)
-        self.machine.write(address, module.content)
-        self.machine.watch(address, len(module.content))
+        with self.machine.quietly():
+            self.machine.write(address, module.content)
+            self.machine.watch(address, len(module.content))
         self.lines.append('the module runs in memory, at %Xh' % address)
         return module
 
@@ -228,45 +229,51 @@ class Phase:
         self.machine.write(target, self.machine.read(source, size))
 
     def _set(self, target, size, value):
-        self.machine.write(target, bytes([value]) * len(self.machine.read(target, size)))
+        with self.machine.quietly():
+            size = len(self.machine.read(target, size))  # Whether there is so much memory at all
+        self.machine.write(target, bytes([value]) * size)
 
     def _reset(self, *_):
         return self.machine.stop('reset', 0, 'it asked for a reset')
 
-    def _read_block(self, get, width, address, count, buffer):
+    def _read_block(self, get, width, address, count, buffer, is_memory):
         """The numbers of a kind up to 3 are at one address after another. Those above repeat one of the two sides"""
         size = WIDTHS[width & 3]
-        self._tell_of_block(width, count, size, address, buffer, 'read', 'write')
+        self._tell_of_block(width, count, size, address if is_memory else None, buffer, 'read', 'write')
         for i in range(count):
             self.machine.check_time()
             source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
-            self.machine.put(target, get(source, size), size)
+            with self.machine.quietly():
+                self.machine.put(target, get(source, size), size)
 
-    def _write_block(self, put, width, address, count, buffer):
+    def _write_block(self, put, width, address, count, buffer, is_memory):
         size = WIDTHS[width & 3]
-        self._tell_of_block(width, count, size, address, buffer, 'write', 'read')
+        self._tell_of_block(width, count, size, address if is_memory else None, buffer, 'write', 'read')
         for i in range(count):
             self.machine.check_time()
             target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
-            put(target, self.machine.number(source, size), size)
+            with self.machine.quietly():
+                put(target, self.machine.number(source, size), size)
 
     def _tell_of_block(self, width, count, size, address, buffer, address_kind, buffer_kind):
-        """A block service touches two places, and the listener of an SMI is told of each as one access"""
-        if count:
+        """A block service touches two places, and the listener of an SMI is told of each as one access. A port is no
+        place in memory, and has None for the address"""
+        if count and address is not None:
             self.machine.announce(address_kind, address, size if width & 4 else count * size)
+        if count:
             self.machine.announce(buffer_kind, buffer, size if width & 8 else count * size)
 
     def _read_memory_block(self, *arguments):
-        self._read_block(self.machine.get, *arguments)
+        self._read_block(self.machine.get, *arguments, True)
 
     def _write_memory_block(self, *arguments):
-        self._write_block(self.machine.set, *arguments)
+        self._write_block(self.machine.set, *arguments, True)
 
     def _read_port_block(self, *arguments):
-        self._read_block(self.machine.get_port, *arguments)
+        self._read_block(self.machine.get_port, *arguments, False)
 
     def _write_port_block(self, *arguments):
-        self._write_block(lambda port, value, _: self.machine.set_port(port, value), *arguments)
+        self._write_block(lambda port, value, _: self.machine.set_port(port, value), *arguments, False)
 
     def _note_configuration(self, address):
         """Notes the use of a PCI register, by the address that the services for them take. It is always 0"""

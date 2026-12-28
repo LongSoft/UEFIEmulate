@@ -525,6 +525,94 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.ending[:2], ('returned', 0))
                 self.assertNotIn('The handler never read the buffer', report.smi_lines(smi, ONE, bits, True))
 
+    def calls(self, handler, buffer, **options):
+        """[(bits, result)] of a call of a handler with this body. `buffer` is its buffer, or the pointers in it"""
+        more = '''
+static Smm* table;
+static System* all;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    static const u16 NAME[] = { 'A', 0 };
+    (void)handle; (void)context; (void)buffer; (void)bytes; (void)NAME;
+    %s
+}''' % handler
+        found = []
+        for bits in self.BITS:
+            runner, result = self.run_one(build('    all = system;' + GUID_HANDLER, more, bits), **options)
+            self.assertEqual(result.ending[:2], ('returned', 0))
+            content = buffer if isinstance(buffer, bytes) else b''.join(
+                one.to_bytes(bits // 8, 'little') for one in buffer)
+            found.append((bits, runner.smi(ONE, content)))
+        return found
+
+    def test_services_read_the_buffer(self):
+        """What a service reads for the handler is read by the handler"""
+        for handler in ('return all->runtime->set_variable(NAME, &ONE, 7, *bytes, buffer);',
+                        'u8 here[16]; all->boot->copy(here, buffer, 16); return here[15] - 15;',
+                        'void* it; return table->locate(buffer, 0, &it) == ERROR(NOT_FOUND) ? 0 : 1;'):
+            for bits, smi in self.calls(handler, bytes(range(16))):
+                with self.subTest(handler=handler, bits=bits):
+                    self.assertEqual((smi.ending[:2], smi.read_buffer), (('returned', 0), True))
+
+    def test_services_write_through_a_pointer(self):
+        """The pointer comes from the buffer, so what a service writes there is what the caller of the SMI controls"""
+        for handler in ('size room = 4; return all->runtime->variable(NAME, &ONE, 0, &room, *(void**)buffer);',
+                        'u32 here = 5; all->boot->copy(*(void**)buffer, &here, 4); return 0;',
+                        'return table->pool(6, 100, *(void***)buffer);'):
+            for bits, smi in self.calls(handler, [0x8000000], variables={(ONE, 'A'): (7, b'1234')}):
+                with self.subTest(handler=handler, bits=bits):
+                    self.assertEqual(smi.ending[:2], ('returned', 0))
+                    self.assertIn(('write', 0x8000000, smm.BUFFER), [(one.kind, one.address, one.place)
+                                                                     for one in smi.outside])
+
+    def test_ports_are_no_memory(self):
+        """The number of a port is no address"""
+        for bits, smi in self.calls('u8 value; return table->ports.read(&table->ports, 0, 0xB2, 1, &value);', b''):
+            with self.subTest(bits=bits):
+                self.assertEqual((smi.ending[:2], smi.outside), (('returned', 0), []))
+
+    def test_pointer_to_the_stack_range(self):
+        """Only what lies in the part of the stack that is in use is the handler's own"""
+        body = 'u32** at = buffer; *(volatile u32*)at[0] = 1; *(volatile u32*)at[1] = 2; return 0;'
+        for bits, smi in self.calls(body, [0x150000, 0x1FF000]):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual([one.address for one in smi.outside if one.kind == 'write'], [0x150000, 0x1FF000])
+
+    def test_pointers_read_as_a_block(self):
+        """One read can get several pointers. The size in front of the buffer is none"""
+        for bits, smi in self.calls('''
+    u32* at[4];
+    table->memory.read(&table->memory, sizeof(size) == 8 ? 3 : 2, (size)buffer, 4, at);
+    *(volatile u32*)at[2] = 1;
+    return 0;''', [0x8000000, 0x8010000, 0x20F01000, 0]):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertIn(smm.Access('write', 0x20F01000, 4, smm.BUFFER, 1), smi.outside)
+
+    def test_size_in_front_of_the_buffer_is_no_pointer(self):
+        """A buffer as large as an address does not make that address one that the caller gave"""
+        for bits, smi in self.calls('return *bytes == 0x2000 ? *(volatile u8*)*bytes : 1;', bytes(0x2000),
+                                    memory={0x2000: 0}):
+            with self.subTest(bits=bits):
+                self.assertNotIn((0x2000, smm.BUFFER), [(one.address, one.place) for one in smi.outside])
+
+    def test_services_alone_list_nothing(self):
+        """What the emulator does with its own tables is nothing that the handler did. The handler itself reads only the
+        addresses of the services"""
+        for bits, smi in self.calls('''
+    void *memory = 0, *it = 0;
+    static int content;
+    if (table->pool(6, 100, &memory) || table->free_pool(memory)) return 1;
+    if (table->locate(&TWO, 0, &it) != ERROR(NOT_FOUND)) return 2;
+    if (all->boot->locate(&TWO, 0, &it) != ERROR(NOT_FOUND)) return 2;
+    if (table->table(table, &TWO, &content, 4) || all->boot->table(&TWO, &content)) return 3;
+    if (all->boot->pool(DATA, 100, &memory) || all->boot->free_pool(memory)) return 4;
+    return 0;''', b''):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual([one for one in smi.outside if (one.kind, one.size) != ('read', bits // 8)], [])
+
     def test_a_pointer_among_many_in_the_buffer_is_followed(self):
         """A pointer that is one of many values in the buffer covers its page like the first ones do"""
         more = '''
