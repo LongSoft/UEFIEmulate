@@ -30,7 +30,8 @@ python3 -m uefiemulate smm 33330000-0000-4000-8000-000000000000 --image bios.bin
 
 The module is a PE32 or TE file, or the GUID of a file in the image. The image is where the module
 sees the flash, with its end at 4 GB. If a volume ends with a volume top file, the last such volume is the end, and
-what follows it is left out.
+what follows it is left out. Of an image over 64 MB only the last 64 MB are at an address, and of one below 4 KB
+nothing is. The output says so.
 
 A module in packed data needs UEFIExtract of UEFITool 0.42 or later, which finds all files of an image. The emulator
 runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or if it is in the path of programs.
@@ -43,7 +44,7 @@ Data that UEFIExtract can't unpack is named on stderr, as the module may be in i
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take, a day (86400) at most |
 | `--log` | prints on stderr what happens on the way |
-| `--uefiextract PROGRAM` | where UEFIExtract is |
+| `--uefiextract PROGRAM` | where UEFIExtract is. A name without a folder is looked for in the path of programs, and then in the current folder |
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |
 | `--utef` | prints the result for programs, in UTEF, the exchange format of UEFITool. Its description is in UEFITool's `common/utef`. If nothing could run, the stream says why |
 
@@ -69,30 +70,39 @@ Only for `smm`:
 | Option | What it does |
 |---|---|
 | `--smi NUMBER` or `--smi GUID` | after the module ran, calls the handlers of this software SMI, by its number, or of this GUID. They are called in the order they were registered, until one returns success or an error. Those of the drivers that the module depends on are called too |
-| `--buffer FILE` | the buffer that the handlers get: the bytes of the file, in memory outside of SMRAM. A GUID handler gets the buffer and its size. A software SMI's handler gets the context that it registered with, and port B2h shows its number |
-| `--register NAME=VALUE` | a register that the processor saved, such as `RBX`. The value `buffer` is the address of the buffer. Can be given more than once |
+| `--buffer FILE` | a buffer in memory outside of SMRAM, with the bytes of the file, which can't be empty. A handler of a GUID gets it and its size. A handler of a software SMI only finds it by a register, see `--register` |
+| `--register NAME=VALUE` | a register that the processor saved, such as `RBX`. The value `buffer` is the address of the buffer, and needs `--buffer`. Can be given more than once |
+
+A handler of a software SMI gets what it gets on a board: the context that it registered with, and as its buffer an
+`EFI_MM_SW_CONTEXT`, with the number of the SMI and 0 for the processor and the data port. Port B2h shows the number
+too.
 
 After the result of the module, a call prints which handler ran, how it ended, the buffer after the call, and what it
 did outside of SMRAM:
 
 - `Outside: write 4 bytes at 8000000h, from the buffer` is an access to the buffer, or through a pointer that the
-  handler read from the buffer: a value of the size of a pointer and at least a page large, and the memory within a page
-  after it. What the caller of the SMI controls is listed as coming from the buffer. A write into SMRAM is not listed,
-  even through a pointer that the caller gave in a register, as SMRAM is the handler's own memory.
+  handler read from the buffer. Every value of the size of a pointer that is 1000h or more counts as a pointer, to the
+  page of memory that begins there. So a size or a number in the buffer can count as one too. A read or write through
+  such a pointer is listed in SMRAM as well, as the caller of the SMI chose the address.
 - `Outside: read 4 bytes at 8000000h, from code at 2000123h` is an access to memory outside of SMRAM and of the stack,
-  made by the instruction at the place given. What functions of the emulator do for themselves is not listed.
+  made by the instruction at the place given. What functions of the emulator do for themselves is not listed. Neither
+  is an access to SMRAM through a pointer that the caller gave in a register, as the emulator doesn't follow those.
 - `Outside: runs code at 1000h, from the buffer` is a call of code outside of SMRAM.
 - `Outside: calls LocateProtocol of the boot services, from code at 2000123h` is a call of a function of the emulator
   that is outside of SMRAM on a board: a service of DXE, or a function of a protocol of DXE.
+- `Outside: 12 more accesses are not listed` stands for those after the first 1000 different reads, or the first 1000
+  different writes and calls.
+- `Made up by the handler` is what "Made up" is for the module, see below, for this call alone.
 - `The handler never read the buffer` is printed when a buffer was given, and no handler read from it.
 
-Calls are listed only while a handler runs. The exit code follows the rule above, with 2 for a handler that returns an
-error and 1 when no handler is registered for the number or GUID.
+All of this is listed only while a handler runs. The exit code follows the rule below, with 2 for a handler that returns
+an error and 1 when no handler is registered for the number or GUID.
 
-With `--utef`, the call is a `call` line with `what` `handler`, what the handler did outside of SMRAM are `access` lines,
-and the buffer after the call is in the `state` line. An `access` through a pointer from the buffer has
+With `--utef`, the call is a `call` line with `what` `handler`, what the handler did outside of SMRAM are `access`
+lines, and the buffer after the call is in the `state` line. An `access` through a pointer from the buffer has
 `"x-through-buffer":true`, and a call of a function of the emulator has its name in `x-service`. Other lines about the
-handler, such as an `interface` that it didn't find, have `"x-handler":true`, as the entry has lines of these kinds too.
+handler, such as an `interface` that it didn't find, have `"x-handler":true`, as the entry has lines of these kinds
+too.
 
 A handler has the services of its MM system table, which find only MM protocols and give memory in SMRAM. It should not
 call the boot services (PI 1.10, IV-1.10), which only the entry of the driver has (IV-1.8), as that leaves SMRAM. If it
@@ -124,7 +134,7 @@ among the other drivers of the image:
 
 Many of them fail without their hardware. What they did until then stays, and the output says how each one ended, except
 for a needed driver that takes too long: the run starts again without it, and the output lists it as ending at the
-limit. An empty list of "Depends on" means that all protocols were there, not that they work as on a board. Without a
+limit. No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a
 tree of the image, the output says "Depends on: unknown" instead.
 
 ## What the result means
@@ -134,6 +144,14 @@ protocol that nobody installed isn't found, and a service that isn't written yet
 comes from the engine, and so do random numbers. Each of these is in the output, as "Made up" or "Not found". A module
 can take another way because of them, so look at these lines before you believe a result. After 300 names the rest is
 counted together, as "other places".
+
+For DXE and SMM drivers, some registers have a value that fits a board better than 0. They are "Made up" too: the
+timers at ports 408h, 508h, 808h and 1808h, at port 42h and at FED00000h go on, the serial ports at 3FDh and 2FDh are
+always ready, and the MSRs C0010064h to C001006Bh give the clock of the processor. A value from the command line goes
+before all of these.
+
+With `--log`, the first use of a register names the instruction, but for a register in memory only the start of the code
+around it: "first used in the code from".
 
 Some things are different from a board without a line in the output:
 
@@ -195,10 +213,33 @@ runner.close()
 interface. A protocol that an SMM driver installed inside SMM is not found by it, and `call()` raises `ValueError` for
 it. `close()` frees the memory of the emulated machine, which is a lot.
 
-For an SMM driver, `runner.smi(which, buffer=b'', registers=None)` calls its SMI handlers after `run()`, as `--smi` does.
-It returns `Smi(ending, buffer, outside)`, where `outside` is a list of `Access(kind, address, size, place, times)`:
-`kind` is `read`, `write` or `run`, and `place` is the address of the instruction, or `'buffer'`. It raises `ValueError`
-if no handler is registered for `which`.
+For an SMM driver, `runner.smi(which, buffer=b'', registers=None)` calls its SMI handlers after `run()`, as `--smi`
+does. It raises `ValueError` if no handler is registered for `which`, and else returns an `Smi`:
+
+| Field | What it is |
+|---|---|
+| `ending` | how the last handler that was called ended |
+| `buffer` | the bytes of the buffer after the call |
+| `outside`, `left_out` | the list of `Access`, and how many accesses it leaves out |
+| `made_up`, `codes`, `statuses`, `installed`, `missing`, `codes_left`, `notifications` | what a result of `run()` has too, for this call alone |
+| `lists_left` | how many entries these lists leave out, by the name of the list |
+| `read_buffer` | whether a handler read bytes of the buffer |
+| `owner` | the GUID of the driver whose handler was the last one, or `''` for the module |
+| `span` | where the buffer was: the address of its size, which is in front of it, and that of its end |
+
+An `Access` is something that a handler did outside of SMRAM, or through a pointer from the buffer:
+
+| Field | What it is |
+|---|---|
+| `kind` | `read`, `write` or `run` |
+| `address`, `size` | what it used. A call has the size 0 |
+| `place` | the address of the instruction, or `'buffer'` for the buffer and what a pointer from it leads to |
+| `times` | how often |
+| `service` | the name of the function of the emulator, if a call is one of these |
+| `code`, `owner` | the instruction that did it first, also if `place` is `'buffer'`, and the GUID of its driver, or `''` for the module |
+
+`Called` in the output of a driver, and `calls` in its result, count how often the first instruction of a function runs.
+A function that begins with a loop back to its start is counted for each turn.
 
 The value of a port, an MSR or a register in memory can be a function. It gets what the module writes, or `None` for a
 read, and returns what is read. A stand-in can be a function of the number of the called function and its arguments.
