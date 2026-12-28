@@ -355,22 +355,28 @@ class Machine:
 
     def device(self, name, start, end):
         """Says that registers are in this part of the memory. Their values are in `memory`"""
-        def register(address):
-            """(address of the register, and the bit in it). The engine takes one of 8 bytes as two of 4"""
-            whole = self.memory.get(address - 4)
-            is_half = address not in self.memory and isinstance(whole, int) and whole >> 32
-            return (address - 4, 32) if is_half else (address, 0)
-
         def read(_uc, offset, size, _):
-            address, bit = register(start + offset)
-            return self._get(self.memory, address, 'memory at %Xh' % address) >> bit & (1 << 8 * size) - 1
+            return self._get_register(start + offset, size)
 
         def write(_uc, offset, _size, value, _):
-            address, _ = register(start + offset)
-            self._set(self.memory, address, 'memory at %Xh' % address, value)
+            self._set_register(start + offset, value)
         self._claim(name, start, end - start, lambda: self.uc.mmio_map(start, end - start, read, None, write, None))
         self._devices.append((start, end))
         self.log('%s at %Xh to %Xh' % (name, start, end))
+
+    def _register(self, address):
+        """(address of the register, and the bit in it). The engine takes one of 8 bytes as two of 4"""
+        whole = self.memory.get(address - 4)
+        is_half = address not in self.memory and isinstance(whole, int) and whole >> 32
+        return (address - 4, 32) if is_half else (address, 0)
+
+    def _get_register(self, address, size):
+        address, bit = self._register(address)
+        return self._get(self.memory, address, 'memory at %Xh' % address) >> bit & (1 << 8 * size) - 1
+
+    def _set_register(self, address, value):
+        address, _ = self._register(address)
+        self._set(self.memory, address, 'memory at %Xh' % address, value)
 
     def is_device(self, address):
         return any(start <= address < end for start, end in self._devices)
@@ -454,12 +460,12 @@ class Machine:
     def get(self, address, size):
         """What a module would read there: a register, or memory"""
         if self.is_device(address):
-            return self._get(self.memory, address, 'memory at %Xh' % address, size)
+            return self._get_register(address, size)
         return self.number(address, size)
 
     def set(self, address, value, size):
         if self.is_device(address):
-            self._set(self.memory, address, 'memory at %Xh' % address, value)
+            self._set_register(address, value)
         else:
             self.put(address, value, size)
 

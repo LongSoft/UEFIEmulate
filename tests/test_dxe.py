@@ -112,6 +112,20 @@ class Memory(drivers.Drivers):
     return 0;''', memory={0x90000000: 0x1122334455667788, 0x90000008: 5}):
             self.assertEqual(result.made_up, {})
 
+    def test_upper_half_of_a_register_by_a_service(self):
+        for result in self.check('''
+    static const Guid IO = { 0xAD61F191, 0xAE5F, 0x4C0E, { 0xB9, 0xFA, 0xE8, 0x69, 0xD2, 0x88, 0xC6, 0x4F } };
+    size (**it)(void*, size, u64, size, void*) = 0;
+    u32 half = 0;
+    u64 both = 0;
+    CHECK(boot->locate(&IO, 0, (void**)&it) == 0);
+    CHECK(it[0](it, 2, 0x90000004, 1, &half) == 0 && half == 0x11223344);
+    CHECK(it[0](it, 2, 0x90000000, 1, &half) == 0 && half == 0x55667788);
+    CHECK(it[0](it, 3, 0x90000000, 1, &both) == 0 && both == 0x1122334455667788);
+    CHECK(it[1](it, 2, 0x90000004, 1, &half) == 0);
+    return 0;''', memory={0x90000000: 0x1122334455667788}):
+            self.assertEqual(result.made_up, {})
+
     def test_register_read_by_a_write_to_flash(self):
         """Flash refuses the write, and the read of the same instruction counts once"""
         for result in self.check('''
