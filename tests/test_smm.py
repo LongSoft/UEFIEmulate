@@ -608,6 +608,26 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                     self.assertIn(('write', 0x8000000, smm.BUFFER), [(one.kind, one.address, one.place)
                                                                      for one in smi.outside])
 
+    def test_two_handlers_outside(self):
+        """Each of them is called from SMRAM, and is listed"""
+        body = '''
+    static const u8 CODE[] = { 0xB8, 5, 0, 0, 0, 0xC3 };  /* mov eax, 5; ret, so that the next one is called too */
+    u8* it[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        void* handle = 0;
+        CHECK(boot->pool(4, 0x1000, (void**)&it[i]) == 0);
+        for (size k = 0; k < sizeof(CODE); k++) ((volatile u8*)it[i])[k] = CODE[k];
+        CHECK(smm->handler((void*)it[i], &ONE, &handle) == 0);
+    }
+    return 0;'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(build(body, bits=bits))
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                smi = runner.smi(ONE)
+                self.assertEqual([(one.kind, one.address) for one in smi.outside],
+                                 [('run', one.function) for one in result.handlers])
+
     def test_ports_are_no_memory(self):
         """The number of a port is no address"""
         for bits, smi in self.calls('u8 value; return table->ports.read(&table->ports, 0, 0xB2, 1, &value);', b''):

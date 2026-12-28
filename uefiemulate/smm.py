@@ -451,7 +451,7 @@ class Smm(dxe.Dxe):
         self.saved, self.number = {**previous, **saved}, which if is_number else None
         if is_number:
             self.machine.ports[SMI_PORT] = which
-        self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
+        self._seen, self._taken = collections.Counter(), []
         self._makers = {}  # {what is seen: (the code that did it first, the name of its driver)}
         self._span, self._data_range = (base, base + size + len(buffer)), (data, data + len(buffer))
         self._read_buffer = False  # Whether a read reached the bytes of the buffer, and not only its size
@@ -524,6 +524,7 @@ class Smm(dxe.Dxe):
             else:
                 arguments = (handle, 0, data, base)
             self._last_owner = self.owners[handle].name
+            self._here, self._was_inside = None, True  # The caller of the handlers is in SMRAM
             with self._running(self.owners[handle]):
                 ending = self._with_driver(self._call_code(one.function, *arguments))
             if ending.kind != 'returned':
