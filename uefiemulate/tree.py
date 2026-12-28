@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """The files of an image, also those in packed data, as UEFIExtract finds them"""
 import collections
+import hashlib
 import os
 import shutil
 import subprocess
@@ -28,32 +29,39 @@ class NoTree(ValueError):
 
 
 class Section:
-    """`module` is its code, if it has some"""
+    """`code` is where its code is, if it has some. Bytes are only made for those who ask, as sections can lie in each
+    other"""
     def __init__(self, item, data, inside):
         self.kind, self.sections = item.get('number'), [one for one in inside if isinstance(one, Section)]
         self._data, self._at, self._header, self._body = data, item['at'], item['header'], item['body']
-        code = [one for one in inside if isinstance(one, bytes)]
-        self.module = None
+        code = [one for one in inside if isinstance(one, memoryview)]
+        self.code = None
         if self.kind in CODE:
-            self.module = code[0] if code else self.body
+            self.code = code[0] if code else self._view
 
     @property
     def header(self):
         return bytes(self._data[self._at:self._at + self._header])
 
     @property
-    def body(self):
+    def _view(self):
         start = self._at + self._header
-        return bytes(self._data[start:start + self._body])
+        return self._data[start:start + self._body]
+
+    @property
+    def body(self):
+        return bytes(self._view)
 
 
 class File:
-    """`volume` is the number of its volume in the tree, and `reference` points to it in a stream"""
+    """`volume` is the number of its volume in the tree, and `reference` points to it in a stream. `content` is a view
+    of the data of the tree"""
     def __init__(self, item, sections, content, volume):
         self.guid, self.name, self.kind = item.get('guid', ''), _printable(item.get('text', '')), item.get('number')
         self.sections, self.volume, self.reference = sections, volume, utef.reference_to(item)
         self.content, self._header = content, item['header']
-        self.module = next((one.module for one in self._all(sections) if one.module is not None), None)
+        self.code = next((one.code for one in self._all(sections) if one.code is not None), None)
+        self._module = None
 
     def _all(self, sections):
         for one in sections:
@@ -65,8 +73,15 @@ class File:
         return [one.body for one in self._all(self.sections) if one.kind == kind]
 
     @property
+    def module(self):
+        """The bytes of its code, or None"""
+        if self._module is None and self.code is not None:
+            self._module = bytes(self.code)
+        return self._module
+
+    @property
     def body(self):
-        return self.content[self._header:]
+        return bytes(self.content[self._header:])
 
     @property
     def raw(self):
@@ -112,7 +127,7 @@ def _tree(stream, data):
         inside[item['path'].rpartition('.')[0]].append(item)
 
     def content(item):
-        return bytes(data[item['at']:item['at'] + utef.size_of(item)])
+        return data[item['at']:item['at'] + utef.size_of(item)]
 
     def sections(path, depth=0):
         if depth > MOST_NESTED_SECTIONS:
@@ -121,7 +136,7 @@ def _tree(stream, data):
                                                                         if i['type'] == 'executable-image')])
                 for one in inside[path] if one['type'] == 'section']
 
-    files, volumes, places, known = [], [], {}, collections.defaultdict(list)
+    files, volumes, places, known = [], [], {}, set()
     for item in items:
         path = item['path']
         if item['type'] == 'volume':
@@ -134,11 +149,16 @@ def _tree(stream, data):
             volume = places[path.rpartition('.')[0]]
             file = File(item, sections(path), content(item), volume)
             volumes[volume].files.append(file)
-            same = file.module or file.content
-            if same not in known[file.guid]:
-                known[file.guid].append(same)
+            same = file.guid, hashlib.sha256(file.code or file.content).digest()
+            if same not in known:
+                known.add(same)
                 files.append(file)
     return Tree(files, volumes, _problems(stream, items), stream.start['image'])
+
+
+def _key(line):
+    """What only one item has"""
+    return utef.place_of(line), line['type']
 
 
 def _problems(stream, items):
@@ -157,15 +177,15 @@ def _problems(stream, items):
     for item in packed:
         found.append('data in %s is packed with %s, and could not be unpacked'
                      % (place(item['path']), _printable(str(item['packing']))))
-    known = {(str(item['place']), item['type']) for item in packed}
+    known = {_key(item) for item in packed}
+    by_key = {_key(item): item for item in items}
     for line in stream.lines:
         if line['kind'] == 'message' and line.get('level') == 'error':
             about = line.get('item')
             if about is None:
                 found.append(_printable(str(line.get('text'))))
-            elif (str(about['place']), about['type']) not in known:
-                item, _ = utef.find(items, about)
-                found.append('%s: %s' % (place(item['path']), _printable(str(line.get('text')))))
+            elif _key(about) not in known:  # The item is there, as the stream could not be used without it
+                found.append('%s: %s' % (place(by_key[_key(about)]['path']), _printable(str(line.get('text')))))
     return found
 
 

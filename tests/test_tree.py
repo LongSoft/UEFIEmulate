@@ -4,6 +4,8 @@ import os
 import stat
 import sys
 import tempfile
+import time
+import tracemalloc
 import unittest
 import unittest.mock
 
@@ -109,9 +111,53 @@ def nested_sections(count):
         path += '.0'
         items.append({'kind': 'item', 'path': path, 'type': 'section', 'subtype': 'unknown', 'number': 2, 'at': 4 * k,
                       'header': 4, 'body': size - 4 * k - 4, 'place': [{'at': 4 * k, 'size': size - 4 * k}]})
+    return stream_of(items, data)
+
+
+def stream_of(items, data):
     start = {'kind': 'start', 'format': 'utef', 'version': 1, 'content': 'tree', 'image': trees.described(data),
              'data': trees.described(data), 'program': 'A', 'program_version': '1'}
     return utef.write(start, items, {'kind': 'end', 'exit': 'done', 'exit_code': 0}), data
+
+
+class Hostile(unittest.TestCase):
+    """Trees that nobody makes but to take the time or the memory of the program"""
+    def test_items_in_each_other(self):
+        """Each of them has nearly all of the image, which is there one time"""
+        size, path = 0x1000000, '0'
+        items = [{'kind': 'item', 'path': '0', 'type': 'image', 'subtype': 'uefi', 'at': 0, 'header': 0,
+                  'body': size, 'place': [{'at': 0, 'size': size}]}]
+        for row in range(40 * 3):
+            path, at, kind = path + '.0', 24 * row, ('volume', 'file', 'section')[row % 3]
+            items.append({'kind': 'item', 'path': path, 'type': kind, 'subtype': 'unknown', 'at': at, 'header': 24,
+                          'body': size - at - 24, 'place': [{'at': at, 'size': size - at}]})
+            if kind != 'volume':
+                items[-1]['number'] = 0x10 if kind == 'section' else 7
+        content, data = stream_of(items, bytes(size))
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        found = tree.read(content, data)
+        self.assertEqual((len(found.volumes), len(found.files)), (40, 40))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 0x4000000)
+        self.assertEqual(len(found.files[-1].module), size - 40 * 72)
+
+    def test_many_problems_and_items(self):
+        count = 5000
+        size = 24 * count
+        items = [{'kind': 'item', 'path': '0', 'type': 'image', 'subtype': 'uefi', 'at': 0, 'header': 0,
+                  'body': size, 'place': [{'at': 0, 'size': size}]}]
+        items.append(dict(items[0], path='0.0', type='volume', subtype='ffs2'))
+        for row in range(count):
+            items.append({'kind': 'item', 'path': '0.0.%d' % row, 'type': 'file', 'subtype': 'freeform', 'guid': ONE,
+                          'number': 2, 'at': 24 * row, 'header': 24, 'body': 0,
+                          'place': [{'at': 24 * row, 'size': 24}]})
+        problems = [{'kind': 'message', 'level': 'error', 'code': 'A-1', 'text': 'wrong',
+                     'item': utef.reference_to(item)} for item in items[2:]]
+        content, data = stream_of(items + problems, os.urandom(size))
+        started = time.monotonic()
+        found = tree.read(content, data)
+        self.assertEqual((len(found.files), found.problems), (count, [ONE + ': wrong'] * count))
+        self.assertLess(time.monotonic() - started, 2)
 
 
 class Damaged(unittest.TestCase):
@@ -125,6 +171,24 @@ class Damaged(unittest.TestCase):
         if last:
             del lines[index + 1:-1]
         return tree.read(b''.join(json.dumps(line).encode() + b'\n' for line in lines), data)
+
+    def test_no_control_characters_in_messages(self):
+        """What a stream says never acts on the terminal"""
+        wrong = 'x\x1b]0;x\x07\u202e'
+        for name in ('path', 'kind', 'type', 'subtype', 'guid', 'text', 'number', 'at', 'place', wrong):
+            for value in (wrong, [wrong], {wrong: wrong}):
+                with self.subTest(name=name, value=value):
+                    try:
+                        found = self.read(lambda line, name=name, value=value: line.__setitem__(name, value))
+                        shown = ' '.join(found.problems + [found.files[0].title])
+                    except tree.NoTree as error:
+                        shown = str(error)
+                    self.assertTrue(shown.isprintable(), ascii(shown))
+
+    def test_guids_in_lower_case(self):
+        """The format has none, so one that is looked for in upper case is never missed for that"""
+        with self.assertRaisesRegex(tree.NoTree, 'guid'):
+            self.read(lambda line: line.__setitem__('guid', 'ABCD0000-0000-4000-8000-000000000000'.lower()))
 
     def test_text_and_guid_of_a_file(self):
         for name, value in (('text', 5), ('text', ['X']), ('guid', 'abc'), ('number', None)):
