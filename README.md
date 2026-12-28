@@ -44,8 +44,8 @@ Data that UEFIExtract can't unpack is named on stderr, as the module may be in i
 | `--seconds N` | how long the entry and each notification may take |
 | `--log` | prints on stderr what happens on the way |
 | `--uefiextract PROGRAM` | where UEFIExtract is |
-| `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it |
-| `--utef` | prints the result for programs, in UTEF, the exchange format of UEFITool. Its description is in UEFITool's `common/utef` |
+| `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |
+| `--utef` | prints the result for programs, in UTEF, the exchange format of UEFITool. Its description is in UEFITool's `common/utef`. If nothing could run, the stream says why |
 
 Only for `pei`:
 

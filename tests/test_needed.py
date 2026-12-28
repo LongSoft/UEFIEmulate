@@ -351,7 +351,7 @@ class Needed(drivers.Drivers):
         image = images.volume([file(ONE, main, push(TWO)), file(TWO, other)], 0x40000)
         runner, result = self.run_one(main, image, stand_ins={ONE: 0})
         self.assertEqual(result.stand_ins_before, [ONE])
-        content = report.as_stream(result, 0, {}, None, [])
+        content = report.as_stream(result, 0, {}, report.described(image), [])
         self.assertEqual(schema.faults(content), [])
         self.assertIn({'kind': 'interface', 'guid': ONE, 'change': 'stand-in', 'x-before': True},
                       utef.read(content).lines)

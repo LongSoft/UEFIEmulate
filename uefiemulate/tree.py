@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 from uefiemulate import utef
+from uefiemulate.volumes import FILE_HEADER
 
 DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12)
 PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
@@ -86,7 +87,7 @@ def _printable(text):
 
 
 def read(content, data):
-    """The Tree in a stream of UTEF and its data file. Raises NoTree"""
+    """The Tree in a stream of UTEF and its data file, which can be given as bytes or as a path. Raises NoTree"""
     try:
         stream = utef.read(content, data)
     except utef.Refused as error:
@@ -96,9 +97,12 @@ def read(content, data):
         raise NoTree('UEFIExtract has a problem: %s' % _printable(str(problem.get('text'))))
     if stream.start['content'] != 'tree':
         raise NoTree('this is no tree in UTEF, but %s' % _printable(stream.start['content']))
-    if data is None:
+    if stream.data is None:
         raise NoTree('the tree has no data file')
-    return _tree(stream, memoryview(data))
+    found = _tree(stream, memoryview(stream.data))
+    if stream.behind:
+        found.problems.append('behind the tree: %s' % stream.behind)
+    return found
 
 
 def _tree(stream, data):
@@ -125,6 +129,8 @@ def _tree(stream, data):
             place = item['place'][0]['at'] if len(item['place']) == 1 else None
             volumes.append(Volume(item.get('guid', ''), [], content(item), place))
         elif item['type'] == 'file' and path.rpartition('.')[0] in places:
+            if utef.size_of(item) < FILE_HEADER:  # The header is read from the bytes of the file
+                raise NoTree('the file %s is shorter than its header' % path)
             volume = places[path.rpartition('.')[0]]
             file = File(item, sections(path), content(item), volume)
             volumes[volume].files.append(file)
@@ -184,12 +190,7 @@ def extract(image, program):
         except OSError as error:
             raise NoTree('%s: %s' % (program, error.strerror)) from None
         try:
-            with open(os.path.join(folder, STREAM_DATA), 'rb') as f:
-                data = f.read()
-        except OSError:
-            data = None
-    try:
-        return read(done.stdout, data)
-    except NoTree as error:
-        said = _printable(done.stderr.decode('utf-8', 'replace').strip().partition('\n')[0])
-        raise NoTree('%s: %s' % (program, error if done.stdout or not said else said)) from None
+            return read(done.stdout, os.path.join(folder, STREAM_DATA))
+        except NoTree as error:
+            said = _printable(done.stderr.decode('utf-8', 'replace').strip().partition('\n')[0])
+            raise NoTree('%s: %s' % (program, error if done.stdout or not said else said)) from None

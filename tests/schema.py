@@ -4,7 +4,9 @@ import json
 import os
 import re
 
-with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'utef', 'utef.schema.json'), 'rb') as f:
+from uefiemulate import utef_fields
+
+with open(os.path.join(os.path.dirname(utef_fields.__file__), 'utef.schema.json'), 'rb') as f:
     SCHEMA = json.load(f)
 
 

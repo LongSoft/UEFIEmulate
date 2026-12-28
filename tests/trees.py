@@ -11,7 +11,7 @@ if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import images
-from uefiemulate import utef, volumes
+from uefiemulate import utef, utef_fields, volumes
 
 
 class _Tree:
@@ -24,6 +24,8 @@ class _Tree:
     def add(self, path, base, outer, kind, at, header, body, **more):
         """Its place is in the area from base on, which the items `outer` lead to"""
         place = outer + [{'at': at - base, 'size': header + body}]
+        if kind in utef_fields.WITH_SUBTYPE:
+            more['subtype'] = 'unknown'
         self.lines.append(dict(kind='item', path=path, type=kind, **more, at=at, header=header, body=body, place=place))
         return self.lines[-1]
 

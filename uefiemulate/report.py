@@ -7,7 +7,9 @@ from uefiemulate import events, pei, smm, statuses, utef
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
+WRONG_ARGUMENTS, WRONG_FILE = 'wrong-arguments', 'wrong-file'  # The words for WRONG
 MAIN = 1  # The number of the module that the user named
+LATER_BOOT_MODE = 0  # What the HOBs tell drivers that run after PEI
 
 
 def exit_code(result):
@@ -147,7 +149,21 @@ def _call(what, ending, bits, module=MAIN, **more):
     if ending.kind == 'returned':
         name = statuses.name_of(ending.value, bits)
         return dict(line, status=_hex(ending.value), **({'status_name': name} if name else {}))
-    return dict(line, address=_hex(ending.address), reason=ending.reason)
+    return dict(line, address=_hex(ending.address), reason=ending.reason or ending.kind)
+
+
+def _message(code, text, level='info', **more):
+    return {'kind': 'message', 'level': level, 'code': code, 'text': text, **more}
+
+
+def _notification(cause, ending, bits, module=MAIN):
+    """A call. One that has no GUID, as an event was signaled or a timer ended, has no place there, and is a message"""
+    guid = _guid_of(cause)
+    if guid:
+        return _call('notification', ending, bits, module, guid=guid)
+    is_fine = ending.kind == 'returned' and not statuses.is_error(ending.value, bits)
+    return _message('notification-without-guid', 'Notification for %s: %s' % (cause, text_of(ending, bits)),
+                    'info' if is_fine else 'warning', module=module)
 
 
 def _interfaces(change, guids, **more):
@@ -169,13 +185,10 @@ def _dxe_lines(result, module):
         lines += [{name: value for name, value in line.items() if value},
                   _call('entry', driver.ending, result.bits, number)]
     lines += [_call('entry', result.ending, result.bits)]
-    for name, ending in result.notifications:
-        guid = _guid_of(name)
-        lines.append(_call('notification', ending, result.bits, **({'guid': guid} if guid else {})))
-    for name, ending, owner in result.notifications_before:  # Under the number of its driver, if that is listed
-        number, guid = numbers.get(owner), _guid_of(name)
-        if number:
-            lines.append(_call('notification', ending, result.bits, number, **({'guid': guid} if guid else {})))
+    lines += [_notification(cause, ending, result.bits) for cause, ending in result.notifications]
+    for cause, ending, owner in result.notifications_before:  # Under the number of its driver, if that is listed
+        if numbers.get(owner):
+            lines.append(_notification(cause, ending, result.bits, numbers[owner]))
     lines += _interfaces('unmet', result.unmet or [], module=MAIN)
     lines += _interfaces('installed', result.installed, module=MAIN)
     for guid, provider in result.found:
@@ -186,12 +199,16 @@ def _dxe_lines(result, module):
                              function=function, times=times)
     lines += _interfaces('waited-for', filter(None, map(_guid_of, result.waits_for)), module=MAIN)
     if events.A_TIMER in result.waits_for:
-        lines.append({'kind': 'message', 'level': 'info', 'code': 'timer-pending',
-                      'text': 'A notification for a timer never came, as no time passes'})
-    lines += [{'kind': 'variable', 'module': MAIN, 'guid': guid, 'name': name, 'change': what}
-              for guid, name, what in result.variables]
+        lines.append(_message('timer-pending', 'A notification for a timer never came, as no time passes'))
+    lines += [_variable(*one) for one in result.variables]
     return lines + [{'kind': 'handler', 'module': MAIN, 'how': one.kind, **_handler_number(one),
                      'function': _hex(one.function)} for one in _handlers(result)]
+
+
+def _variable(guid, name, change):
+    if not name:
+        return _message('variable-without-name', 'Variable: %s one with no name of %s' % (change, guid), module=MAIN)
+    return {'kind': 'variable', 'module': MAIN, 'guid': guid, 'name': name, 'change': change}
 
 
 def _handler_number(handler):
@@ -212,24 +229,38 @@ def _guid_of(name):
     return next((guid for guid, group in events.NAMES.items() if group == name), None)
 
 
+def _start_line(image):
+    return {'kind': 'start', 'format': utef.FORMAT, 'version': utef.VERSION, 'content': 'run',
+            'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
+
+
 def as_stream(result, exit_code, module, image, problems):
     """`module` is what its line says next to its number, `image` is described(), or None without one"""
-    start = {'kind': 'start', 'format': utef.FORMAT, 'version': utef.VERSION, 'content': 'run',
-             'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
+    start = _start_line(image)
     is_pei = isinstance(result, pei.Result)
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
-    lines += [{'kind': 'code', 'type': _hex(kind), 'value': _hex(value), **({'x-times': times} if times > 1 else {})}
+    lines += [{'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value), 'x-times': times}
+              if times > 1 else {'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value)}
               for (kind, value), times in result.statuses.items()]
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in result.ports]
+    if result.codes_left:
+        text = 'Port 80h: %d more codes are not listed' % result.codes_left
+        lines.append(_message('codes-left-out', text, 'warning'))
     if is_pei:
-        lines += [{'kind': 'hob', 'type': kind, 'bytes': content.hex()} for kind, content in result.hobs]
+        lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex()} for kind, content in result.hobs]
     lines += [{'kind': 'service', 'module': MAIN, 'name': name, 'times': n} for name, n in result.services.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in result.made_up.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times, 'x-before': True}
               for name, times in result.made_up_before.items()]
-    lines += [{'kind': 'state', **({'boot_mode': _hex(result.boot_mode)} if is_pei else {}),
+    lines += [{'kind': 'state', 'boot_mode': _hex(result.boot_mode if is_pei else LATER_BOOT_MODE),
                'ignored_writes': result.ignored_writes}]
-    lines += [{'kind': 'message', 'level': 'warning', 'code': 'image-problem', 'text': text} for text in problems]
+    lines += [_message('image-problem', text, 'warning') for text in problems]
     return utef.write(start, lines, {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})
+
+
+def problem_stream(text, word):
+    """What a program gets if nothing ran, with the word for the reason"""
+    return utef.write(_start_line(None), [{'kind': 'problem', 'text': text}],
+                      {'kind': 'end', 'exit': word, 'exit_code': WRONG})

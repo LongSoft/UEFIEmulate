@@ -8,7 +8,7 @@ import shutil
 import sys
 import uuid
 
-from uefiemulate import dxe, events, pei, report, smm, tree, volumes
+from uefiemulate import dxe, events, pei, report, smm, tree, utef_lines, volumes
 from uefiemulate.report import WRONG
 
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
@@ -31,7 +31,10 @@ describes is 0 or missing for the module, and the output says so.'''
 
 
 class Unusable(Exception):
-    """Something the user gave can't be used, and why"""
+    """Something the user gave can't be used, and why. `word` is what UTEF calls the reason"""
+    def __init__(self, reason, word=report.WRONG_ARGUMENTS):
+        super().__init__(reason)
+        self.word = word
 
 
 class Parser(argparse.ArgumentParser):
@@ -169,12 +172,12 @@ def add_options(one, interface):
     one.add_argument('--tree-data', metavar='FILE', help='the data file that belongs to it')
 
 
-def read(path):
+def read(path, most=-1):
     try:
         with open(path, 'rb') as f:
-            return f.read()
+            return f.read(most)
     except OSError as error:
-        raise Unusable('%s: %s' % (path, error.strerror)) from None
+        raise Unusable('%s: %s' % (path, error.strerror), report.WRONG_FILE) from None
 
 
 def unpacked_module(image, guid):
@@ -194,7 +197,7 @@ def tree_of(image, a):
     if a.tree:
         if not a.tree_data:
             raise Unusable('--tree needs the data file too, with --tree-data')
-        found = tree.read(read(a.tree), read(a.tree_data))
+        found = tree.read(read(a.tree, utef_lines.MOST_STREAM_BYTES + 1), a.tree_data)
         if image:
             known = report.described(image)  # Only these fields are compared: a reader skips the others
             if {key: (found.image or {}).get(key) for key in known} != known:
@@ -275,7 +278,7 @@ def run(arguments):
     try:
         found = named(a)
     except tree.NoTree as error:
-        raise Unusable(error) from None
+        raise Unusable(error, report.WRONG_FILE) from None
     try:
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except ValueError as error:
@@ -284,17 +287,13 @@ def run(arguments):
         result = runner.run(found.module)
         called = runner.smi(smi, buffer, dict(registers)) if smi is not None else None
     except ValueError as error:
-        raise Unusable('%s: %s' % (a.module, error)) from None
+        raise Unusable('%s: %s' % (a.module, error), report.WRONG_FILE) from None
     finally:
         runner.close()
     code = report.exit_code(result)
     if called is not None and report.smi_code(called, result.bits) != report.RETURNED:
         code = report.ENDED_OTHERWISE
     if a.utef:
-        if result.codes_left:
-            raise Unusable('--utef can\'t hold the codes that the module showed past those listed: leave out --utef')
-        if any(name == '' for _, name, _ in getattr(result, 'variables', ())):
-            raise Unusable("--utef can't write a variable with no name: leave out --utef")
         described = report.described(found.image) if found.image else None
         sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))
     else:
@@ -312,6 +311,8 @@ def main(arguments=None):
         return run(arguments)
     except Unusable as error:
         print('uefiemulate: %s' % error, file=sys.stderr)
+        if '--utef' in (sys.argv[1:] if arguments is None else arguments):
+            sys.stdout.buffer.write(report.problem_stream(str(error), error.word))
         return WRONG
 
 

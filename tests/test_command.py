@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 import uuid
@@ -18,7 +19,7 @@ import test_smm
 import trees
 import uefiemulate
 from uefiemulate import __main__ as command
-from uefiemulate import utef
+from uefiemulate import utef, utef_lines
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
@@ -86,8 +87,8 @@ class Command(unittest.TestCase):
             {'kind': 'call', 'module': 1, 'what': 'entry', 'ending': 'returned', 'status': '0x7',
              'status_name': 'warn-reset-required'},
             {'kind': 'interface', 'guid': TWO, 'change': 'missing', 'module': 1},
-            {'kind': 'code', 'type': '0x2', 'value': '0x4711'}, {'kind': 'code', 'port': '0x80', 'value': '0x42'},
-            {'kind': 'hob', 'type': 4, 'bytes': '0500000000000000'},
+            {'kind': 'code', 'code_type': '0x2', 'value': '0x4711'}, {'kind': 'code', 'port': '0x80', 'value': '0x42'},
+            {'kind': 'hob', 'number': 4, 'bytes': '0500000000000000'},
             {'kind': 'service', 'module': 1, 'name': 'ReportStatusCode', 'times': 1},
             {'kind': 'service', 'module': 1, 'name': 'LocatePpi', 'times': 1},
             {'kind': 'service', 'module': 1, 'name': 'CreateHob', 'times': 1},
@@ -99,29 +100,52 @@ class Command(unittest.TestCase):
         body = '(*pei)->report(pei, 2, 0x4711, 0, 0, 0); (*pei)->report(pei, 2, 0x4711, 0, 0, 0); return 0;'
         code, lines = self.stream(self.file('module.efi', self.module(body)))
         self.assertEqual(code, 0)
-        self.assertEqual([line.get('x-times') for line in lines if 'type' in line], [2])
+        self.assertEqual([line.get('x-times') for line in lines if 'code_type' in line], [2])
 
-    def test_utef_refuses_a_variable_with_no_name(self):
-        """UTEF has no text for a variable whose name is empty, so a run that asks for one is refused"""
+    def test_utef_of_a_variable_with_no_name(self):
+        """A line for a variable always has a name, so this use is told as a message"""
         body = 'u16 name[1] = { 0 }; u32 attributes = 0; size bytes = 0;' \
                ' system->runtime->variable(name, &ONE, &attributes, &bytes, 0); return 0;'
-        path = self.file('module.efi', drivers.build(body))
-        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
-            code = command.main(['dxe', path, '--utef'])
-        out.flush()
-        self.assertEqual((code, out.buffer.getvalue()), (1, b''))
-        self.assertIn("--utef can't write a variable with no name", errors.getvalue())
+        code, lines = self.stream(self.file('module.efi', drivers.build(body)), kind='dxe')
+        self.assertEqual((code, [line for line in lines if line['kind'] == 'variable']), (0, []))
+        found = [line for line in lines if line['kind'] == 'message']
+        self.assertEqual([(line['code'], line['level'], line['module']) for line in found],
+                         [('variable-without-name', 'info', 1)])
+        self.assertIn(ONE, found[0]['text'])
 
-    def test_utef_refuses_codes_past_the_limit(self):
-        """UTEF holds all the codes that a module shows, so a module that shows more than those listed is refused"""
+    def test_utef_of_codes_past_the_limit(self):
+        """Those that are listed are there, and a message has the number of the others"""
         path = self.file('module.efi', self.module('u32 i; for (i = 0; i < 12000; i++) post(i & 0xFF); return 0;'))
-        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
-            code = command.main(['pei', path, '--utef'])
-        out.flush()
-        self.assertEqual((code, out.buffer.getvalue()), (1, b''))
-        self.assertIn("--utef can't hold the codes", errors.getvalue())
+        code, lines = self.stream(path)
+        self.assertEqual((code, sum(line['kind'] == 'code' for line in lines)), (0, 10000))
+        found = [line for line in lines if line['kind'] == 'message']
+        self.assertEqual([(line['code'], line['level']) for line in found], [('codes-left-out', 'warning')])
+        self.assertIn('2000 more', found[0]['text'])
+
+    def test_utef_of_notifications_without_a_guid(self):
+        """A call of the kind notification always has the GUID that it was for. Others are told as messages"""
+        body = 'void* e = 0; boot->event(0x200, 8, told, 0, &e); boot->signal(e); return 0;'
+        told = 'static void told(void* event, void* context) { (void)event; (void)context; }'
+        for bits in (32, 64):
+            path = self.file('module.efi', drivers.build(body, told, bits))
+            with self.subTest(bits=bits):
+                code, lines = self.stream(path, kind='dxe')
+                self.assertEqual((code, [line['what'] for line in lines if line['kind'] == 'call']), (0, ['entry']))
+                found = [line for line in lines if line['kind'] == 'message']
+                self.assertEqual([(line['code'], line['level'], line['module']) for line in found],
+                                 [('notification-without-guid', 'info', 1)])
+                self.assertIn('SignalEvent', found[0]['text'])
+
+    def test_utef_when_nothing_ran(self):
+        """A program gets a stream that says why, and the exit code"""
+        damaged = self.file('module.efi', b'MZ' + bytes(100))
+        for arguments, word in (([damaged], 'wrong-file'), (['no-such-file'], 'wrong-file'), ([ONE], 'wrong-arguments'),
+                                ([damaged, '--seconds', 'x'], 'wrong-arguments')):
+            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()) as errors:
+                code, lines = self.stream(*arguments)
+                self.assertEqual((code, [line['kind'] for line in lines]), (1, ['start', 'problem', 'end']))
+                self.assertEqual(lines[-1]['exit'], word)
+                self.assertIn(lines[1]['text'], errors.getvalue())
 
     def test_stand_in_calls_are_logged_up_to_a_limit(self):
         """A stand-in function that a module calls again and again is logged up to a limit, and then no more"""
@@ -220,6 +244,32 @@ class Command(unittest.TestCase):
             code, _, errors = self.run_it(ONE, *arguments)
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
+
+    def test_tree_from_a_pipe(self):
+        """The stream can come through one, and its data can't"""
+        content, data = trees.tree(self.packed_image())
+        stream, data = self.file('image.utef', content), self.file('image.utef.data', data)
+        pipe = os.path.join(os.path.dirname(stream), 'pipe')
+        os.mkfifo(pipe)
+
+        def fill():
+            with open(pipe, 'wb') as f:
+                f.write(content)
+        writer = threading.Thread(target=fill)
+        writer.start()
+        self.assertEqual(self.run_it(ONE, '--tree', pipe, '--tree-data', data)[0], 0)
+        writer.join()
+        code, _, errors = self.run_it(ONE, '--tree', stream, '--tree-data', pipe)
+        self.assertEqual(code, 1)
+        self.assertIn('no regular file', errors)
+
+    def test_tree_that_is_too_large(self):
+        content, data = trees.tree(self.packed_image())
+        arguments = ['--tree', self.file('image.utef', content), '--tree-data', self.file('image.utef.data', data)]
+        for less, wanted in ((0, 0), (1, 1)):
+            with unittest.mock.patch.object(utef_lines, 'MOST_STREAM_BYTES', len(content) - less):
+                code, _, errors = self.run_it(ONE, *arguments)
+            self.assertEqual((code, 'more than' in errors), (wanted, bool(less)))
 
     def test_tree_with_a_field_of_its_image_that_is_not_known(self):
         """A reader skips the fields that it doesn't know, also in the image of a tree"""
@@ -631,9 +681,10 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
                ' { return 0; }'
         path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more))
-        code, out, errors = self.run_it(path, '--smi', ONE, '--utef', kind='smm')
-        self.assertEqual((code, out), (1, ''))
-        self.assertIn('--utef', errors)
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            code, lines = self.stream(path, '--smi', ONE, kind='smm')
+        self.assertEqual((code, lines[-1]['exit']), (1, 'wrong-arguments'))
+        self.assertIn('--utef', errors.getvalue())
 
     def test_wrong_arguments_of_a_driver(self):
         path = self.file('module.efi', drivers.build('return 0;'))
