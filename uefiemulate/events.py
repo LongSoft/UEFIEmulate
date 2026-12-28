@@ -114,13 +114,13 @@ class Events:
         if due is None:
             return then()
         event, cause, length = due
-        before, depth = (self.level, self.chain), len(self.running)
-        self.level, self.chain = event.running_level, length
+        before, depth = (self.level, self.chain, self.shown), len(self.running)
+        self.level, self.chain, self.shown = event.running_level, length, {}
         self.running.append(event.owner)
 
         def after(value):
             del self.running[depth:]
-            self.level, self.chain = before
+            self.level, self.chain, self.shown = before
             self._note_ending(event, cause, Ending('returned', value if event.has_status else 0, event.function, ''))
             return self._run_due(then)
         return self.machine.invoke(event.function, event.arguments, after)
@@ -134,7 +134,7 @@ class Events:
             if due is None:
                 return Ending('limit', 0, 0, ENDLESS) if self.too_many else None
             event, cause, self.chain = due
-            self.level = event.running_level
+            self.level, self.shown = event.running_level, {}
             ending = self._call_notification(event)
             self.level, self.chain = APPLICATION, 0
             if ending.kind == 'returned' and not event.has_status:

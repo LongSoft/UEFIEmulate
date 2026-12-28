@@ -760,6 +760,21 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual([(name, times) for name, times in smi.made_up.items() if '1234' in name],
                                  [('port 1234h', 1)])
 
+    def test_many_calls(self):
+        """The memory of a call is there again when it ended, also after a fault"""
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return *(u8*)buffer ? *(volatile size*)0x10 : *bytes; }'
+        for body, which in ((GUID_HANDLER, ONE), (NUMBER_HANDLER, 0x42)):
+            for bits in self.BITS:
+                with self.subTest(which=which, bits=bits):
+                    runner = self.start(body, more, bits)
+                    room = [region.areas() for region in (runner.smram, runner.machine.heap)]
+                    endings = {runner.smi(which, b'\0' * 3).ending[:2] for _ in range(5)}
+                    self.assertEqual(len(endings), 1)
+                    if which == ONE:
+                        self.assertEqual(runner.smi(which, b'\1').ending.kind, 'fault')
+                    self.assertEqual([region.areas() for region in (runner.smram, runner.machine.heap)], room)
+
     def test_call_after_one_that_ended_in_the_middle(self):
         """A notification that faults ends its call. The next call gets its notifications as if nothing had been"""
         more = '''
@@ -786,6 +801,23 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 endings = [runner.smi(ONE, content).ending for content in (b'\0', b'\1', b'\0')]
                 self.assertEqual([ending.kind for ending in endings], ['returned', 'fault', 'returned'])
                 self.assertEqual((endings[0].value, endings[2].value), (1, 2))
+
+    def test_codes_do_not_add_up_over_calls(self):
+        """Each call that shows one code is no loop, however many calls there are"""
+        more = '''
+static Smm* table;
+static System* all;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u8 value = 0x11;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    all->boot->stall(500000);
+    return table->ports.write(&table->ports, 0, 0x80, 1, &value);
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start('all = system;' + GUID_HANDLER, more, bits)
+                self.assertEqual({runner.smi(ONE).ending[:2] for _ in range(30)}, {('returned', 0)})
 
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""

@@ -389,14 +389,29 @@ class Smm(dxe.Dxe):
         found = self._handlers_for(which)
         if not found:
             raise ValueError(self._nothing_for(which, is_number))
-        size = self.machine.registers.size
+        self._lent = []  # The (region, address, pages) of the memory that the call gets
         try:
-            base = self._put_new(len(buffer).to_bytes(size, 'little') + buffer)
+            return self._call_with(found, which, buffer, registers or {})
+        finally:
+            for region, address, pages in self._lent:
+                if region.free(address, pages):
+                    self.machine.write(address, bytes(pages * PAGE))
+
+    def _lend(self, data):
+        """The address of new memory with these bytes, for as long as the call of the handlers takes"""
+        address = self._put_new(data)
+        self._lent.append((self.machine.heap, address, max(1, -(-len(data) // PAGE))))
+        return address
+
+    def _call_with(self, found, which, buffer, registers):
+        is_number, size = isinstance(which, int), self.machine.registers.size
+        try:
+            base = self._lend(len(buffer).to_bytes(size, 'little') + buffer)
         except NoMemory:
             raise ValueError('there is no room in memory for a buffer of %d bytes' % len(buffer)) from None
         data = base + size if buffer else 0
         saved = {}
-        for name, value in (registers or {}).items():
+        for name, value in registers.items():
             if name.upper() not in REGISTER_NUMBERS:
                 raise ValueError('%r is no register' % name)
             saved[REGISTER_NUMBERS[name.upper()]] = data if value == BUFFER else value
@@ -461,7 +476,7 @@ class Smm(dxe.Dxe):
         size = self.machine.registers.size
         aligned = -(-(size + 2) // size) * size
         content = bytes(size) + bytes([number & 0xFF, 0])
-        address = self._put_new(content + bytes(aligned - len(content)) + aligned.to_bytes(size, 'little'))
+        address = self._lend(content + bytes(aligned - len(content)) + aligned.to_bytes(size, 'little'))
         return address, address + aligned
 
     def _call_handlers(self, found, which, data, base):
@@ -473,7 +488,7 @@ class Smm(dxe.Dxe):
                 continue  # An earlier handler of this SMI removed it
             if isinstance(which, int):
                 buffer, buffer_size = self._software_context(which)
-                arguments = (handle, self._put_new(one.context), buffer, buffer_size)
+                arguments = (handle, self._lend(one.context), buffer, buffer_size)
             else:
                 arguments = (handle, 0, data, base)
             with self._running(self.owners[handle]):

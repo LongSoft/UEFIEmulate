@@ -3,6 +3,7 @@ import unittest
 
 import drivers
 from drivers import ONE, THREE, TWO
+from test_needed import PORTS
 from uefiemulate import events, report
 
 EVENTS = '''
@@ -35,6 +36,21 @@ class Events(drivers.Drivers):
     CHECK(count == 3 && order[1] == 3 && order[2] == 1);
     CHECK(boot->signal(one) == 0 && count == 4);
     return 0;''', EVENTS)
+
+    def test_codes_of_many_notifications(self):
+        """Each one that shows a code after a while is no loop with those before it, and the entry stays one"""
+        more = EVENTS + PORTS + '''
+static void show(void* event, void* context)
+{
+    (void)event; (void)context;
+    the_system->boot->stall(500000);
+    out8(0x80, 0x11);
+}'''
+        body = 'void* one; the_system = system; boot->event(ON_SIGNAL, CALLBACK, show, 0, &one);'
+        for result in self.results(body + 'for (int i = 0; i < 40; i++) boot->signal(one); return 0;', more):
+            self.assertEqual(result.ending[:2], ('returned', 0))
+        for result in self.results(body + 'for (;;) { boot->signal(one); show(0, 0); }', more):
+            self.assertEqual(result.ending.kind, 'loop')
 
     def test_nested(self):
         """A notification can be interrupted by one of a higher level only"""

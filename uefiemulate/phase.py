@@ -108,13 +108,13 @@ class Phase:
         self.machine.is_own = self._is_own
         self.used, self.stand_ins = {}, []
         self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
-        self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
         self._start_notes()
 
     def _start_notes(self):
         """What the module does from here on. The run and each call after it have notes of their own"""
         self.statuses, self.codes, self.missing = collections.Counter(), [], []
         self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
+        self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
 
     # What is where
 

@@ -750,12 +750,12 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             if pointer:
                 self.machine.put(pointer, 0)
         driver.before = self.machine.depth, self.machine.kept()
-        before, depth = (self.level, self.chain), len(self.running)
+        before, depth = (self.level, self.chain, self.shown), len(self.running)
         self.running.append(driver)
 
         def after(value):
             del self.running[depth:]
-            self.level, self.chain = before
+            self.level, self.chain, self.shown = before
             if value & self._error(0):
                 self._unload_image(handle)
             return self._run_due(lambda: value)

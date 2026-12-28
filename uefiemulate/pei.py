@@ -148,7 +148,7 @@ class Pei(phase.Phase):
     # PPIs and notifications
 
     def _call(self, guid, address, *arguments):
-        self.inside = [guid]
+        self.inside, self.shown = [guid], {}
         ending = self.machine.call(address, *arguments)
         if guid is None:
             self.entry_ending = ending
@@ -183,9 +183,11 @@ class Pei(phase.Phase):
             return SUCCESS
         notification, ppi = due[0]
         self.inside.append(notification.guid)
+        shown, self.shown = self.shown, {}
 
         def after(value):
             self.inside.pop()
+            self.shown = shown
             self.endings.append((notification.guid, Ending('returned', value, notification.function, '')))
             return self._run_now(due[1:])
         return self.machine.invoke(notification.function, (self.services, notification.descriptor, ppi.address), after)
