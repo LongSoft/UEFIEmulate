@@ -73,7 +73,8 @@ class Runtime:
 
     def _set_variable(self, name, guid, attributes, size, address):
         key = (self._guid(guid), self._text(name)) if name and guid else ('', '')
-        if not key[1] or attributes & AT_RUNTIME and not attributes & AT_BOOT or size and not address:
+        if not key[1] or attributes & AT_RUNTIME and not attributes & AT_BOOT or size and not address or (
+                _size_of(key[1], b'') + size > LARGEST_VARIABLE):
             return self._error(INVALID_PARAMETER)
         if attributes & (COUNTED | NEWLY_SIGNED):
             return self._error(UNSUPPORTED)
@@ -91,6 +92,9 @@ class Runtime:
         old_attributes, old = self.variables.get(key, (attributes, b''))
         if attributes != old_attributes:
             return self._error(INVALID_PARAMETER)
+        if not data:  # Nothing to append
+            self._note_variable(key, READ if has_old else MISSING)
+            return SUCCESS
         new = old + data if is_more else data
         if self._is_too_big(key, new):
             return self._error(OUT_OF_RESOURCES)

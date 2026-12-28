@@ -92,7 +92,7 @@ class Variables(drivers.Drivers):
     Runtime* run = system->runtime;
     static u8 big[0x10000];
     u64 all, left, largest;
-    CHECK(run->set_variable(L"Big", &ONE, BOOT, 0x10000, big) == ERROR(RESOURCES));
+    CHECK(run->set_variable(L"Big", &ONE, BOOT, 0x10000, big) == ERROR(INVALID));
     CHECK(run->set_variable(L"Big", &ONE, BOOT, 0xF000, big) == 0);
     CHECK(run->set_variable(L"B", &ONE, BOOT, 0xF000, big) == 0);
     CHECK(run->set_variable(L"C", &ONE, BOOT, 0xF000, big) == 0);
@@ -100,6 +100,28 @@ class Variables(drivers.Drivers):
     CHECK(run->set_variable(L"E", &ONE, BOOT, 0xF000, big) == ERROR(RESOURCES));
     CHECK(run->set_variable(L"D", &ONE, BOOT, 0, 0) == 0 && run->set_variable(L"E", &ONE, BOOT, 0xF000, big) == 0);
     CHECK(run->variable_info(7, &all, &left, &largest) == 0 && left < 0x10000);
+    return 0;''', self.MORE)
+
+    def test_append_nothing_to_a_new_variable(self):
+        """UEFI 2.11, 8.2.3: with no data, appending changes nothing. So it makes no variable either"""
+        for result in self.check('''
+    Runtime* run = system->runtime;
+    size bytes = 0;
+    CHECK(run->set_variable(L"New", &ONE, BOOT | 0x40, 0, 0) == 0);
+    CHECK(run->variable(L"New", &ONE, 0, &bytes, 0) == ERROR(NOT_FOUND));
+    CHECK(run->set_variable(L"New", &ONE, BOOT | 0x40, 2, "ab") == 0);
+    CHECK(run->set_variable(L"New", &ONE, BOOT | 0x40, 0, 0) == 0);
+    CHECK(run->variable(L"New", &ONE, 0, &bytes, 0) == ERROR(TOO_SMALL) && bytes == 2);
+    return 0;''', self.MORE):
+            self.assertEqual(result.variables[0], (ONE, 'New', 'missing'))
+
+    def test_set_variable_with_a_huge_size(self):
+        """UEFI 2.11, 8.2.3: a size over the maximum is an invalid parameter, whatever is at the address"""
+        self.check('''
+    static u8 small[4];
+    CHECK(system->runtime->set_variable(L"Big", &ONE, BOOT, (size)-1, small) == ERROR(INVALID));
+    CHECK(system->runtime->set_variable(L"Big", &ONE, BOOT, 0x20000000, small) == ERROR(INVALID));
+    CHECK(system->runtime->set_variable(L"Big", &ONE, BOOT, 0x20000000, (void*)0x10) == ERROR(INVALID));
     return 0;''', self.MORE)
 
     def test_names_are_shown_as_escapes(self):
