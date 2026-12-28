@@ -12,6 +12,7 @@ class Interface:
     def __init__(self, handle, guid, address, owner):
         self.handle, self.guid, self.address, self.owner = handle, guid, address, owner
         self.opens = collections.OrderedDict()  # {(agent, controller, attributes): how often}
+        self.listed_in = None  # The list of installed protocols that has it
 
 
 class Handles:

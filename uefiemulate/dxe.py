@@ -92,6 +92,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         super().__init__(image, options, log)
         self.tree = tree
         self.signals = [events.groups(name) for name in options.events]
+        self._is_call = False  # Whether a function is called now, after the run
 
     def run(self, data):
         self.left_out = {}
@@ -149,6 +150,10 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         super()._start_notes()
         self.installed = phase.Kept()
         self.endings = phase.Kept()  # The (cause, Ending) of each notification of the module that ran
+        self.variable_uses = phase.KeptOnce()  # The (GUID, name, what happened) of those that the module uses
+        self.used_stand_ins = phase.KeptOnce()  # The GUIDs of those that a call asks for
+        self.entry_owners = {}  # {(name of a list, entry): the GUID of the driver that did it, or ''} in a call
+        self.machine.forget_made_up()
 
     def _file_of(self, data):
         """The file of the module. Another file can have the same bytes, so the one named by its GUID is preferred"""
@@ -205,9 +210,12 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         """An earlier call can have ended in the middle of a notification, with others due behind it"""
         self.level, self.chain, self.running = events.APPLICATION, 0, [self.main]
         self._forget_due()
-        self.too_many = False
-        with super()._each_call():
-            yield
+        self.too_many, self._is_call = False, True
+        try:
+            with super()._each_call():
+                yield
+        finally:
+            self._is_call = False
 
     def _call_code(self, function, *arguments):
         """The Ending of a function in a call, which is over with a chain of notifications that has no end"""
@@ -332,10 +340,28 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         finally:
             del self.running[depth:]
 
+    def _who_asks(self):
+        """The driver that a service works for, or None for a driver before the module whose dependencies the core
+        checks, as no code of one asks then"""
+        if self._checking is None:
+            return self._caller()
+        return self.main if self._checking else None
+
     def _is_main(self):
-        if self._checking is not None:
-            return self._checking  # The core checks the dependencies of a driver, and no code of one asks
-        return self._caller().is_main
+        driver = self._who_asks()
+        return driver is not None and driver.is_main
+
+    def _is_listed(self, name, entry, driver):
+        """The lists of a run have what the module does. Those of a call have what every driver does, as the function
+        can be that of another one, and it is known whose an entry is. One that several made is the module's"""
+        if not self._is_call:
+            return driver is not None and driver.is_main
+        key = name, entry
+        if key in self.entry_owners:
+            self.entry_owners[key] = '' if driver.is_main else self.entry_owners[key]
+        elif len(self.entry_owners) < phase.MOST_KNOWN:
+            self.entry_owners[key] = driver.name
+        return True
 
     def _driver_at(self, address):
         """The driver whose code at this address does something. Where a port is written, the stack says nothing about
@@ -345,6 +371,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         return next((driver for driver in self.drivers if driver.holds(address)), self._now())
 
     def _is_own(self, address):
+        if self._is_call:
+            return True
         if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
             return self._is_main()  # Also while the core checks the dependencies of a driver
         return self._driver_at(address).is_main
@@ -363,7 +391,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             super()._note_use(name)
 
     def _note_missing(self, guid):
-        if self._is_main():
+        if self._is_listed('missing', guid, self._who_asks()):
             self.missing.append(guid)
 
     def _note_found(self, interface):
@@ -515,21 +543,25 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 address = self._stand_in_table(guid) if guid in self.options.stand_ins else self._provide(guid)
             if address is not None:
                 self._announce(self.handles.add(self._new_handle(), guid, address, None))
-        else:
-            self._note_stand_in(guid)
+        self._note_stand_in(guid)
         return self.handles.of(guid)
 
     def _note_stand_in(self, guid):
-        """One that a driver before the module asked for is the module's once it asks too"""
-        if guid in self.stand_ins_before and self._is_own_call():
+        """One that a driver before the module asked for is the module's once it asks too. A call has its own list"""
+        if self._is_call:
+            if (guid in self.stand_ins or guid in self.stand_ins_before) and self._is_listed('stand_ins', guid,
+                                                                                             self._who_asks()):
+                self.used_stand_ins.append(guid)
+        elif guid in self.stand_ins_before and self._is_own_call():
             self.stand_ins_before.remove(guid)
             self.stand_ins.append(guid)
 
     def _add(self, handle, guid, address, owner):
         interface = self.handles.add(handle, guid, address, owner)
         self.lines.append('%s installs %s' % (owner.name or 'the module' if owner else 'the emulator', guid))
-        if owner and owner.is_main:
+        if owner and self._is_listed('installed', guid, owner):
             self.installed.append(guid)
+            interface.listed_in = self.installed
         self._announce(interface)
 
     def _install(self, place, guid, kind, address):
@@ -592,8 +624,10 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
 
     def _take_away(self, interface):
         self.handles.remove(interface)
-        if interface.owner and interface.owner.is_main:
+        if interface.listed_in is self.installed:  # A call has a list of its own, without what was there before
             self.installed.take_back(interface.guid)
+            if interface.guid not in self.installed:
+                self.entry_owners.pop(('installed', interface.guid), None)
 
     @staticmethod
     def _is_held(interface):

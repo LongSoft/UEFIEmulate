@@ -278,8 +278,14 @@ class Phase:
         """Codes make a loop only with those of the same driver. A phase of one module has no other"""
         return None
 
+    def _is_listed(self, _name, _entry, _driver):
+        """Whether an entry goes into the list with this name. A phase of one module lists all that it does"""
+        return True
+
     def _note_code(self, value):
-        if self._is_own(self.machine.place):  # What a driver before the module showed is not the module's to list
+        who = self._who_shows()
+        # What a driver before the module showed is not the module's to list
+        if self._is_listed('codes', (POST_CODES, value), who):
             if len(self.codes) < MOST_CODES_KEPT:
                 if not self.codes or self.codes[-1] != (POST_CODES, value):
                     self.codes.append((POST_CODES, value))
@@ -287,7 +293,7 @@ class Phase:
                 self.codes_left += 1
             self.last_code = value
         # A driver before the module that is stuck ends only its own call, if no code of the module waits for that
-        who, now = self._who_shows(), self.machine.clock
+        now = self.machine.clock
         shown, last = self.shown.get(who, ([], now))
         shown = [*(shown if now - last >= LONG_WAIT else ()), value][-MANY_CODES:]
         self.shown[who] = shown, now

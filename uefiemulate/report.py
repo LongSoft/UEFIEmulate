@@ -37,7 +37,8 @@ def smi_code(called, bits):
 def smi_lines(called, which, bits, given):
     """What calling the handlers of an SMI gave, as text for people. `given` says whether there was a buffer"""
     name = 'guid %s' % which if isinstance(which, str) else 'software SMI %Xh' % which
-    lines = ['Called: ' + name, 'Handler: ' + text_of(called.ending, bits)]
+    lines = ['Called: ' + name + (', in the driver ' + called.owner if called.owner else ''),
+             'Handler: ' + text_of(called.ending, bits)]
     if given:
         lines.append('Buffer after the call: %s' % called.buffer.hex())
     for one in called.outside:
@@ -52,17 +53,32 @@ def smi_lines(called, which, bits, given):
             text = 'runs code at %Xh, from %s' % (one.address, where)
         else:
             text = '%s %d bytes at %Xh, from %s' % (one.kind, one.size, one.address, where)
-        lines.append('Outside: %s%s' % (text, ', %d times' % one.times if one.times > 1 else ''))
+        lines.append('Outside: %s%s%s' % (text, ', %d times' % one.times if one.times > 1 else '', _by(one.owner)))
+
+    def entries(form, field):
+        return [form % one + _by(called.owners.get((field, one))) for one in getattr(called, field)]
     lines += ['Made up by the handler: %s, used %d times' % one for one in called.made_up.items()]
+    lines += entries('Made up by the handler: protocol %s', 'stand_ins')
     if called.left_out:
         lines.append('Outside: %d more accesses are not listed' % called.left_out)
     if given and not called.read_buffer:
         lines.append('The handler never read the buffer')
-    lines += ['Handler: ' + line for line in _notifications_text(called.notifications, bits) + _codes_text(
-        called.statuses, called.status_times, called.codes, called.codes_left)]
-    lines += ['Handler: Installed: protocol ' + guid for guid in called.installed]
-    lines += ['Handler: Not found: protocol ' + guid for guid in called.missing]
+    lines += ['Handler: ' + line for line in _notifications_text(called.notifications, bits, called.owners) +
+              _codes_text(called.statuses, called.status_times, called.codes, called.codes_left, called.owners)]
+    lines += entries('Handler: Installed: protocol %s', 'installed')
+    lines += entries('Handler: Not found: protocol %s', 'missing')
+    lines += ['Handler: ' + _variable_text(*one) + _by(called.owners.get(('variables', one)))
+              for one in called.variables]
     return lines + ['Handler: ' + line for line in _left_text(called.lists_left)]
+
+
+def _by(owner):
+    """Behind what another driver than the module did in a call"""
+    return ', by the driver ' + owner if owner else ''
+
+
+def _variable_text(guid, name, what):
+    return 'Variable: %s %s of %s' % (what, _shown(name), guid)
 
 
 def _left_text(left):
@@ -95,19 +111,21 @@ def _shown(text):
                    else letter.encode('unicode_escape').decode('ascii') for letter in text)
 
 
-def _codes_text(status_codes, times, ports, left):
-    lines = ['Status code: %Xh of the type %Xh%s' % (
-        value, kind, ' (%d times)' % times[kind, value] if times.get((kind, value), 1) > 1 else '')
-             for kind, value in status_codes] + ['Port %Xh: %Xh' % one for one in ports]
+def _codes_text(status_codes, times, ports, left, owners={}):
+    lines = ['Status code: %Xh of the type %Xh%s%s' % (
+        value, kind, ' (%d times)' % times[kind, value] if times.get((kind, value), 1) > 1 else '',
+        _by(owners.get(('statuses', (kind, value))))) for kind, value in status_codes]
+    lines += ['Port %Xh: %Xh' % one + _by(owners.get(('codes', one))) for one in ports]
     if left:
         lines.append('Port 80h: %d more codes are not listed' % left)
     return lines
 
 
-def _notifications_text(notifications, bits):
+def _notifications_text(notifications, bits, owners={}):
     """Notifications of events give no status, and those of SMM do"""
-    return ['Notification for %s: %s' % (name, 'returned' if ending[:2] == ('returned', 0) else text_of(ending, bits))
-            for name, ending in notifications]
+    return ['Notification for %s: %s%s' % (
+        name, 'returned' if ending[:2] == ('returned', 0) else text_of(ending, bits),
+        _by(owners.get(('notifications', (name, ending))))) for name, ending in notifications]
 
 
 def _services_text(result, what):
@@ -146,7 +164,7 @@ def _dxe_text(result):
               for guid, provider in result.found]
     lines += ['Called: function %d of the protocol %s, %d times' % (number, guid, times)
               for (guid, number), times in result.calls.items()]
-    lines += ['Variable: %s %s of %s' % (what, _shown(name), guid) for guid, name, what in result.variables]
+    lines += [_variable_text(*one) for one in result.variables]
     lines += ['Handler: %s, at %Xh' % (_handler_name(one), one.function) for one in _handlers(result)]
     lines += ['Waits for: ' + name for name in result.waits_for]
     return lines + _services_text(result, 'protocol')
@@ -244,10 +262,10 @@ def _dxe_lines(result, module):
                      'function': _hex(one.function)} for one in _handlers(result)]
 
 
-def _variable(guid, name, change):
+def _variable(guid, name, change, module=MAIN):
     if not name:
-        return _message('variable-without-name', 'Variable: %s one with no name of %s' % (change, guid), module=MAIN)
-    return {'kind': 'variable', 'module': MAIN, 'guid': guid, 'name': name, 'change': change}
+        return _message('variable-without-name', 'Variable: %s one with no name of %s' % (change, guid), module=module)
+    return {'kind': 'variable', 'module': module, 'guid': guid, 'name': name, 'change': change}
 
 
 def _handler_number(handler):
@@ -273,11 +291,15 @@ def _start_line(image):
             'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
 
 
-def _code_lines(status_codes, times, ports, left):
+def _code_lines(status_codes, times, ports, left, module_of=lambda _field, _entry: MAIN):
+    def shown(field, entry):
+        number = module_of(field, entry)
+        return {'x-module': number} if number != MAIN else {}
     lines = [{'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value),
-              **({'x-times': times[kind, value]} if times.get((kind, value), 1) > 1 else {})}
-             for kind, value in status_codes]
-    lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in ports]
+              **({'x-times': times[kind, value]} if times.get((kind, value), 1) > 1 else {}),
+              **shown('statuses', (kind, value))} for kind, value in status_codes]
+    lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value), **shown('codes', (port, value))}
+              for port, value in ports]
     if left:
         lines.append(_message('codes-left-out', 'Port 80h: %d more codes are not listed' % left, 'warning'))
     return lines
@@ -306,10 +328,15 @@ def _smi_lines(called, which, given, result):
                               'warning'))
     if given and not called.read_buffer:
         lines.append(_message('buffer-not-read', 'The handler never read the buffer'))
-    more = [_notification(cause, ending, bits) for cause, ending in called.notifications]
-    more += _interfaces('installed', called.installed, module=MAIN)
-    more += _interfaces('missing', called.missing, module=MAIN)
-    more += _code_lines(called.statuses, called.status_times, called.codes, called.codes_left)
+
+    def module_of(field, entry):
+        return numbers.get(called.owners.get((field, entry)), MAIN)
+    more = [_notification(*one, bits, module_of('notifications', one)) for one in called.notifications]
+    for change, field in (('installed', 'installed'), ('missing', 'missing'), ('stand-in', 'stand_ins')):
+        for guid in getattr(called, field):
+            more += _interfaces(change, [guid], module=module_of(field, guid))
+    more += [_variable(*one, module_of('variables', one)) for one in called.variables]
+    more += _code_lines(called.statuses, called.status_times, called.codes, called.codes_left, module_of)
     more += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in called.made_up.items()]
     more += [_message('left-out', text, 'warning') for text in _left_text(called.lists_left)]
     return lines + [{**line, 'x-handler': True} for line in more]

@@ -78,7 +78,8 @@ A handler of a software SMI gets what it gets on a board: the context that it re
 too.
 
 After the result of the module, a call prints which handler ran, how it ended, the buffer after the call, and what it
-did outside of SMRAM:
+did outside of SMRAM. If the last handler that was called is that of a driver that the module depends on, `Called` names
+the driver, and so does each line about something that such a driver did:
 
 - `Outside: write 4 bytes at 8000000h, from the buffer` is an access to the buffer, or through a pointer that the
   handler read from the buffer. Every value of the size of a pointer that is 1000h or more counts as a pointer, to the
@@ -94,6 +95,8 @@ did outside of SMRAM:
 - `Outside: 12 more accesses are not listed` stands for those after the first 1000 different reads, or the first 1000
   different writes and calls.
 - `Made up by the handler` is what "Made up" is for the module, see below, for this call alone.
+- `Handler:` stands in front of all else that is listed for the module too, such as a protocol that was not found, a
+  variable or a code on port 80h.
 - `The handler never read the buffer` is printed when a buffer was given, and no handler read from it.
 
 All of this is listed only while a handler runs. The exit code follows the rule below, with 2 for a handler that returns
@@ -103,7 +106,7 @@ With `--utef`, the call is a `call` line with `what` `handler`, what the handler
 lines, and the buffer after the call is in the `state` line. An `access` through a pointer from the buffer has
 `"x-through-buffer":true`, and a call of a function of the emulator has its name in `x-service`. Other lines about the
 handler, such as an `interface` that it didn't find, have `"x-handler":true`, as the entry has lines of these kinds
-too.
+too. Their `module` is the driver that did it. A `code` has it in `x-module`, if it isn't the module itself.
 
 A handler has the services of its MM system table, which find only MM protocols and give memory in SMRAM. It should not
 call the boot services (PI 1.10, IV-1.10), which only the entry of the driver has (IV-1.8), as that leaves SMRAM. If it
@@ -222,7 +225,9 @@ does. It raises `ValueError` if no handler is registered for `which`, and else r
 | `ending` | how the last handler that was called ended |
 | `buffer` | the bytes of the buffer after the call |
 | `outside`, `left_out` | the list of `Access`, and how many accesses it leaves out |
-| `made_up`, `codes`, `statuses`, `status_times`, `installed`, `missing`, `codes_left`, `notifications` | what a result of `run()` has too, for this call alone |
+| `made_up`, `codes`, `statuses`, `status_times`, `installed`, `missing`, `variables`, `codes_left`, `notifications` | what a result of `run()` has too, for this call alone, and for all drivers |
+| `stand_ins` | the GUIDs of the made-up protocols that the call asked for |
+| `owners` | for what only other drivers than the module did: the GUID of the driver, by the name of the field and the entry |
 | `lists_left` | how many entries these lists leave out, by the name of the list |
 | `read_buffer` | whether a handler read bytes of the buffer |
 | `owner` | the GUID of the driver whose handler was the last one, or `''` for the module |

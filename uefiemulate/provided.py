@@ -88,7 +88,7 @@ class Provided:
         return interface
 
     def _report(self, kind, value, _instance, _caller, _data):
-        if self._is_main():
+        if self._is_listed('statuses', (kind, value), self._who_asks()):
             self._note_status(kind, value)
         return SUCCESS
 

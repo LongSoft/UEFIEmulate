@@ -65,10 +65,12 @@ Access = collections.namedtuple('Access', 'kind address size place times service
 # codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone, and
 # lists_left is what the Result calls left_out. owner is the GUID of the driver whose handler was the last one, '' for
 # the module. span is where the buffer was: the address of its size, which is in front of it, and that of its end.
-# status_times is what a Result has too
+# status_times and variables are what a Result has too. stand_ins are the made-up protocols that the call asked for.
+# owners says which entries of the lists only other drivers than the module made: {(name of the field, entry): GUID}
 Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out codes statuses installed '
-                                    'missing codes_left notifications lists_left owner span status_times',
-                             defaults=('', (0, 0), {}))
+                                    'missing codes_left notifications lists_left owner span status_times '
+                                    'variables stand_ins owners',
+                             defaults=('', (0, 0), {}, (), (), {}))
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -457,7 +459,6 @@ class Smm(dxe.Dxe):
         self._left_out = 0  # Accesses that are counted, and not listed
         self._told_of_more = False  # Whether the log has been told that more values were read than are followed
         self._listening = self.machine.listen(self._on_step, self._on_access)
-        made_before = self._all_made_up()
         try:
             with self._each_call():
                 try:
@@ -475,17 +476,13 @@ class Smm(dxe.Dxe):
                     self.machine.ports[SMI_PORT] = port
         outside = [Access(*key, times, self.outer_functions.get(key[1], ''), *self._makers[key])
                    for key, times in self._seen.items()]
-        made_up = dict(self._all_made_up() - made_before)
-        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
-                   self._left_out, self.codes, list(self.statuses), list(self.installed), list(self.missing),
-                   self.codes_left, list(self.endings), phase.left_out(
+        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside,
+                   dict(self.machine.made_up), self._read_buffer, self._left_out, self.codes, list(self.statuses),
+                   list(self.installed), list(self.missing), self.codes_left, list(self.endings), phase.left_out(
                        notifications=self.endings, statuses=self.statuses, installed=self.installed,
-                       missing=self.missing),
-                   self._last_owner, self._span, dict(self.status_times))
-
-    def _all_made_up(self):
-        """The handler can be one of a driver before the module, so what is made up for those counts too"""
-        return collections.Counter(self.machine.made_up) + collections.Counter(self.machine.made_up_before)
+                       missing=self.missing, variables=self.variable_uses),
+                   self._last_owner, self._span, dict(self.status_times), list(self.variable_uses),
+                   list(self.used_stand_ins), {key: name for key, name in self.entry_owners.items() if name})
 
     def _handlers_for(self, which):
         """(handle, Handler) of the handlers for a software SMI with this number, or for this GUID"""

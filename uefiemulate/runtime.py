@@ -26,7 +26,6 @@ class Runtime:
     """The part of a phase that has these services"""
     def _start_runtime(self):
         self.variables = {key: (attributes, bytes(data)) for key, (attributes, data) in self.options.variables.items()}
-        self.variable_uses = KeptOnce()  # The (GUID, name, what happened) of those that the module uses
 
     def _text(self, address):
         """The text up to a 0, which gets lost if nothing ends it"""
@@ -39,7 +38,7 @@ class Runtime:
         return found.decode('utf-16-le', 'replace')
 
     def _note_variable(self, key, what):
-        if self._is_main():
+        if self._is_listed('variables', (*key, what), self._who_asks()):
             self.variable_uses.append((*key, what))
 
     def _get_variable(self, name, guid, attributes, size, result):

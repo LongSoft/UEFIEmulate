@@ -281,8 +281,8 @@ class Machine:
         self.clock = MILLION  # See look_at_clock()
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
         self.listeners = {}  # {port: a function that is told what is written}
-        self.made_up = collections.OrderedDict()  # {place: how often it was used} by the module itself
-        self.made_up_before = collections.OrderedDict()  # The same for code that is not the module's
+        # {place: how often it was used} by the module itself, and by code that is not the module's
+        self.forget_made_up()
         self.is_own = lambda _address: True  # Whether the code at an address is the module's, as the phase says
         self.ignored_writes = 0  # Those to flash
         self._flash, self._devices = [], []
@@ -590,6 +590,10 @@ class Machine:
             yield
         finally:
             self._quiet -= 1
+
+    def forget_made_up(self):
+        """For notes that begin anew"""
+        self.made_up, self.made_up_before = collections.OrderedDict(), collections.OrderedDict()
 
     def make_up(self, name, is_near=False):
         """Notes that a module used something that nobody described. What code before the module used is kept apart.

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import copy
+import json
 import os
 import unittest.mock
 
 import drivers
 import images
+import schema
 import trees
 from drivers import ONE, THREE, TWO, error
 from test_needed import AND, COPY, END, push
@@ -868,6 +870,113 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual([(name, times) for name, times in smi.made_up.items() if '1234' in name],
                                  [('port 1234h', 1)])
                 self.assertEqual((smi.owner, {one.owner for one in smi.outside}), (TWO, set()))
+
+    DOES_MUCH = '''
+static const Guid METRONOME = { 0x26BACCB2, 0x6F42, 0x11D4, { 0xBC, 0xE7, 0, 0x80, 0xC7, 0x3C, 0x88, 0x81 } };
+static Smm* table;
+static System* all;
+static size here;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    static const u16 NAMES[] = { 'A', 0, 'B', 0 };
+    size room = 0;
+    void *it = 0, *place = 0;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    all->runtime->variable(NAMES, &ONE, 0, &room, 0);
+    all->runtime->set_variable(NAMES + 2, &ONE, 7, 1, "x");
+    __asm__ volatile("outb %%al, $0x80" : : "a"((u8)0x55));
+    if (all->boot->locate(&METRONOME, 0, &it) || !it) return 1;
+    if (!table->locate(&FOUR, 0, &it)) return 2;
+    return table->install(&place, &THREE, 0, &here);
+}'''
+
+    def test_all_that_a_handler_does(self):
+        """A call lists the same for the handler of the module and for that of a driver before it, with the driver"""
+        for bits in self.BITS:
+            handler = build('    all = system;' + GUID_HANDLER.replace('return 0;', '') + '''
+    void* mine = 0;
+    return smm->install(&mine, &TWO, 0, 0);''', self.DOES_MUCH, bits)
+            module = build('return 0;', bits=bits)
+            image = images.volume([file(ONE, images.SMM_DRIVER, module, inside=push(TWO)),
+                                   file(TWO, images.SMM_DRIVER, handler)], 0x80000)
+            for owner, runner in (('', self.run_one(handler)[0]), (TWO, self.run_one(module, image)[0])):
+                with self.subTest(bits=bits, owner=owner):
+                    smi = runner.smi(ONE)
+                    self.assertEqual((smi.ending[:2], smi.owner), (('returned', 0), owner))
+                    self.assertEqual((smi.codes, smi.installed, smi.missing), ([(0x80, 0x55)], [THREE], [FOUR]))
+                    self.assertEqual(smi.variables, [(ONE, 'A', 'missing'), (ONE, 'B', 'written')])
+                    self.assertEqual(smi.stand_ins, ['26BACCB2-6F42-11D4-BCE7-0080C73C8881'])
+                    entries = [('codes', (0x80, 0x55)), ('installed', THREE), ('missing', FOUR),
+                               ('variables', (ONE, 'A', 'missing')), ('variables', (ONE, 'B', 'written')),
+                               ('stand_ins', smi.stand_ins[0])]
+                    self.assertEqual(smi.owners, dict.fromkeys(entries, owner) if owner else {})
+                    lines, by = report.smi_lines(smi, ONE, bits, False), ', by the driver ' + TWO if owner else ''
+                    self.assertEqual(lines[0], 'Called: guid ' + ONE + (', in the driver ' + TWO if owner else ''))
+                    for line in ('Handler: Port 80h: 55h', 'Handler: Installed: protocol ' + THREE,
+                                 'Handler: Not found: protocol ' + FOUR, 'Handler: Variable: missing A of ' + ONE,
+                                 'Handler: Variable: written B of ' + ONE,
+                                 'Made up by the handler: protocol ' + smi.stand_ins[0]):
+                        self.assertIn(line + by, lines)
+
+    def test_stream_names_the_driver_of_each_entry(self):
+        """The lines of a call have the number of the driver that did it"""
+        for bits in self.BITS:
+            handler = build('    all = system;' + GUID_HANDLER.replace('return 0;', '') + '''
+    void* mine = 0;
+    return smm->install(&mine, &TWO, 0, 0);''', self.DOES_MUCH, bits)
+            module = build('return 0;', bits=bits)
+            image = images.volume([file(ONE, images.SMM_DRIVER, module, inside=push(TWO)),
+                                   file(TWO, images.SMM_DRIVER, handler)], 0x80000)
+            runner, result = self.run_one(module, image)
+            stream = report.as_stream(result, 0, {}, None, [], (runner.smi(ONE), ONE, False))
+            self.assertEqual(schema.faults(stream), [])
+            lines = [line for line in map(json.loads, stream.splitlines()) if line.get('x-handler')]
+            for kind, more in (('interface', {'change': 'installed', 'guid': THREE}),
+                               ('interface', {'change': 'missing', 'guid': FOUR}),
+                               ('interface', {'change': 'stand-in'}), ('variable', {'name': 'A', 'change': 'missing'}),
+                               ('variable', {'name': 'B', 'change': 'written'})):
+                with self.subTest(bits=bits, kind=kind, more=more):
+                    found = [line for line in lines if line['kind'] == kind and more.items() <= line.items()]
+                    self.assertEqual([line.get('module') for line in found], [2])
+            self.assertEqual([line.get('x-module') for line in lines if line['kind'] == 'code'], [2])
+
+    def test_protocol_that_a_handler_installs_anew(self):
+        """The one that the entry installed goes, and the one that the handler installs is listed"""
+        body = '''
+    CHECK(smm->install(&first, &THREE, 0, 0) == 0);''' + GUID_HANDLER
+        more = '''
+static Smm* table;
+static void* first;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    void *second = 0, *third = 0;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    if (table->install(&second, &THREE, 0, 0) || table->install(&third, &FOUR, 0, 0)) return 1;
+    return table->uninstall(first, &THREE, 0) || table->uninstall(third, &FOUR, 0);
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(body, more, bits).smi(ONE)
+                self.assertEqual((smi.ending[:2], smi.installed), (('returned', 0), [THREE]))
+
+    def test_names_of_an_earlier_call(self):
+        """The limit for the names of what is made up holds for each call by itself"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u8 value;
+    (void)handle; (void)context; (void)bytes;
+    for (size port = 0x1000; port < 0x1000 + *(size*)buffer; port++)
+        table->ports.read(&table->ports, 0, port, 1, &value);
+    return table->ports.read(&table->ports, 0, 0x3000, 1, &value);
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, more, bits)
+                first, second = (runner.smi(ONE, count.to_bytes(bits // 8, 'little')) for count in (400, 0))
+                self.assertIn('other places', first.made_up)
+                self.assertEqual(second.made_up, {'port 3000h': 1})
 
     def test_access_has_its_code_and_driver(self):
         """Also one through the buffer, whose place is no address"""

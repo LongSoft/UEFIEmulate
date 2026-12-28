@@ -161,10 +161,11 @@ class Events:
                 self.machine.seconds = seconds
 
     def _note_ending(self, event, cause, ending):
-        """The module's endings are kept. A notification of a driver before the module that did not return without
-        an error is kept with that driver's GUID: it is listed, and it does not count for the exit code"""
+        """The module's endings are kept, and in a call those of all drivers. In the run, a notification of a driver
+        before the module that did not return without an error is kept with that driver's GUID: it is listed, and it
+        does not count for the exit code"""
         owner, is_failure = event.owner, self._is_failure(ending)
-        if owner.is_main:
+        if self._is_listed('notifications', (cause, ending), owner):
             self.endings.append((cause, ending), is_failure)
         elif is_failure:
             self.endings_before.append((cause, ending, owner.name))
