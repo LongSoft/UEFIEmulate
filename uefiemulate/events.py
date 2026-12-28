@@ -366,10 +366,12 @@ class Events:
                 self._signal(one.event, NAMES.get(interface.guid, interface.guid))
 
     def _next_new(self, key):
-        """The next interface that came since somebody registered, or None"""
+        """The next interface that came since somebody registered, or None. It stays the next one until _pass_new"""
         new = self.registrations[key].new
-        while new:
-            interface = new.pop(0)
-            if self.handles.get(interface.handle, interface.guid) is interface:
-                return interface
-        return None
+        while new and self.handles.get(new[0].handle, new[0].guid) is not new[0]:
+            del new[0]
+        return new[0] if new else None
+
+    def _pass_new(self, key):
+        """The caller has the next interface now"""
+        del self.registrations[key].new[0]

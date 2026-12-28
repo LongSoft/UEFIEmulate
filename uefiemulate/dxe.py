@@ -9,7 +9,8 @@ import uuid
 import zlib
 
 from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, BadPointer, Ending, NoMemory, TooManyPlaces
+from uefiemulate.machine import (FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, BadPointer, Ending, NoMemory, Pools,
+                                 TooManyPlaces)
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, LOAD_ERROR,
                                NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
@@ -70,6 +71,7 @@ class Driver:
         self.name, self.entry, self.handle, self.file, self.phase = name, module.entry, handle, file, phase
         self.is_main, self.kinds = not name, IMAGE_KINDS.get(module.subsystem, DRIVER_KINDS)
         self.before = None  # How deep in others it runs, and the registers before it, if another one started it
+        self.unload = 0  # Where the address is of the function that unloads it
         self.start, self.end = module.base, module.base + len(module.content)
 
     def holds(self, address):
@@ -105,7 +107,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         started, module = time.monotonic(), loader.load(data)
         self._make_machine(module.bits, seconds)
         self.handles, self.drivers, self.running, self.loaded = handles.Handles(), [], [], {}
-        self.pools, self.map_key, self.count = {}, 0, 0
+        self.pools, self.map_key, self.count = Pools(), 0, 0
         self.found, self.calls, self.watched = phase.KeptOnce(), collections.Counter(), {}
         self.guids = {}
         self.unmet, self.unmet_because = None, ''  # None: nothing is known
@@ -271,7 +273,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         code, data = driver.kinds
         fields = self._structure((LOADED_IMAGE_REVISION, 4), parent, self.system, device, path, 0, (0, 4), 0,
                                  driver.start, (driver.end - driver.start, 8), (code, 4), (data, 4), 0)
-        self.handles.add(driver.handle, provided.LOADED_IMAGE, self._put_new(fields), None)
+        address = self._put_new(fields)
+        driver.unload = address + len(fields) - self.machine.registers.size
+        self.handles.add(driver.handle, provided.LOADED_IMAGE, address, None)
 
     # Who does what
 
@@ -422,10 +426,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
 
     def _new_pool(self, size, kind=KIND):
         """The address of memory that a module can give back, or None"""
-        pages = max(1, -(-size // PAGE))
-        address = self.machine.heap.take(pages, kind)
+        address = self.pools.take(self.machine.heap, size, kind)
         if address is not None:
-            self.pools[address] = pages
             self.map_key += 1
         return address
 
@@ -441,7 +443,12 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _free_pool(self, address):
         if address not in self.pools:
             return self._error(INVALID_PARAMETER)
-        return self._free(address, self.pools.pop(address))
+        start, size = self.pools.free(address)
+        if size >= PAGE:
+            return self._free(start, size // PAGE)
+        with self.machine.quietly():
+            self.machine.write(start, bytes(size))
+        return SUCCESS
 
     def _give_pool(self, data, result):
         """Writes the address of a new buffer with these bytes to `result`"""
@@ -559,8 +566,13 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._error(NOT_FOUND)
         if self._is_held(interface):
             return self._error(ACCESS_DENIED)
-        self.handles.remove(interface)
+        self._take_away(interface)
         return SUCCESS
+
+    def _take_away(self, interface):
+        self.handles.remove(interface)
+        if interface.owner and interface.owner.is_main:
+            self.installed.take_back(interface.guid)
 
     @staticmethod
     def _is_held(interface):
@@ -573,7 +585,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 len({id(one) for one in chosen}) != len(chosen):  # The same pair twice: the second is gone by then
             return self._error(INVALID_PARAMETER)
         for one, _ in found:
-            self.handles.remove(one)
+            self._take_away(one)
         return SUCCESS
 
     def _handle_protocol(self, handle, guid, result):
@@ -658,7 +670,15 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         found = self._find_handles(how, guid, key)
         if found is None or not size:
             return self._error(INVALID_PARAMETER)
-        return self._fill(size, result, self._structure(*found)) if found else self._error(NOT_FOUND)
+        if not found:
+            return self._error(NOT_FOUND)
+        return self._passed(how, key, self._fill(size, result, self._structure(*found)))
+
+    def _passed(self, how, key, status):
+        """The status of a search. One that gave no handle to the caller finds the same one again"""
+        if how == BY_NOTIFY and status == SUCCESS:
+            self._pass_new(key)
+        return status
 
     def _locate_handles(self, how, guid, key, count, result):
         found = self._find_handles(how, guid, key)
@@ -666,7 +686,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._error(INVALID_PARAMETER)
         self.machine.put(count, len(found))
         self.machine.put(result, 0)
-        return self._give_pool(self._structure(*found), result) if found else self._error(NOT_FOUND)
+        if not found:
+            return self._error(NOT_FOUND)
+        return self._passed(how, key, self._give_pool(self._structure(*found), result))
 
     def _locate(self, guid, registration, result):
         if not guid or not result:
@@ -675,7 +697,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         if registration in self.registrations:
             new = self._next_new(registration)
             if not new:
+                self.machine.put(result, 0)
                 return self._error(NOT_FOUND)
+            self._pass_new(registration)
             found = [new]
         else:
             found = self._interfaces(guid)
@@ -763,11 +787,29 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             del self.running[depth:]
             self.level, self.chain, self.shown = before
             if value & self._error(0):
-                self._unload_image(handle)
+                self._drop_image(handle)
             return self._run_due(lambda: value)
         return self.machine.invoke(driver.entry, (handle, self.system), after)
 
     def _unload_image(self, handle):
+        """One that was started has to agree, by a function of its own"""
+        driver = self.loaded.get(handle)
+        if driver is None or driver.before is None:
+            return self._drop_image(handle)
+        function = self.machine.number(driver.unload)
+        if not function:
+            return self._error(UNSUPPORTED)
+        driver.before = self.machine.depth, self.machine.kept()
+        before, depth = (self.level, self.chain, self.shown), len(self.running)
+        self.running.append(driver)
+
+        def after(value):
+            del self.running[depth:]
+            self.level, self.chain, self.shown = before
+            return self._run_due(lambda: value if value & self._error(0) else self._drop_image(handle))
+        return self.machine.invoke(function, (handle,), after)
+
+    def _drop_image(self, handle):
         if self.loaded.pop(handle, None) is None:
             return self._error(INVALID_PARAMETER)
         interface = self.handles.get(handle, provided.LOADED_IMAGE)  # A module may have uninstalled it already

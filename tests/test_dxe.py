@@ -218,6 +218,39 @@ class Protocols(drivers.Drivers):
             self.assertEqual((result.installed, result.missing), ([ONE, TWO, ONE], [ONE, THREE]))
             self.assertEqual(result.services['InstallProtocolInterface'], 5)
 
+    def test_locate_handle_by_registration_twice(self):
+        """UEFI 2.11, 7.3.6: a buffer that is too small gives the size, and the handle is still the next one"""
+        self.check('''
+    void *event = 0, *key = 0, *one = 0, *two = 0, *found = 0;
+    size bytes = 0;
+    CHECK(boot->event(0, 0, 0, 0, &event) == 0 && boot->notify(&ONE, event, &key) == 0);
+    CHECK(boot->install(&one, &ONE, 0, 0) == 0 && boot->install(&two, &ONE, 0, 0) == 0);
+    CHECK(boot->handles(BY_NOTIFY, 0, key, &bytes, 0) == ERROR(TOO_SMALL) && bytes == sizeof(void*));
+    CHECK(boot->handles(BY_NOTIFY, 0, key, &bytes, &found) == 0 && found == one);
+    CHECK(boot->handles(BY_NOTIFY, 0, key, &bytes, &found) == 0 && found == two);
+    CHECK(boot->handles(BY_NOTIFY, 0, key, &bytes, &found) == ERROR(NOT_FOUND));
+    return 0;''')
+
+    def test_locate_protocol_not_found(self):
+        """UEFI 2.11, 7.3.16: the interface is no pointer then, also when nothing new came"""
+        self.check('''
+    void *event = 0, *key = 0, *it = self;
+    CHECK(boot->locate(&TWO, 0, &it) == ERROR(NOT_FOUND) && !it);
+    CHECK(boot->event(0, 0, 0, 0, &event) == 0 && boot->notify(&ONE, event, &key) == 0);
+    it = self;
+    CHECK(boot->locate(&ONE, key, &it) == ERROR(NOT_FOUND) && !it);
+    return 0;''')
+
+    def test_installed_and_uninstalled(self):
+        """What the module took away again is not there in the end"""
+        for result in self.check('''
+    void *one = 0, *two = 0;
+    CHECK(boot->install(&one, &ONE, 0, self) == 0 && boot->install(&two, &TWO, 0, self) == 0);
+    CHECK(boot->install_all(&two, &THREE, self, &FOUR, self, (void*)0) == 0);
+    CHECK(boot->uninstall(one, &ONE, self) == 0 && boot->uninstall_all(two, &FOUR, self, (void*)0) == 0);
+    return 0;'''):
+            self.assertEqual(result.installed, [TWO, THREE])
+
     def test_reinstall_and_uninstall(self):
         self.check('''
     void* handle = 0;
@@ -362,6 +395,31 @@ class Modules(drivers.Drivers):
     CHECK(boot->unload(handle) == 0);
     CHECK(boot->unload(handle) == ERROR(INVALID));
     return 0;''')
+
+    def test_unload_calls_the_images_function(self):
+        """UEFI 2.11, 7.4.3: a started image is asked first, and stays if it does not want to go or has no function"""
+        for bits in self.BITS:
+            for has_function in (True, False):
+                with self.subTest(bits=bits, has_function=has_function):
+                    small = drivers.build('''
+    Image* image = 0;
+    if (boot->get(self, &IMAGE, (void**)&image)) return 1;
+    if (%d) image->unload = on_unload;
+    return 0;''' % has_function, '''
+static size calls;
+static size on_unload(void* image) { return image && calls++ ? 0 : ERROR(DENIED); }''', bits)
+                    more = 'static const u8 FILE[] = { %s };' % ', '.join(str(byte) for byte in small)
+                    runner, result = self.run_one(drivers.build('''
+    void *copy = 0, *it = 0;
+    CHECK(boot->load(0, self, 0, (void*)FILE, sizeof(FILE), &copy) == 0 && boot->start(copy, 0, 0) == 0);
+    if (!%d) {
+        CHECK(boot->unload(copy) == ERROR(UNSUPPORTED) && boot->get(copy, &IMAGE, &it) == 0);
+        return 0;
+    }
+    CHECK(boot->unload(copy) == ERROR(DENIED) && boot->get(copy, &IMAGE, &it) == 0);
+    CHECK(boot->unload(copy) == 0 && boot->unload(copy) == ERROR(INVALID) && boot->get(copy, &IMAGE, &it));
+    return 0;''' % has_function, more, bits))
+                    self.assertEqual(result.ending[:2], ('returned', 0), result.ending.value - drivers.FAILED)
 
     def test_image_starts_one_time(self):
         """An image may only be started one time: a second StartImage is an invalid parameter, and its entry does

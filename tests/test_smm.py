@@ -99,6 +99,35 @@ class Smm(Runs):
     CHECK(smm->pages(ANYWHERE, 6, 0x1000, &page) == ERROR(RESOURCES));
     return 0;''')
 
+    def test_small_pools_share_pages(self):
+        """There are only 4096 pages. What is given back is there again, also as whole pages"""
+        self.check('''
+    void **last = 0, **one = 0, *large = 0;
+    for (int i = 0; i < 20000; i++, last = one) {
+        CHECK(smm->pool(6, 16, (void**)&one) == 0 && !one[0] && !one[1]);
+        one[0] = last;
+        one[1] = (void*)(size)i;
+    }
+    CHECK(smm->pool(6, 0xFC0000, &large) == ERROR(RESOURCES));
+    for (int i = 19999; i >= 0; i--, last = one) {
+        one = last[0];
+        CHECK(last[1] == (void*)(size)i && smm->free_pool(last) == 0);
+    }
+    CHECK(!last && smm->pool(6, 0xFC0000, &large) == 0);
+    return 0;''')
+
+    def test_locate_handle_by_registration_twice(self):
+        """As the service of UEFI with this name"""
+        self.check('''
+    void *key = 0, *one = 0, *found = 0;
+    size bytes = 0;
+    CHECK(smm->notify(&ONE, on_told, &key) == 0 && smm->install(&one, &ONE, 0, 0) == 0);
+    CHECK(smm->handles(BY_NOTIFY, 0, key, &bytes, 0) == ERROR(TOO_SMALL) && bytes == sizeof(void*));
+    CHECK(smm->handles(BY_NOTIFY, 0, key, &bytes, &found) == 0 && found == one);
+    CHECK(smm->handles(BY_NOTIFY, 0, key, &bytes, &found) == ERROR(NOT_FOUND));
+    return 0;''', '''
+static size on_told(const Guid* guid, void* it, void* handle) { (void)guid; (void)it; (void)handle; return 0; }''')
+
     def test_protocols(self):
         """What is installed in SMM isn't there outside, and the other way round"""
         for result in self.check('''
@@ -113,7 +142,7 @@ class Smm(Runs):
     CHECK(smm->uninstall(handle, &ONE, 0) == ERROR(NOT_FOUND) && smm->uninstall(handle, &ONE, &bytes) == 0);
     CHECK(smm->locate(&ONE, 0, &it) == ERROR(NOT_FOUND));
     return 0;'''):
-            self.assertEqual(result.installed, [ONE, TWO, TWO])
+            self.assertEqual(result.installed, [TWO, TWO])
             self.assertEqual(result.missing, [ONE, TWO])
 
     def test_notifications(self):

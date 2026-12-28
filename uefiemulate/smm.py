@@ -8,7 +8,7 @@ import struct
 import uuid
 
 from uefiemulate import dxe, events, handles, needed, phase, provided, runtime, statuses
-from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE, STACK_TOP, NoMemory
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE, STACK_TOP, NoMemory, Pools
 from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED,
                                Service)
 from uefiemulate.tables import HOB_LIST, HOBS_SIZE, REVISION, TABLE_HEADER
@@ -104,7 +104,8 @@ class Smm(dxe.Dxe):
 
     def _place(self, module, data):
         smram = self.machine.add_region(SMRAM, SMRAM_SIZE)
-        self.inside = {'handles': handles.Handles(), 'registrations': {}, 'regions': (smram,), 'pools': {}, 'guids': {}}
+        self.inside = {'handles': handles.Handles(), 'registrations': {}, 'regions': (smram,), 'pools': Pools(),
+                       'guids': {}}
         self.smram = smram
         return super()._place(module, data)
 

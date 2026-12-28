@@ -15,6 +15,7 @@ import unicorn
 from unicorn import x86_const as x86
 
 PAGE = 0x1000
+SMALLEST_POOL = 16  # Bytes. The specifications want an alignment of 8
 MB = 0x100000
 # Where a module finds what the machine has of its own, all below the memory of its caller
 FUNCTIONS, FUNCTIONS_SIZE, FUNCTION_SIZE = 0x10000, 0x40000, 16
@@ -188,6 +189,52 @@ class Region:
             found.append((self.start + at * PAGE, pages, self._names[value]))
             at += pages
         return found
+
+
+class Pools:
+    """Memory that is given out in bytes: whole pages of a Region, or a part of a page for a small size. Those parts
+    are all of the same size and for the same kind of use"""
+    def __init__(self):
+        self._pages = {}  # {address: how many} of the large ones
+        self._small = {}  # {address: (size, kind)} of the small ones
+        self._free = collections.defaultdict(dict)  # {(size, kind): {page: the free addresses in it}}
+
+    def __contains__(self, address):
+        return address in self._pages or address in self._small
+
+    def take(self, region, size, kind):
+        """An address, or None"""
+        if size > PAGE // 2:
+            pages = -(-size // PAGE)
+            address = region.take(pages, kind)
+            if address is not None:
+                self._pages[address] = pages
+            return address
+        size = max(SMALLEST_POOL, 1 << max(0, size - 1).bit_length())
+        free = self._free[size, kind]
+        if not free:
+            page = region.take(1, kind)
+            if page is None:
+                return None
+            free[page] = list(range(page, page + PAGE, size))[::-1]
+        page = next(iter(free))
+        address = free[page].pop()
+        if not free[page]:
+            del free[page]
+        self._small[address] = size, kind
+        return address
+
+    def free(self, address):
+        """(start, size) of what nobody has any more, which is all of a page with its last part"""
+        if address in self._pages:
+            return address, self._pages.pop(address) * PAGE
+        size, kind = self._small.pop(address)
+        page, free = address // PAGE * PAGE, self._free[size, kind]
+        free.setdefault(page, []).append(address)
+        if len(free[page]) < PAGE // size:
+            return address, size
+        del free[page]
+        return page, PAGE
 
 
 class BadPointer(Exception):

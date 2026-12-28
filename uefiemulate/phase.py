@@ -66,6 +66,13 @@ class Kept(list):
         else:
             self.left += 1
 
+    def take_back(self, entry):
+        """For what is undone. It can be one past the limit"""
+        if entry in self:
+            self.remove(entry)
+        elif self.left:
+            self.left -= 1
+
 
 class KeptOnce(Kept):
     """One that has each entry once"""

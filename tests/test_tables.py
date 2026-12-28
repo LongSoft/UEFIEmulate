@@ -611,8 +611,8 @@ static __attribute__((noinline)) void leave(System* system, void* self) { system
     CHECK(boot->load(0, self, image->path, %s, &copy) == 0 && copy && copy != self);
     CHECK(boot->get(copy, &IMAGE, (void**)&other) == 0 && other->base != image->base && other->device == image->device);
     CHECK(boot->start(copy, 0, 0) == 0x77 && boot->raise_tpl(4) == 4);
-    CHECK(boot->locate(&TWO, 0, &it) == 0 && it == copy && boot->unload(copy) == 0);
-    CHECK(boot->get(copy, &IMAGE, (void**)&other) == ERROR(INVALID) || !other);
+    CHECK(boot->locate(&TWO, 0, &it) == 0 && it == copy && boot->unload(copy) == ERROR(UNSUPPORTED));
+    CHECK(boot->get(copy, &IMAGE, (void**)&other) == 0 && other);
     CHECK(boot->load(0, self, 0, 0, 0, &copy) == ERROR(NOT_FOUND));
     CHECK(boot->load(0, self, 0, "MZ", 2, &copy) == ERROR(LOAD));
     return 0;''' % source)
