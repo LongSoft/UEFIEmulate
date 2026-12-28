@@ -511,7 +511,8 @@ static __attribute__((noinline)) void leave(System* system, void* self) { system
             with self.subTest(bits=bits):
                 module = drivers.build(body, self.MORE, bits)
                 own = images.sections(images.section(images.PE32, module), images.section(images.RAW_SECTION, b'mine'),
-                                      images.name('Own'))
+                                      images.name('Own'),
+                                      images.section(images.SUBTYPE_GUID, uuid.UUID(FOUR).bytes_le + b'more'))
                 inner = images.section(images.VOLUME_SECTION, images.volume(files, 0x2000, name=FOUR))
                 image = images.volume([images.file(ONE, images.DXE_DRIVER, own),
                                        images.file(THREE, images.VOLUME, images.packed(inner))], 0x10000)
@@ -536,6 +537,19 @@ static __attribute__((noinline)) void leave(System* system, void* self) { system
     data = small;
     bytes = 2;
     CHECK(volume->section(volume, &ONE, 0x19, 0, (void**)&data, &bytes, &status) == 4 && bytes == 4 && small[1] == 'i');
+    return 0;''')
+
+    def test_read_a_section_with_a_guid(self):
+        """The GUID is a part of what the section has, as it is no part of the header that all sections have"""
+        self.run_in_image('''
+    Image* image = 0;
+    Volume* volume = 0;
+    u8* data = 0;
+    size bytes = 0;
+    u32 status = 1;
+    CHECK(boot->get(self, &IMAGE, (void**)&image) == 0 && boot->get(image->device, &VOLUME, (void**)&volume) == 0);
+    CHECK(volume->section(volume, &ONE, 0x18, 0, (void**)&data, &bytes, &status) == 0);
+    CHECK(bytes == 20 && same(data, &FOUR, 16) && same(data + 16, "more", 4));
     return 0;''')
 
     def test_read_any_section(self):

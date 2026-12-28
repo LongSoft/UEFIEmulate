@@ -53,7 +53,8 @@ class _Tree:
             if kind == images.GUID_DEFINED:
                 self.unpack(file, above, place, body, base, outer)
             else:
-                item = self.add(above, base, outer, 'section', place, 4, size - 4, number=kind)
+                header = 20 if kind == images.SUBTYPE_GUID else 4
+                item = self.add(above, base, outer, 'section', place, header, size - header, number=kind)
                 if kind == images.NAME:
                     item['text'] = file['text'] = body.decode('utf-16-le').rstrip('\0')
                 elif kind == images.VOLUME_SECTION:

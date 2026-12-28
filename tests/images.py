@@ -14,6 +14,9 @@ LARGE = 0x01  # The attribute of a file with a long size
 FFS2, FFS3 = volumes.FFS2, volumes.FFS3
 
 
+SUBTYPE_GUID = 0x18  # A section that begins with a GUID
+
+
 def section(kind, content, is_large=False):
     if is_large:
         return b'\xff\xff\xff' + struct.pack('<BI', kind, 8 + len(content)) + content

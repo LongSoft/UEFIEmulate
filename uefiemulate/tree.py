@@ -8,10 +8,11 @@ import subprocess
 import tempfile
 
 from uefiemulate import utef
-from uefiemulate.volumes import FILE_HEADER
+from uefiemulate.volumes import FILE_HEADER, LARGE_SECTION, LARGE_SECTION_HEADER, SECTION_HEADER
 
 DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12)
 ALL_SECTIONS = 0  # Stands for sections of any kind
+LARGE_SECTION_MARK = LARGE_SECTION.to_bytes(3, 'little')
 PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
 DEPEXES = {PEIM: PEI_DEPEX, DXE_DRIVER: DXE_DEPEX, SMM_DRIVER: SMM_DEPEX, COMBINED_SMM_DRIVER: SMM_DEPEX}
 SECONDS = 600  # A large image takes a few
@@ -51,7 +52,10 @@ class Section:
 
     @property
     def body(self):
-        return bytes(self._view)
+        """All that is behind the header that every section has. Some kinds begin with a GUID or a number there, which
+        are in the header of the tree"""
+        size = LARGE_SECTION_HEADER if self.header[:3] == LARGE_SECTION_MARK else SECTION_HEADER
+        return self.header[size:] + bytes(self._view)
 
 
 class File:
