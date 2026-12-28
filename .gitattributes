@@ -1,0 +1,2 @@
+# The tests of the reader need the very bytes of the examples
+tests/utef/** -text
