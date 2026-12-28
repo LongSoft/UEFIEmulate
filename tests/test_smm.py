@@ -975,6 +975,32 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual((first.ending[:2], second.ending.kind), (('returned', 0), 'fault'))
                 self.assertEqual(first, third)
 
+    def test_control_registers_of_an_earlier_call(self):
+        """A call begins with the processor as the run left it, also after one that returned with another state"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    size value;
+    (void)handle; (void)context; (void)bytes;
+    if (*(u8*)buffer == 1) {
+        __asm__ volatile("mov %%cr0, %0" : "=r"(value));
+        __asm__ volatile("mov %0, %%cr0" : : "r"(value | 8));  /* TS: the next use of SSE is an exception */
+    } else if (*(u8*)buffer == 2) {
+        __asm__ volatile("mov %%cr4, %0" : "=r"(value));
+        __asm__ volatile("mov %0, %%cr4" : : "r"(value & ~(size)0x200));  /* OSFXSR: there is no SSE */
+    } else {
+        __asm__ volatile("xorps %%xmm0, %%xmm0" : : : "xmm0");
+    }
+    return 0;
+}'''
+        for bits in self.BITS:
+            for change in (b'\1', b'\2'):
+                with self.subTest(bits=bits, change=change):
+                    runner = self.start(GUID_HANDLER, more, bits)
+                    endings = [runner.smi(ONE, content).ending[:2] for content in (b'\0', change, b'\0')]
+                    self.assertEqual(endings, [('returned', 0)] * 3)
+
     def test_codes_do_not_add_up_over_calls(self):
         """Each call that shows one code is no loop, however many calls there are"""
         more = '''

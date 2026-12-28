@@ -738,6 +738,13 @@ class Machine:
     def _too_late(self):
         return Ending('limit', 0, self.place, 'it was still running after %g s' % self.seconds)
 
+    def processor(self):
+        """What the next call finds in the registers of the processor, for set_processor()"""
+        return self.uc.context_save() if self._before is None else self._before
+
+    def set_processor(self, state):
+        self._before = state
+
     def call(self, address, *arguments):
         """Runs a function until it returns, or until its time is over. The processor stays as the function leaves it,
         but only if it returns: one that ends in the middle leaves nothing behind"""

@@ -106,6 +106,7 @@ class Smm(dxe.Dxe):
         self._listening = None  # What stops the listening to a handler, while one is called
         self.intervals, self.next_port = 0, FREE_PORTS
         result = super()._run_all(data, seconds)
+        self.processor = self.machine.processor()  # As each SMI finds it, whatever the handlers of an earlier one did
         return Result(*result, [one for handle, one in self.handlers.items() if self.owners[handle].is_main])
 
     def _place(self, module, data):
@@ -417,6 +418,7 @@ class Smm(dxe.Dxe):
         found = self._handlers_for(which)
         if not found:
             raise ValueError(self._nothing_for(which, is_number))
+        self.machine.set_processor(self.processor)
         self._lent = []  # The (region, address, pages) of the memory that the call gets
         try:
             return self._call_with(found, which, buffer, registers or {})
