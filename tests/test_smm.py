@@ -364,7 +364,7 @@ static Source* source(Smm* smm, const Guid* guid)
     static const Guid GUID = { 0x6AFD2B77, 0x98C1, 0x4ACD, { 0xA6, 0xF9, 0x8A, 0x94, 0x39, 0xDE, 0x0F, 0xB1 } };
     struct Codes { size (*report)(struct Codes*, u32, u32, u32, const Guid*, void*); } *it = 0;
     return smm->locate(&GUID, 0, (void**)&it) || it->report(it, 2, 0x1234, 0, 0, 0);'''):
-            self.assertEqual(list(result.statuses), [(2, 0x1234)])
+            self.assertEqual(result.statuses, [(2, 0x1234)])
 
     def test_ready_to_lock(self):
         """The boot services are gone behind it, but not yet while drivers hear of it"""

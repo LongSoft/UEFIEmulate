@@ -64,9 +64,11 @@ Access = collections.namedtuple('Access', 'kind address size place times service
 # made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
 # codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone, and
 # lists_left is what the Result calls left_out. owner is the GUID of the driver whose handler was the last one, '' for
-# the module. span is where the buffer was: the address of its size, which is in front of it, and that of its end
+# the module. span is where the buffer was: the address of its size, which is in front of it, and that of its end.
+# status_times is what a Result has too
 Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out codes statuses installed '
-                                    'missing codes_left notifications lists_left owner span', defaults=('', (0, 0)))
+                                    'missing codes_left notifications lists_left owner span status_times',
+                             defaults=('', (0, 0), {}))
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -473,10 +475,11 @@ class Smm(dxe.Dxe):
                    for key, times in self._seen.items()]
         made_up = dict(self._all_made_up() - made_before)
         return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
-                   self._left_out, self.codes, self.statuses, list(self.installed), list(self.missing), self.codes_left,
-                   list(self.endings), phase.left_out(notifications=self.endings, statuses=self.statuses_left,
-                                                installed=self.installed, missing=self.missing),
-                   self._last_owner, self._span)
+                   self._left_out, self.codes, list(self.statuses), list(self.installed), list(self.missing),
+                   self.codes_left, list(self.endings), phase.left_out(
+                       notifications=self.endings, statuses=self.statuses_left, installed=self.installed,
+                       missing=self.missing),
+                   self._last_owner, self._span, dict(self.statuses))
 
     def _all_made_up(self):
         """The handler can be one of a driver before the module, so what is made up for those counts too"""

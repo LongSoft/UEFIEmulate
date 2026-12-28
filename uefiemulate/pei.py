@@ -30,14 +30,14 @@ Ppi = collections.namedtuple('Ppi', 'guid descriptor address')
 Notification = collections.namedtuple('Notification', 'guid descriptor function can_wait')
 
 # ending is how the module ended, in its entry or in a notification. notifications has the (GUID, ending) of each one
-# that ran, statuses counts each (type, value) of ReportStatusCode, ports the (port, value) of codes for a display.
+# that ran, statuses the (type, value) of each code of ReportStatusCode, ports the (port, value) of codes for a display.
 # services and made_up say how often each was used. stand_ins are the GUIDs of PPIs that the emulator made up, and
 # missing of those that the module didn't get. What the module left are the boot_mode, the GUIDs of its ppis, and its
 # hobs, each with its (type, content). left_out has the number of the entries that a list is too long for, by the name
-# of its field
+# of its field. status_times says how often each of the statuses came
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services stand_ins missing made_up '
                                           'ignored_writes boot_mode ppis hobs bits made_up_before stand_ins_before '
-                                          'codes_left left_out')
+                                          'codes_left left_out status_times')
 
 
 @dataclasses.dataclass
@@ -76,10 +76,10 @@ class Pei(phase.Phase):
             ending = self.entry_ending
         installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
         left = phase.left_out(notifications=self.endings, statuses=self.statuses_left, missing=self.missing)
-        return Result(ending, list(self.endings), self.statuses, self.codes, self.used, self.stand_ins,
+        return Result(ending, list(self.endings), list(self.statuses), self.codes, self.used, self.stand_ins,
                       list(self.missing), dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode,
                       installed, self.hobs.contents(), module.bits, dict(self.machine.made_up_before),
-                      self.stand_ins_before, self.codes_left, left)
+                      self.stand_ins_before, self.codes_left, left, dict(self.statuses))
 
     def _start(self, module, data, file):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""

@@ -37,11 +37,12 @@ MOST_NODES = 1000  # In a device path
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
                                           'made_up_before stand_ins_before notifications_before codes_left '
-                                          'unmet_because left_out')
+                                          'unmet_because left_out status_times')
 # made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
 # notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
 # unmet_because says why the module would not start though no protocol is missing, or what is wrong with what it depends
-# on, or is ''. left_out has the number of the entries that a list is too long for, by the name of its field
+# on, or is ''. left_out has the number of the entries that a list is too long for, by the name of its field.
+# status_times says how often each of the statuses came
 
 
 @dataclasses.dataclass
@@ -129,12 +130,14 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         return Result(*map(phase.plain, (  # A call that comes later changes nothing in it
-            ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found, dict(self.calls),
-            self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others, self.stand_ins,
-            dict(self.machine.made_up), self.machine.ignored_writes, module.bits, dict(self.machine.made_up_before),
-            self.stand_ins_before, self.endings_before, self.codes_left, self.unmet_because, phase.left_out(
+            ending, self.endings, list(self.statuses), self.codes, self.used, self.installed, self.found,
+            dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
+            self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
+            dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before, self.codes_left,
+            self.unmet_because, phase.left_out(
                 notifications=self.endings, statuses=self.statuses_left, installed=self.installed, found=self.found,
-                missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before))))
+                missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before),
+            dict(self.statuses))))
 
     def _start_notes(self):
         super()._start_notes()

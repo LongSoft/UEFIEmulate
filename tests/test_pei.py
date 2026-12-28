@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import hashlib
+import json
 import os
 import struct
 import time
@@ -297,7 +298,8 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
 
     def test_messages(self):
         for result in self.results('(*pei)->report(pei, 2, 0x4711, 0, 0, 0); post(0x42); post(0x43); return 0;'):
-            self.assertEqual(list(result.statuses), [(2, 0x4711)])
+            self.assertEqual(result.statuses, [(2, 0x4711)])
+            self.assertEqual(json.loads(json.dumps(result.statuses)), [[2, 0x4711]])  # Programs write it that way
             self.assertEqual(result.ports, [(0x80, 0x42), (0x80, 0x43)])
             self.assertEqual(result.services, {'ReportStatusCode': 1})
 
@@ -492,7 +494,7 @@ static const Descriptor later[] = { { DISPATCH | LAST, &ONE, (void*)on_one } };
             self.assertEqual([value for _, value in result.ports], [8, 1, 9, 2])
             self.assertEqual(result.ending.value, 6)
             self.assertEqual(self.endings(result), [(ONE, 'returned', 0x71), (TWO, 'returned', 0x73)])
-            self.assertEqual(list(result.statuses), [(1, 0x22)])
+            self.assertEqual(result.statuses, [(1, 0x22)])
             self.assertEqual(result.stand_ins, [TWO])
 
     def test_ppi_that_comes_later(self):

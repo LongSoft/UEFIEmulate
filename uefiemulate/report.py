@@ -59,7 +59,7 @@ def smi_lines(called, which, bits, given):
     if given and not called.read_buffer:
         lines.append('The handler never read the buffer')
     lines += ['Handler: ' + line for line in _notifications_text(called.notifications, bits) + _codes_text(
-        called.statuses, called.codes, called.codes_left)]
+        called.statuses, called.status_times, called.codes, called.codes_left)]
     lines += ['Handler: Installed: protocol ' + guid for guid in called.installed]
     lines += ['Handler: Not found: protocol ' + guid for guid in called.missing]
     return lines + ['Handler: ' + line for line in _left_text(called.lists_left)]
@@ -95,9 +95,10 @@ def _shown(text):
                    else letter.encode('unicode_escape').decode('ascii') for letter in text)
 
 
-def _codes_text(status_codes, ports, left):
-    lines = ['Status code: %Xh of the type %Xh%s' % (value, kind, ' (%d times)' % times if times > 1 else '')
-             for (kind, value), times in status_codes.items()] + ['Port %Xh: %Xh' % one for one in ports]
+def _codes_text(status_codes, times, ports, left):
+    lines = ['Status code: %Xh of the type %Xh%s' % (
+        value, kind, ' (%d times)' % times[kind, value] if times.get((kind, value), 1) > 1 else '')
+             for kind, value in status_codes] + ['Port %Xh: %Xh' % one for one in ports]
     if left:
         lines.append('Port 80h: %d more codes are not listed' % left)
     return lines
@@ -118,7 +119,8 @@ def _services_text(result, what):
 
 def _pei_text(result):
     lines = ['Notification for %s: %s' % (guid, text_of(ending, result.bits)) for guid, ending in result.notifications]
-    lines += _codes_text(result.statuses, result.ports, result.codes_left) + ['Boot mode: %Xh' % result.boot_mode]
+    lines += _codes_text(result.statuses, result.status_times, result.ports, result.codes_left)
+    lines += ['Boot mode: %Xh' % result.boot_mode]
     lines += ['Installed: PPI ' + guid for guid in result.ppis]
     lines += ['Left: HOB of the type %Xh with %s' % (kind, content.hex() or 'nothing') for kind, content in result.hobs]
     return lines + _services_text(result, 'PPI')
@@ -138,7 +140,7 @@ def _dxe_text(result):
         lines += ['Depends on: ' + UNKNOWN]
     lines += ['Depends on: protocol %s, which nobody installs' % guid for guid in result.unmet or []]
     lines += ['Depends on: ' + result.unmet_because] if result.unmet_because else []
-    lines += _codes_text(result.statuses, result.ports, result.codes_left)
+    lines += _codes_text(result.statuses, result.status_times, result.ports, result.codes_left)
     lines += ['Installed: protocol ' + guid for guid in result.installed]
     lines += ['Found: protocol %s of %s' % (guid, names.get(provider, provider) or 'the emulator')
               for guid, provider in result.found]
@@ -271,9 +273,10 @@ def _start_line(image):
             'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
 
 
-def _code_lines(status_codes, ports, left):
+def _code_lines(status_codes, times, ports, left):
     lines = [{'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value),
-              **({'x-times': times} if times > 1 else {})} for (kind, value), times in status_codes.items()]
+              **({'x-times': times[kind, value]} if times.get((kind, value), 1) > 1 else {})}
+             for kind, value in status_codes]
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in ports]
     if left:
         lines.append(_message('codes-left-out', 'Port 80h: %d more codes are not listed' % left, 'warning'))
@@ -306,7 +309,7 @@ def _smi_lines(called, which, given, result):
     more = [_notification(cause, ending, bits) for cause, ending in called.notifications]
     more += _interfaces('installed', called.installed, module=MAIN)
     more += _interfaces('missing', called.missing, module=MAIN)
-    more += _code_lines(called.statuses, called.codes, called.codes_left)
+    more += _code_lines(called.statuses, called.status_times, called.codes, called.codes_left)
     more += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in called.made_up.items()]
     more += [_message('left-out', text, 'warning') for text in _left_text(called.lists_left)]
     return lines + [{**line, 'x-handler': True} for line in more]
@@ -321,7 +324,7 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
     lines += [_message('left-out', text, 'warning') for text in _left_text(result.left_out)]
-    lines += _code_lines(result.statuses, result.ports, result.codes_left)
+    lines += _code_lines(result.statuses, result.status_times, result.ports, result.codes_left)
     if is_pei:
         lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex()} for kind, content in result.hobs]
     lines += [{'kind': 'service', 'module': MAIN, 'name': name, 'times': n} for name, n in result.services.items()]

@@ -221,7 +221,7 @@ does. It raises `ValueError` if no handler is registered for `which`, and else r
 | `ending` | how the last handler that was called ended |
 | `buffer` | the bytes of the buffer after the call |
 | `outside`, `left_out` | the list of `Access`, and how many accesses it leaves out |
-| `made_up`, `codes`, `statuses`, `installed`, `missing`, `codes_left`, `notifications` | what a result of `run()` has too, for this call alone |
+| `made_up`, `codes`, `statuses`, `status_times`, `installed`, `missing`, `codes_left`, `notifications` | what a result of `run()` has too, for this call alone |
 | `lists_left` | how many entries these lists leave out, by the name of the list |
 | `read_buffer` | whether a handler read bytes of the buffer |
 | `owner` | the GUID of the driver whose handler was the last one, or `''` for the module |
