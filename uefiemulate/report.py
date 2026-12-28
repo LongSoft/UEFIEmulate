@@ -3,7 +3,7 @@
 import hashlib
 
 import uefiemulate
-from uefiemulate import events, pei, smm, statuses, utef
+from uefiemulate import dxe, events, pei, smm, statuses, utef
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
@@ -13,6 +13,8 @@ MAIN = 1  # The number of the module that the user named
 LISTS = {'notifications': 'notifications', 'statuses': 'status codes', 'installed': 'installed protocols',
          'found': 'protocols that were found', 'missing': 'protocols or PPIs that were not found',
          'variables': 'uses of variables', 'notifications_before': 'failed notifications of drivers before'}
+SERVICES = [(group, {one.name for one in services}) for group, services in (('boot', dxe.BOOT_SERVICES),
+                                                                            ('runtime', dxe.RUNTIME_SERVICES))]
 UNKNOWN = 'unknown, as no tree of the image says what the module needs'
 LATER_BOOT_MODE = 0  # What the HOBs tell drivers that run after PEI
 
@@ -43,7 +45,10 @@ def smi_lines(called, which, bits, given):
             where = 'the buffer'
         else:
             where = 'code at %Xh' % one.place if one.place is not None else 'unknown code'
-        if one.kind == 'run':
+        if one.service:
+            group = next((' of the %s services' % name for name, services in SERVICES if one.service in services), '')
+            text = 'calls %s%s, from %s' % (one.service, group, where)
+        elif one.kind == 'run':
             text = 'runs code at %Xh, from %s' % (one.address, where)
         else:
             text = '%s %d bytes at %Xh, from %s' % (one.kind, one.size, one.address, where)

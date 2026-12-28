@@ -213,7 +213,10 @@ class Phase:
             if service.kinds is None:
                 return service.work(self, arguments)
             return service.work(self, *arguments.take(service.kinds))
-        return self.machine.function(service.name, work)
+        return self._new_function(service.name, work)
+
+    def _new_function(self, name, work):
+        return self.machine.function(name, work)
 
     def _note_use(self, name):
         self.used[name] = self.used.get(name, 0) + 1
@@ -245,7 +248,7 @@ class Phase:
                     self.lines.append('%s is called again and again: the calls after %d are not logged'
                                       % (name, MOST_LOGGED_CALLS))
                 return answer(number, arguments) if callable(answer) else answer
-            self.machine.put(interface + i * size, self.machine.function(name, work))
+            self.machine.put(interface + i * size, self._new_function(name, work))
         self.lines.append('the %s %s is a stand-in' % (self.INTERFACE, guid))
         (self.stand_ins if self._is_own_call() else self.stand_ins_before).append(guid)
         return interface

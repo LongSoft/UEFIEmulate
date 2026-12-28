@@ -80,18 +80,20 @@ did outside of SMRAM:
   after it. What the caller of the SMI controls is listed as coming from the buffer. A write into SMRAM is not listed,
   even through a pointer that the caller gave in a register, as SMRAM is the handler's own memory.
 - `Outside: read 4 bytes at 8000000h, from code at 2000123h` is an access to memory outside of SMRAM and of the stack,
-  made by the instruction at the place given. Functions of the emulator are not listed.
+  made by the instruction at the place given. What functions of the emulator do for themselves is not listed.
 - `Outside: runs code at 1000h, from the buffer` is a call of code outside of SMRAM.
+- `Outside: calls LocateProtocol of the boot services, from code at 2000123h` is a call of a function of the emulator
+  that is outside of SMRAM on a board: a service of DXE, or a function of a protocol of DXE.
 - `The handler never read the buffer` is printed when a buffer was given, and no handler read from it.
 
 Calls are listed only while a handler runs. The exit code follows the rule above, with 2 for a handler that returns an
 error and 1 when no handler is registered for the number or GUID. `--utef` does not write these calls yet, although its
 schema has a place for them, so it can't be given with `--smi`.
 
-A handler runs in the SMM runtime, as PI 1.10 (IV-1.10) has it for a traditional MM driver: only MM protocols are found,
-and the services of its MM system table, such as AllocatePool, give memory in SMRAM. DXE protocols, such as SMM_BASE,
-are not found there. The entry of the driver, which the module runs, has the services of DXE, as its initialization does
-(IV-1.8).
+A handler has the services of its MM system table, which find only MM protocols and give memory in SMRAM. It should not
+call the boot services (PI 1.10, IV-1.10), which only the entry of the driver has (IV-1.8), as that leaves SMRAM. If it
+does so, they work as for the entry: they find DXE protocols and give memory outside of SMRAM, and the call is listed.
+After `ready-to-lock` it is a fault.
 
 All numbers but the seconds are hexadecimal.
 

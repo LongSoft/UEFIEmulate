@@ -56,8 +56,9 @@ MOST_ACCESSES = 1000
 
 # What a handler did outside of SMRAM: kind is 'read', 'write' or 'run' (a call of code), at address, with the size of
 # the access (0 for a call). place is the address of the instruction that did it, or BUFFER if the access is to the
-# buffer or through a pointer that came from it. times is how often the same access was made
-Access = collections.namedtuple('Access', 'kind address size place times')
+# buffer or through a pointer that came from it. times is how often the same access was made. service is the name of the
+# function if that is one of the emulator's own, such as a boot service, and else ''
+Access = collections.namedtuple('Access', 'kind address size place times service', defaults=('',))
 # How the handler ended, what the buffer holds after the call, and the Accesses
 # made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
 # codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone, and
@@ -97,6 +98,7 @@ class Smm(dxe.Dxe):
         self.handlers, self.owners = {}, {}  # {handle: Handler}, and {handle: the Driver that registered it}
         self.saved = {}  # {number of a register that the processor saved: value}
         self.number = None  # That of the software SMI whose handlers are called
+        self.outer_functions = {}  # {address: name} of the emulator's functions that are outside of SMRAM on a board
         self._listening = None  # What stops the listening to a handler, while one is called
         self.intervals, self.next_port = 0, FREE_PORTS
         result = super()._run_all(data, seconds)
@@ -122,6 +124,12 @@ class Smm(dxe.Dxe):
         finally:
             vars(self).update(outside)
             self.machine.heap, self.is_inside = heap, False
+
+    def _new_function(self, name, work):
+        address = super()._new_function(name, work)
+        if not self.is_inside:
+            self.outer_functions[address] = name
+        return address
 
     def _load(self, name, data, file, phase):
         with self._in_smm() if phase == needed.SMM else contextlib.nullcontext():
@@ -444,7 +452,7 @@ class Smm(dxe.Dxe):
         self._listening = self.machine.listen(self._on_step, self._on_access)
         made_before = self._all_made_up()
         try:
-            with self._each_call(), self._in_smm():
+            with self._each_call():
                 try:
                     ending = self._call_handlers(found, which, data, base)
                 except NoMemory:
@@ -458,7 +466,7 @@ class Smm(dxe.Dxe):
                     self.machine.ports.pop(SMI_PORT, None)
                 else:
                     self.machine.ports[SMI_PORT] = port
-        outside = [Access(*key, times) for key, times in self._seen.items()]
+        outside = [Access(*key, times, self.outer_functions.get(key[1], '')) for key, times in self._seen.items()]
         made_up = dict(self._all_made_up() - made_before)
         return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
                    self._left_out, self.codes, self.statuses, list(self.installed), list(self.missing), self.codes_left,
@@ -504,8 +512,8 @@ class Smm(dxe.Dxe):
             if handle not in self.handlers:
                 continue  # An earlier handler of this SMI removed it
             if isinstance(which, int):
-                buffer, buffer_size = self._software_context(which)
-                arguments = (handle, self._lend(one.context), buffer, buffer_size)
+                with self._in_smm():
+                    arguments = (handle, self._lend(one.context), *self._software_context(which))
             else:
                 arguments = (handle, 0, data, base)
             with self._running(self.owners[handle]):
@@ -518,13 +526,12 @@ class Smm(dxe.Dxe):
 
     def _on_step(self, address):
         """Each call of code outside of SMRAM is listed, from the instruction that made it. The functions of the
-        emulator are not code of a handler"""
-        if self._is_service(address):
-            return
-        inside = self._is_smram(address)
+        emulator run no code of their own"""
+        inside = self._is_smram(address) or self._is_service(address) and address not in self.outer_functions
         if self._was_inside and not inside:
             self._note('run', address, 0, BUFFER if self._from_buffer(address) else self._here)
-        self._was_inside, self._here = inside, address
+        if not self._is_service(address):
+            self._was_inside, self._here = inside, address
 
     def _on_access(self, kind, address, size):
         if self._is_service(address) or STACK <= self.machine.stack <= address < STACK_TOP:

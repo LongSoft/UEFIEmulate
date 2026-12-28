@@ -627,9 +627,9 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
             with self.subTest(bits=bits):
                 self.assertNotIn((0x2000, smm.BUFFER), [(one.address, one.place) for one in smi.outside])
 
-    def test_services_alone_list_nothing(self):
-        """What the emulator does with its own tables is nothing that the handler did. The handler itself reads only the
-        addresses of the services"""
+    def test_services_alone_list_only_their_calls(self):
+        """What the emulator does with its own tables is nothing that the handler did. The handler itself only reads the
+        addresses of the services outside of SMRAM, and calls those"""
         for bits, smi in self.calls('''
     void *memory = 0, *it = 0;
     static int content;
@@ -641,7 +641,9 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
     return 0;''', b''):
             with self.subTest(bits=bits):
                 self.assertEqual(smi.ending[:2], ('returned', 0))
-                self.assertEqual([one for one in smi.outside if (one.kind, one.size) != ('read', bits // 8)], [])
+                self.assertEqual([(one.kind, one.service) for one in smi.outside if (one.kind, one.size) != (
+                    'read', bits // 8)], [('run', name) for name in (
+                        'LocateProtocol', 'InstallConfigurationTable', 'AllocatePool', 'FreePool')])
 
     def test_a_pointer_among_many_in_the_buffer_is_followed(self):
         """A pointer that is one of many values in the buffer covers its page like the first ones do"""
@@ -937,6 +939,66 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 smi = self.start(GUID_HANDLER, more, bits).smi(ONE)
                 self.assertEqual([(one.kind, one.address, one.size) for one in smi.outside], [('write', 0x8000000, 4)])
                 self.assertIsInstance(smi.outside[0].place, int)
+
+    def test_handler_calls_boot_services(self):
+        """They work on what is outside of SMRAM, also for a handler. PI, volume 4, 1.10 has it that a handler does not
+        call them, as that leaves SMRAM, so each call is listed"""
+        more = '''
+static Smm* table;
+static Boot* services;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    void *it = 0;
+    u32* pool = 0;
+    if (services->locate(&THREE, 0, &it) || !it)
+        return ERROR(1);
+    if (table->locate(&THREE, 0, &it) != ERROR(NOT_FOUND))
+        return ERROR(2);
+    if (services->pool(DATA, 64, (void**)&pool) || IN_SMM(pool))
+        return ERROR(3);
+    *(volatile u32*)pool = 1;
+    return table->pool(6, 64, &it) || !IN_SMM(it) ? ERROR(4) : 0;
+}'''
+        body = 'void* mine = 0;\nservices = boot;\nCHECK(boot->install(&mine, &THREE, 0, self) == 0);' + GUID_HANDLER
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                smi = self.start(body, more, bits).smi(ONE)
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                found = [one for one in smi.outside if one.kind != 'read']  # It reads the addresses of the services
+                self.assertEqual([(one.kind, one.size, one.times, one.service) for one in found],
+                                 [('run', 0, 1, 'LocateProtocol'), ('run', 0, 1, 'AllocatePool'), ('write', 4, 1, '')])
+                self.assertIn('Outside: calls LocateProtocol of the boot services, from code at %Xh' % found[0].place,
+                              report.smi_lines(smi, ONE, bits, False))
+
+    def test_handler_calls_a_protocol_from_outside(self):
+        """One that the entry found is outside of SMRAM too, with its functions"""
+        more = '''
+static Smm* table;
+static size (**found)(void);
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) { return found[1](); }'''
+        body = 'CHECK(boot->locate(&THREE, 0, (void**)&found) == 0);' + GUID_HANDLER
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(build(body, more, bits), stand_ins={THREE: 0})
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                smi = runner.smi(ONE)
+                self.assertEqual([(one.kind, one.service) for one in smi.outside if one.kind == 'run'],
+                                 [('run', 'function 1 of the stand-in for ' + THREE)])
+
+    def test_handler_calls_boot_services_after_ready_to_lock(self):
+        """They are gone by then"""
+        more = '''
+static Smm* table;
+static Boot* services;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes) { return services->stall(1); }'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(build('services = boot;' + GUID_HANDLER, more, bits),
+                                              events=('ready-to-lock',))
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                smi = runner.smi(ONE)
+                self.assertEqual(smi.ending.kind, 'fault')
+                self.assertIn('Stall', smi.ending.reason)
 
     def test_empty_buffer(self):
         more = '''
