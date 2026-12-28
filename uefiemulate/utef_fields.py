@@ -229,6 +229,11 @@ def check(line, shape):
             raise Refused('%s does not belong to a line of the kind "%s" here' % (name, line['kind']))
 
 
+def known(line, shape):
+    """The line without the fields that it doesn't list, which can have any form"""
+    return {name: value for name, value in line.items() if name == 'kind' or name in shape.fields}
+
+
 def shape_of(line, content):
     """The Shape of a line between the first and the last one, in a stream with this content"""
     kind = line.get('kind')

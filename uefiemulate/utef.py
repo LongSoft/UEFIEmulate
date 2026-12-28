@@ -70,6 +70,8 @@ def _check_each(lines, shape_of, first=1):
 def _check_content(start, lines, end, data):
     """Returns the content of the data file, or None"""
     content = start['content']
+    if content != 'tree':  # Its check looks at no other fields than those of an item
+        lines = [utef_fields.known(line, utef_fields.shape_of(line, content)) for line in lines]
     pointers = [one for line in lines for one in _pointers(line)] if content != 'tree' else []
     if 'image' not in start and (content != 'run' or pointers):
         raise Refused('it does not name the image that it is about')

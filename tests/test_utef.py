@@ -11,7 +11,7 @@ import tracemalloc
 import unittest.mock
 
 import schema
-from uefiemulate import utef, utef_lines
+from uefiemulate import utef, utef_fields, utef_lines
 
 FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'utef', 'examples')
 A_GUID, SHA256 = '000000A1-1111-4111-8111-0000000000A1', 'ab' * 32
@@ -304,6 +304,22 @@ class Trees(Case):
     def test_fields_that_nobody_knows(self):
         for index in (0, self.at('0.0'), -1):
             utef.read(self.changed(index, made_with=['A', {'b': 1}], **{'x-own': ''}), self.data)
+
+    def test_fields_that_a_line_does_not_list(self):
+        """They are skipped in any form, also if another kind of line has them"""
+        for name, kinds in (('run.utef', ('module', 'handler', 'service', 'state', 'call')),
+                            ('outcome.utef', ('resolved', 'note', 'log')), ('outcome_question.utef', ('question',))):
+            whole = example(name)
+            rows = [json.loads(row) for row in whole.splitlines()]
+            for number, row in enumerate(rows):
+                known = utef_fields.shape_of(row, rows[0]['content']).fields if row['kind'] in kinds else ()
+                for field in ('item', 'items', 'causes', 'provider', 'module', 'written', 'tried', 'in_the_way'):
+                    if not known or field in known or field in utef_fields.STRUCTURAL:
+                        continue
+                    for value in (24, 'x', True, {}, [1], {'place': 1}):
+                        with self.subTest(name=name, kind=row['kind'], field=field, value=value):
+                            changed = [*rows[:number], {**row, field: value}, *rows[number + 1:]]
+                            self.assertEqual(utef.read(stream(*changed)).lines[number - 1][field], value)
 
     def test_root(self):
         for fields in (dict(body=4095), dict(at=1), dict(packing='lzma'), dict(alignment=1), dict(path='1'),
