@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import json
 import os
-import stat
 import sys
 import tempfile
 import time
@@ -235,12 +234,11 @@ class Extracting(unittest.TestCase):
         self.image = images.volume([nested(driver(ONE, b'MZ one'))], 0x10000)
 
     def program(self, body):
-        path = os.path.join(self.folder, 'UEFIExtract')
-        with open(path, 'w') as f:
-            f.write('#!%s\nimport sys\nsys.path[:0] = %r\nimport trees\n%s\n'
-                    % (sys.executable, [HERE, os.path.dirname(HERE)], body))
-        os.chmod(path, stat.S_IRWXU)
-        return path
+        script = os.path.join(self.folder, 'extract.py')
+        with open(script, 'w') as f:
+            f.write('import sys\nsys.path[:0] = %r\nsys.stdout.reconfigure(newline="\\n")\nimport trees\n%s\n'
+                    % ([HERE, os.path.dirname(HERE)], body))
+        return trees.program(self.folder, script)
 
     def left_over(self):
         return os.listdir(self.temporary)

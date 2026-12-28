@@ -91,6 +91,19 @@ def tree(image):
     return utef.write(start, found.lines, {'kind': 'end', 'exit': 'done', 'exit_code': 0}), bytes(found.data)
 
 
+def program(folder, script):
+    """A program in this folder with the name UEFIExtract, which runs a Python file. Windows can't start a script by its
+    first line"""
+    if os.name == 'nt':
+        path, text = os.path.join(folder, 'UEFIExtract.cmd'), '@"%s" "%s" %%*\n'
+    else:
+        path, text = os.path.join(folder, 'UEFIExtract'), '#!/bin/sh\nexec "%s" "%s" "$@"\n'
+    with open(path, 'w') as f:
+        f.write(text % (sys.executable, script))
+    os.chmod(path, 0o700)
+    return path
+
+
 def main(arguments):
     path, mode, option, data_path = arguments
     if (mode, option) != ('utef', '--data'):

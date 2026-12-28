@@ -26,6 +26,8 @@ from uefiemulate import utef, utef_lines
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
     HEADER = header.read()
+# Windows starts no script without these
+SYSTEM = {name: os.environ[name] for name in ('SYSTEMROOT', 'COMSPEC', 'PATHEXT') if name in os.environ}
 REGISTER = 'u32 low, high; __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0x1A0)); (void)high;'
 
 
@@ -210,10 +212,7 @@ class Command(unittest.TestCase):
 
     def extractor(self):
         """A program that works as UEFIExtract does, for the images of the tests"""
-        text = '#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, trees.__file__)
-        path = self.file('UEFIExtract', text.encode())
-        os.chmod(path, 0o700)
-        return path
+        return trees.program(self.folder, trees.__file__)
 
     def test_packed_module(self):
         image = self.packed_image()
@@ -230,6 +229,7 @@ class Command(unittest.TestCase):
         """In a variable, or in the path of programs. Without it the text says what to do"""
         path, program = self.file('image.bin', self.packed_image()), self.extractor()
         for variables in ({'UEFIEXTRACT': program, 'PATH': ''}, {'PATH': self.folder}):
+            variables.update(SYSTEM)
             with self.subTest(variables=variables), unittest.mock.patch.dict(os.environ, variables, clear=True):
                 self.assertEqual(self.run_it(ONE, '--image', path)[0], 0)
         with unittest.mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
@@ -243,7 +243,8 @@ class Command(unittest.TestCase):
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         os.chdir(self.folder)
-        with unittest.mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
+        variables = dict(SYSTEM, PATH=os.path.join(self.folder, 'nowhere'))
+        with unittest.mock.patch.dict(os.environ, variables, clear=True):
             code, _, errors = self.run_it(ONE, '--image', path, '--uefiextract', 'UEFIExtract')
         self.assertEqual((code, errors), (0, ''))
 
@@ -276,6 +277,7 @@ class Command(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
 
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'this system has no pipes with a name in a folder')
     def test_tree_from_a_pipe(self):
         """The stream can come through one, and its data can't"""
         content, data = trees.tree(self.packed_image())
@@ -886,6 +888,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertIn('is no time', errors)
         self.assertEqual(self.run_it(path, '--seconds', '86400')[0], 0)
 
+    @unittest.skipIf(os.name == 'nt', 'Windows sends Ctrl-C to all programs of a terminal, and so to the tests too')
     def test_interrupt(self):
         """Ctrl-C ends the program at once and quietly. A shell gives 130 for one that this signal ended"""
         root = os.path.dirname(os.path.dirname(os.path.abspath(command.__file__)))

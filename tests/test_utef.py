@@ -277,12 +277,15 @@ class Trees(Case):
         """It has to be a regular file with the size that the stream says, and is only opened if the stream names it"""
         with tempfile.TemporaryDirectory() as folder:
             path, pipe, longer = (os.path.join(folder, name) for name in ('data', 'pipe', 'longer'))
-            os.mkfifo(pipe)
+            pipes = [(pipe, 'no regular file')] if hasattr(os, 'mkfifo') else []
+            for name, _ in pipes:
+                os.mkfifo(name)
             for name, content in ((path, self.data), (longer, self.data + b'x')):
                 with open(name, 'wb') as f:
                     f.write(content)
             self.assertEqual(utef.read(self.content, path).data, self.data)
-            for wrong, text in ((pipe, 'no regular file'), (folder, 'no regular file'), (longer, 'another size'),
+            no_file = 'Permission denied' if os.name == 'nt' else 'no regular file'  # Windows doesn't open a folder
+            for wrong, text in (*pipes, (folder, no_file), (longer, 'another size'),
                                 (os.path.join(folder, 'missing'), 'No such file')):
                 with self.subTest(text=text):
                     self.assertIn(text, self.refused(self.content, wrong))
