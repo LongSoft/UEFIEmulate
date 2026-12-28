@@ -164,8 +164,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         return self._signal_all() or ending
 
     def _run(self, driver):
-        """Runs the entry of a driver"""
-        self.running, self.level = [driver], events.APPLICATION
+        """Runs the entry of a driver. The one before it can have ended in the middle of a notification"""
+        self.running, self.level, self.chain, self.shown = [driver], events.APPLICATION, 0, {}
         with self._checks_for(None):  # What the driver's code does is asked for by the code itself
             self._install_image(driver)
             ending = self.machine.call(driver.entry, driver.handle, self.system)

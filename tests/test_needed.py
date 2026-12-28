@@ -490,6 +490,31 @@ class Needed(drivers.Drivers):
         self.assertEqual(result.ending[:2], ('returned', 0))
         self.assertEqual((result.stand_ins, result.stand_ins_before), ([ONE], []))
 
+    def test_fault_in_a_chain_of_a_driver_before(self):
+        """The chain of the module begins with its own notifications, and not behind those that led to the fault"""
+        more = '''
+static Boot* services;
+static size count;
+static void on_signal(void* event, void* context)
+{
+    count++;
+    if (count < LAST) services->signal(event);
+    else if (IS_BAD) *(volatile u32*)0x10 = 1;
+}'''
+        body = '''
+    void* event = 0;
+    services = boot;
+    CHECK(boot->event(0x200, 8, on_signal, 0, &event) == 0 && boot->signal(event) == 0);
+    return count - LAST;'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                bad, good = (drivers.build(body, '#define LAST 600\n#define IS_BAD %d' % is_bad + more, bits)
+                             for is_bad in (1, 0))
+                image = images.volume([file(ONE, good), file(TWO, bad)], 0x40000)
+                _, result = self.run_one(good, image, first=[TWO])
+                self.assertEqual([one.ending.kind for one in result.drivers], ['fault'])
+                self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
+
     def test_writes_to_flash_by_a_driver_before(self):
         """They are not the module's"""
         write = '*(volatile u32*)0xFFFFFFF0 = 1; '
