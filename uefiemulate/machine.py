@@ -104,7 +104,7 @@ def _idle_loops(code, bits):
     for jump in BACKWARDS.finditer(code):
         at = jump.start()
         start = at + JUMP_SIZE + code[at + 1] - 256  # The distance is a negative byte
-        if IDLE[bits].fullmatch(code, start, at):
+        if start >= 0 and IDLE[bits].fullmatch(code, start, at):
             yield at
 
 

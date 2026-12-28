@@ -112,6 +112,19 @@ class Memory(drivers.Drivers):
         for result in self.results(self.COPIED % ('0xF3, 0x90, 0xEB, 0xFC', '((void (*)(void))it)(); return 0;')):
             self.assertEqual(result.ending.kind, 'loop')
 
+    def test_loop_of_several_blocks(self):
+        """Its jump back can be a block by itself, which doesn't make it a loop with nothing in it"""
+        # mov ecx, 1000; again: dec ecx; jz end; jmp again; end: ret
+        code = '0xB9, 0xE8, 3, 0, 0, 0xFF, 0xC9, 0x74, 2, 0xEB, 0xFA, 0xC3'
+        in_module = '''
+    __asm__ volatile("movl $1000, %%ecx\\n1: decl %%ecx\\njz 2f\\njmp 1b\\n2:" : : : "ecx", "cc");
+    return 0;'''
+        for body in (self.COPIED % (code, '((void (*)(void))it)(); return 0;'), in_module):
+            with self.subTest(body=body):
+                look = unittest.mock.patch.object(machine.Machine, '_look', side_effect=AssertionError('not endless'))
+                with look:
+                    self.check(body)
+
     def test_too_many_places_in_copied_code(self):
         """The limit for the code of a module holds for this code too"""
         body = self.COPIED % ('0x0F, 0x31, ' * 3 + '0xC3', '((void (*)(void))it)(); return 0;')
