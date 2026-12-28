@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-import unittest
+import time
 import unittest.mock
 import uuid
 
@@ -89,7 +89,7 @@ PORTS = ('static void out8(u16 p, u8 v) { __asm__ volatile("outb %0, %1" : : "a"
 
 
 class Needed(drivers.Drivers):
-    def image(self, bits, body, expression, *others, a_priori=()):
+    def image(self, bits, body, expression, *others, a_priori=(), size=0x40000):
         """The module, and an image with it as the first driver and others behind it: (GUID, body, expression). The
         drivers a_priori are in the list of those that run before all others"""
         module = drivers.build(body, bits=bits)
@@ -97,12 +97,12 @@ class Needed(drivers.Drivers):
                  for number, (guid, text, needs) in enumerate(others)]
         content = images.section(images.RAW_SECTION, b''.join(uuid.UUID(guid).bytes_le for guid in a_priori))
         files += [images.file(needed.A_PRIORI, images.FREEFORM, content)] if a_priori else []
-        return module, images.volume([file(SEVEN, module, expression)] + files, 0x40000)
+        return module, images.volume([file(SEVEN, module, expression)] + files, size)
 
-    def run_with(self, body, expression, *others, a_priori=(), **options):
+    def run_with(self, body, expression, *others, a_priori=(), size=0x40000, **options):
         for bits in self.BITS:
             with self.subTest(bits=bits):
-                module, image = self.image(bits, body, expression, *others, a_priori=a_priori)
+                module, image = self.image(bits, body, expression, *others, a_priori=a_priori, size=size)
                 yield self.run_one(module, image, **options)[1]
 
     def ran(self, result):
@@ -184,6 +184,61 @@ class Needed(drivers.Drivers):
         others = [(guid, LOCATE % 'ONE', None) for guid in (TWO, THREE, FOUR)]
         for result in self.run_with('return 0;', push(ONE), *others, most_candidates=2):
             self.assertEqual([one.ending.kind for one in result.drivers], ['returned', 'returned', 'limit'])
+
+    def test_candidate_past_the_limit_for_another_protocol(self):
+        """A driver that is one too many for the first protocol can still be the one that has the second"""
+        both = 'static const Guid* volatile one = &ONE; (void)one; ' + INSTALL % 'TWO'
+        for result in self.run_with('return 0;', push(ONE) + push(TWO) + AND, (THREE, LOCATE % 'ONE', None),
+                                    (FOUR, INSTALL % 'ONE', None), (FIVE, both, push(SIX)), most_candidates=2):
+            self.assertEqual((result.unmet, result.ending.kind), ([], 'returned'))
+            self.assertEqual(self.ran(result), [(THREE, ONE, 'returned'), (FOUR, ONE, 'returned'),
+                                                (FIVE, TWO, 'returned')])
+        others = [(guid, 'static const Guid* volatile two = &TWO; (void)two; ' + LOCATE % 'ONE', None)
+                  for guid in (THREE, FOUR, FIVE)]
+        for result in self.run_with('return 0;', push(ONE) + push(TWO) + AND, *others, most_candidates=2):
+            self.assertEqual([one.ending.kind for one in result.drivers], ['returned'] * 3)
+
+    def test_stand_in_that_only_a_candidate_needs(self):
+        """The module did not ask for it, though the core looks at the drivers for the module"""
+        for result in self.run_with('return 0;', push(TWO), (ONE, INSTALL % 'TWO', push(THREE)), stand_ins={THREE: 0}):
+            self.assertEqual((result.unmet, result.stand_ins, result.stand_ins_before), ([], [], [THREE]))
+
+    def test_own_expression_with_many_names(self):
+        """No driver runs for it, as that would take for ever, but the module does"""
+        names = ['%08X-0000-4000-8000-000000000000' % n for n in range(4000)]
+        expression = push(names[0]) + b''.join(push(name) + AND for name in names[1:])
+        started = time.monotonic()
+        for result in self.run_with('return 5;', expression, (TWO, INSTALL % 'ONE', None)):
+            self.assertEqual((result.ending[:2], result.drivers), (('returned', 5), []))
+            self.assertEqual(result.unmet, names[:1024])
+            self.assertIn('names more than 1024 protocols', result.unmet_because)
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_expression_with_many_steps(self):
+        """The time for one that is long goes up with its length and with its names"""
+        names = ['%08X-0000-4000-8000-000000000000' % n for n in range(200)]
+        expression = push(names[0]) + b''.join(push(name) + AND for name in names[1:]) + NOT * 400000
+        started = time.monotonic()
+        for result in self.run_with('return 5;', push(ONE), (TWO, INSTALL % 'ONE', expression), size=0x100000):
+            self.assertEqual((result.ending[:2], self.ran(result)), (('returned', 5), [(TWO, ONE, 'limit')]))
+            self.assertIn('has more than 65536 steps', result.drivers[0].ending.reason)
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_expression_that_can_not_be_met(self):
+        """No protocol is missing then, so the reason is said, for people and for programs"""
+        for expression, reason in ((FALSE, 'is false'), (push(ONE) + NOT, 'is false'), (AND, 'makes no sense'),
+                                   (b'\x33', 'unknown code')):
+            for result in self.run_with('return 0;', expression, stand_ins={ONE: 0}):
+                self.assertEqual((result.ending.kind, result.unmet), ('returned', []))
+                self.assertIn(reason, result.unmet_because)
+                text, = [line for line in report.as_text(result).splitlines() if line.startswith('Depends on: ')]
+                self.assertIn(reason, text)
+                stream = utef.read(report.as_stream(result, 0, {}, None, ()))
+                line, = [line for line in stream.lines if line['kind'] == 'message']
+                self.assertEqual((line['code'], line['level']), ('never-starts', 'warning'))
+                self.assertIn(reason, line['text'])
+        for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', None)):
+            self.assertEqual(result.unmet_because, '')
 
     def test_alone(self):
         for result in self.run_with('return 0;', push(ONE), (TWO, INSTALL % 'ONE', None), alone=True):

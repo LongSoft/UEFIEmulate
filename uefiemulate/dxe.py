@@ -36,9 +36,12 @@ MOST_NODES = 1000  # In a device path
 # drivers are those that ran before it
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
-                                          'made_up_before stand_ins_before notifications_before codes_left')
+                                          'made_up_before stand_ins_before notifications_before codes_left '
+                                          'unmet_because')
 # made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
 # notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
+# unmet_because says why the module would not start though no protocol is missing, or what is wrong with what it depends
+# on, or is ''
 
 
 @dataclasses.dataclass
@@ -105,7 +108,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self.handles, self.drivers, self.running, self.loaded = handles.Handles(), [], [], {}
         self.pools, self.map_key, self.count = {}, 0, 0
         self.found, self.calls, self.watched = [], collections.Counter(), {}
-        self.guids, self.unmet = {}, []
+        self.guids = {}
+        self.unmet, self.unmet_because = None, ''  # None: nothing is known
         self._checking = None  # Whether the module is the driver whose dependencies the core checks now, if one is
         self._asking = False  # Whether the stack is being read now to tell who called a service
         self._start_events()
@@ -126,7 +130,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found, dict(self.calls),
             self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others, self.stand_ins,
             dict(self.machine.made_up), self.machine.ignored_writes, module.bits, dict(self.machine.made_up_before),
-            self.stand_ins_before, self.endings_before, self.codes_left)))
+            self.stand_ins_before, self.endings_before, self.codes_left, self.unmet_because)))
 
     def _start_notes(self):
         super()._start_notes()
@@ -146,7 +150,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             self._run_file(file, '', self._phase_of(file))
         if not self.options.alone:
             self._meet(self.main.file, self.PHASE)
-        self.unmet = self._unmet(self.main.file) if self.main.file is not None else None  # None: nothing is known
+        if self.main.file is not None:
+            self.unmet, self.unmet_because = self._unmet(self.main.file)
         # A second try would need this time again
         self.machine.seconds = max(self.machine.seconds, min(time.monotonic() - started, self.options.seconds))
         ending = self._run(self.main)
@@ -157,31 +162,30 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _run(self, driver):
         """Runs the entry of a driver"""
         self.running, self.level = [driver], events.APPLICATION
-        checking, self._checking = self._checking, None  # What the driver's code does is asked for by the code itself
-        try:
+        with self._checks_for(None):  # What the driver's code does is asked for by the code itself
             self._install_image(driver)
             ending = self.machine.call(driver.entry, driver.handle, self.system)
             return self._call_due() or ending if ending.kind == 'returned' else ending
+
+    @contextlib.contextmanager
+    def _checks_for(self, is_main):
+        """No code runs while the core looks at dependencies, so the stack does not tell who asks"""
+        before, self._checking = self._checking, is_main
+        try:
+            yield
         finally:
-            self._checking = checking
+            self._checking = before
 
     def _meet(self, file, phase):
-        """The protocols that the dependencies of a driver ask for are the driver's own, if it is the module.
-        No code runs then, so the stack does not tell who asks"""
-        checking, self._checking = self._checking, file is self.main.file
-        try:
+        """The protocols that the dependencies of a driver ask for are the driver's own, if it is the module"""
+        with self._checks_for(file is self.main.file):
             super()._meet(file, phase)
-        finally:
-            self._checking = checking
 
     def _unmet(self, file):
         """What the module needs that is not there. The core checks this before any code runs, so the protocols that
         are asked for are the module's own"""
-        checking, self._checking = self._checking, True
-        try:
+        with self._checks_for(True):
             return super()._unmet(file)
-        finally:
-            self._checking = checking
 
     @contextlib.contextmanager
     def _each_call(self):

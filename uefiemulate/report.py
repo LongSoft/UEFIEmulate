@@ -9,6 +9,7 @@ RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
 WRONG_ARGUMENTS, WRONG_FILE = 'wrong-arguments', 'wrong-file'  # The words for WRONG
 MAIN = 1  # The number of the module that the user named
+UNKNOWN = 'unknown, as no tree of the image says what the module needs'
 LATER_BOOT_MODE = 0  # What the HOBs tell drivers that run after PEI
 
 
@@ -119,8 +120,9 @@ def _dxe_text(result):
                                         if driver.wanted_for else '', text_of(driver.ending, result.bits))
               for driver in result.drivers]
     if result.unmet is None:  # No tree says what the module needs, so nothing is known about it
-        lines += ['Depends on: unknown, as no tree of the image says what the module needs']
+        lines += ['Depends on: ' + UNKNOWN]
     lines += ['Depends on: protocol %s, which nobody installs' % guid for guid in result.unmet or []]
+    lines += ['Depends on: ' + result.unmet_because] if result.unmet_because else []
     lines += _codes_text(result.statuses, result.ports, result.codes_left)
     lines += ['Installed: protocol ' + guid for guid in result.installed]
     lines += ['Found: protocol %s of %s' % (guid, names.get(provider, provider) or 'the emulator')
@@ -199,6 +201,10 @@ def _dxe_lines(result, module):
         if numbers.get(owner):
             lines.append(_notification(cause, ending, result.bits, numbers[owner]))
     lines += _interfaces('unmet', result.unmet or [], module=MAIN)
+    if result.unmet is None:
+        lines.append(_message('dependencies-unknown', 'Depends on: ' + UNKNOWN, module=MAIN))
+    if result.unmet_because:
+        lines.append(_message('never-starts', 'Depends on: ' + result.unmet_because, 'warning', module=MAIN))
     lines += _interfaces('installed', result.installed, module=MAIN)
     for guid, provider in result.found:
         lines += _interfaces('found', [guid], module=MAIN, **_provided_by(numbers.get(provider)))

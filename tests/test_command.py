@@ -74,6 +74,10 @@ class Command(unittest.TestCase):
         self.assertEqual(stream.end['exit_code'], code)
         return code, [stream.start, *stream.lines, stream.end]
 
+    def messages(self, lines):
+        """The messages of a run, without the one that every run without a tree has"""
+        return [line for line in lines if line['kind'] == 'message' and line['code'] != 'dependencies-unknown']
+
     def test_utef(self):
         body = 'u32* hob; void* ppi; (*pei)->report(pei, 2, 0x4711, 0, 0, 0); post(0x42);' \
                '(*pei)->locate(pei, &TWO, 0, 0, &ppi);' \
@@ -108,7 +112,7 @@ class Command(unittest.TestCase):
                ' system->runtime->variable(name, &ONE, &attributes, &bytes, 0); return 0;'
         code, lines = self.stream(self.file('module.efi', drivers.build(body)), kind='dxe')
         self.assertEqual((code, [line for line in lines if line['kind'] == 'variable']), (0, []))
-        found = [line for line in lines if line['kind'] == 'message']
+        found = self.messages(lines)
         self.assertEqual([(line['code'], line['level'], line['module']) for line in found],
                          [('variable-without-name', 'info', 1)])
         self.assertIn(ONE, found[0]['text'])
@@ -118,7 +122,7 @@ class Command(unittest.TestCase):
         path = self.file('module.efi', self.module('u32 i; for (i = 0; i < 12000; i++) post(i & 0xFF); return 0;'))
         code, lines = self.stream(path)
         self.assertEqual((code, sum(line['kind'] == 'code' for line in lines)), (0, 10000))
-        found = [line for line in lines if line['kind'] == 'message']
+        found = self.messages(lines)
         self.assertEqual([(line['code'], line['level']) for line in found], [('codes-left-out', 'warning')])
         self.assertIn('2000 more', found[0]['text'])
 
@@ -131,7 +135,7 @@ class Command(unittest.TestCase):
             with self.subTest(bits=bits):
                 code, lines = self.stream(path, kind='dxe')
                 self.assertEqual((code, [line['what'] for line in lines if line['kind'] == 'call']), (0, ['entry']))
-                found = [line for line in lines if line['kind'] == 'message']
+                found = self.messages(lines)
                 self.assertEqual([(line['code'], line['level'], line['module']) for line in found],
                                  [('notification-without-guid', 'info', 1)])
                 self.assertIn('SignalEvent', found[0]['text'])
@@ -492,6 +496,8 @@ class Command(unittest.TestCase):
         for arguments in ([], ['--alone']):
             with self.subTest(arguments=arguments):
                 self.assertIn('Depends on: unknown', self.run_it(path, *arguments, kind='dxe')[1])
+                self.assertEqual([line['code'] for line in self.stream(path, *arguments, kind='dxe')[1]
+                                  if line['kind'] == 'message'], ['dependencies-unknown'])
 
     def test_variables(self):
         body = 'u8 data[4]; size bytes = 4; u32 marks = 0; static const u16 name[] = { 65, 58, 66, 0 };' \
