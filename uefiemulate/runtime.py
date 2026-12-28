@@ -4,7 +4,7 @@ import struct
 import uuid
 
 from uefiemulate.phase import (INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SECURITY_VIOLATION, SUCCESS, UNSUPPORTED,
-                               Service)
+                               KeptOnce, Service)
 
 # Attributes of a variable
 AT_BOOT, AT_RUNTIME, COUNTED, SIGNED, APPEND, NEWLY_SIGNED = 0x02, 0x04, 0x10, 0x20, 0x40, 0x80
@@ -26,7 +26,7 @@ class Runtime:
     """The part of a phase that has these services"""
     def _start_runtime(self):
         self.variables = {key: (attributes, bytes(data)) for key, (attributes, data) in self.options.variables.items()}
-        self.variable_uses = []  # The (GUID, name, what happened) of those that the module uses
+        self.variable_uses = KeptOnce()  # The (GUID, name, what happened) of those that the module uses
 
     def _text(self, address):
         """The text up to a 0, which gets lost if nothing ends it"""
@@ -39,7 +39,7 @@ class Runtime:
         return found.decode('utf-16-le', 'replace')
 
     def _note_variable(self, key, what):
-        if self._is_main() and (*key, what) not in self.variable_uses:
+        if self._is_main():
             self.variable_uses.append((*key, what))
 
     def _get_variable(self, name, guid, attributes, size, result):

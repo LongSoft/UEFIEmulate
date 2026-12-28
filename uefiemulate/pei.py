@@ -33,10 +33,11 @@ Notification = collections.namedtuple('Notification', 'guid descriptor function 
 # that ran, statuses counts each (type, value) of ReportStatusCode, ports the (port, value) of codes for a display.
 # services and made_up say how often each was used. stand_ins are the GUIDs of PPIs that the emulator made up, and
 # missing of those that the module didn't get. What the module left are the boot_mode, the GUIDs of its ppis, and its
-# hobs, each with its (type, content)
+# hobs, each with its (type, content). left_out has the number of the entries that a list is too long for, by the name
+# of its field
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services stand_ins missing made_up '
                                           'ignored_writes boot_mode ppis hobs bits made_up_before stand_ins_before '
-                                          'codes_left')
+                                          'codes_left left_out')
 
 
 @dataclasses.dataclass
@@ -61,7 +62,7 @@ class Pei(phase.Phase):
         self._make_machine(module.bits, seconds)
         self.boot_mode = self.options.boot_mode
         self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], [], set(), set()
-        self.endings, self.inside, self.starts_again = [], [], False
+        self.endings, self.inside, self.starts_again = phase.Kept(), [], False
         module = self._place(module, data)
         file = self.flash.file_around(data) or self._make_file(module, data)
         self._make_tables()
@@ -72,10 +73,11 @@ class Pei(phase.Phase):
         if ending.kind == 'returned':
             ending = self.entry_ending
         installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
-        return Result(ending, self.endings, self.statuses, self.codes, self.used, self.stand_ins, self.missing,
-                      dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode, installed,
-                      self.hobs.contents(), module.bits, dict(self.machine.made_up_before), self.stand_ins_before,
-                      self.codes_left)
+        left = phase.left_out(notifications=self.endings, statuses=self.statuses_left, missing=self.missing)
+        return Result(ending, list(self.endings), self.statuses, self.codes, self.used, self.stand_ins,
+                      list(self.missing), dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode,
+                      installed, self.hobs.contents(), module.bits, dict(self.machine.made_up_before),
+                      self.stand_ins_before, self.codes_left, left)
 
     def _start(self, module, data, file):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""
@@ -251,7 +253,7 @@ class Pei(phase.Phase):
         if not found and guid in self.options.stand_ins:
             found = [self._stand_in(guid)]
         if instance >= len(found):
-            if not found and guid not in self.missing:
+            if not found:
                 self.missing.append(guid)
             return self._error(NOT_FOUND)
         for pointer, value in ((descriptor, found[instance].descriptor), (interface, found[instance].address)):

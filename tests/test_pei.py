@@ -2,12 +2,12 @@
 import hashlib
 import os
 import time
-import unittest
+import unittest.mock
 
 import images
 import modules
 import test_machine
-from uefiemulate import loader, machine, pei, volumes
+from uefiemulate import loader, machine, pei, phase, volumes
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 FOUR_GB = 1 << 32
@@ -286,6 +286,13 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
             self.assertEqual(list(result.statuses), [(2, 0x4711)])
             self.assertEqual(result.ports, [(0x80, 0x42), (0x80, 0x43)])
             self.assertEqual(result.services, {'ReportStatusCode': 1})
+
+    def test_kept_status_codes_have_a_limit(self):
+        body = 'for (u32 i = 0; i < 500; i++) (*pei)->report(pei, 2, i, 0, 0, 0); return 0;'
+        with unittest.mock.patch.object(phase, 'MOST_KEPT', 100):
+            for result in self.results(body):
+                self.assertEqual((result.ending[:2], len(result.statuses)), (('returned', 0), 100))
+                self.assertEqual(result.left_out, {'statuses': 400})
 
     def test_failed_assertion(self):
         """Many modules show the same codes for ever then, with a long wait behind each"""

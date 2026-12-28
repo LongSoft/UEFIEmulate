@@ -3,8 +3,9 @@
 import collections
 import re
 
+from uefiemulate import phase
 from uefiemulate.machine import Ending
-from uefiemulate.phase import INVALID_PARAMETER, NOT_READY, SUCCESS, UNSUPPORTED
+from uefiemulate.phase import INVALID_PARAMETER, NOT_READY, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED
 
 # Bits of an event's kind, and two kinds that stand for a group
 TIMER, RUNTIME, RUNTIME_CONTEXT, ON_WAIT, ON_SIGNAL = 0x80000000, 0x40000000, 0x20000000, 0x100, 0x200
@@ -73,7 +74,7 @@ class Events:
         self.due = []  # The (event, cause, length) of each one that has to come, with the length of its chain so far
         self.chain = 0  # The length of the chain that the notification ends which runs now, or 0 while none runs
         self.told = 0  # How many notifications came in this run
-        self.endings_before = []  # The (cause, Ending, GUID) of each failed notification of a driver before the module
+        self.endings_before = phase.Kept()  # The (cause, Ending, GUID) of each failed one of a driver before the module
         self.too_many = False  # Whether a chain of the module had too many, and the run has to end with that
 
     # Notifications
@@ -156,12 +157,12 @@ class Events:
                 self.machine.seconds = seconds
 
     def _note_ending(self, event, cause, ending):
-        """The module's endings are all kept. A notification of a driver before the module that did not return without
+        """The module's endings are kept. A notification of a driver before the module that did not return without
         an error is kept with that driver's GUID: it is listed, and it does not count for the exit code"""
-        owner = event.owner
+        owner, is_failure = event.owner, ending.kind != 'returned' or bool(ending.value & self._error(0))
         if owner.is_main:
-            self.endings.append((cause, ending))
-        elif ending.kind != 'returned' or ending.value & self._error(0):
+            self.endings.append((cause, ending), is_failure)
+        elif is_failure:
             self.endings_before.append((cause, ending, owner.name))
             label = owner.file.title if owner.file else owner.name
             self.lines.append('a notification of %s, for %s, ended otherwise: %s' % (label, cause, ending.reason))
@@ -235,6 +236,8 @@ class Events:
                 notified == ON_WAIT | ON_SIGNAL) or notified and (
                 not function or not APPLICATION < level < HIGHEST):
             return self._error(INVALID_PARAMETER)
+        if len(self.events) >= phase.MOST_LIVING:
+            return self._error(OUT_OF_RESOURCES)
         address = self._new_handle()
         self.events[address] = Event(address, kind, level, function, context, guid, self._owner_of(function))
         self.machine.put(result, address)

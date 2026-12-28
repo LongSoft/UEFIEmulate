@@ -7,7 +7,7 @@ import contextlib
 import struct
 import uuid
 
-from uefiemulate import dxe, events, handles, needed, provided, runtime, statuses
+from uefiemulate import dxe, events, handles, needed, phase, provided, runtime, statuses
 from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, STACK, STACK_SIZE, STACK_TOP, NoMemory
 from uefiemulate.phase import (GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED,
                                Service)
@@ -59,9 +59,10 @@ MOST_ACCESSES = 1000
 Access = collections.namedtuple('Access', 'kind address size place times')
 # How the handler ended, what the buffer holds after the call, and the Accesses
 # made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
-# codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone
+# codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone, and
+# lists_left is what the Result calls left_out
 Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out codes statuses installed '
-                                    'missing codes_left notifications')
+                                    'missing codes_left notifications lists_left')
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -445,8 +446,9 @@ class Smm(dxe.Dxe):
         outside = [Access(*key, times) for key, times in self._seen.items()]
         made_up = dict(self._all_made_up() - made_before)
         return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
-                   self._left_out, self.codes, self.statuses, self.installed, self.missing, self.codes_left,
-                   self.endings)
+                   self._left_out, self.codes, self.statuses, list(self.installed), list(self.missing), self.codes_left,
+                   list(self.endings), phase.left_out(notifications=self.endings, statuses=self.statuses_left,
+                                                installed=self.installed, missing=self.missing))
 
     def _all_made_up(self):
         """The handler can be one of a driver before the module, so what is made up for those counts too"""

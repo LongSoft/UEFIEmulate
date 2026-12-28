@@ -2,7 +2,6 @@
 """Runs a DXE driver with the services that the DXE core would give it"""
 import collections
 import contextlib
-import copy
 import dataclasses
 import struct
 import time
@@ -37,11 +36,11 @@ MOST_NODES = 1000  # In a device path
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
                                           'made_up_before stand_ins_before notifications_before codes_left '
-                                          'unmet_because')
+                                          'unmet_because left_out')
 # made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
 # notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
 # unmet_because says why the module would not start though no protocol is missing, or what is wrong with what it depends
-# on, or is ''
+# on, or is ''. left_out has the number of the entries that a list is too long for, by the name of its field
 
 
 @dataclasses.dataclass
@@ -107,7 +106,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self._make_machine(module.bits, seconds)
         self.handles, self.drivers, self.running, self.loaded = handles.Handles(), [], [], {}
         self.pools, self.map_key, self.count = {}, 0, 0
-        self.found, self.calls, self.watched = [], collections.Counter(), {}
+        self.found, self.calls, self.watched = phase.KeptOnce(), collections.Counter(), {}
         self.guids = {}
         self.unmet, self.unmet_because = None, ''  # None: nothing is known
         self._checking = None  # Whether the module is the driver whose dependencies the core checks now, if one is
@@ -126,16 +125,18 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 ending = ending._replace(reason='%s, in the driver %s' % (ending.reason, other.file.title))
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
-        return Result(*map(copy.copy, (  # A call that comes later changes nothing in it
+        return Result(*map(phase.plain, (  # A call that comes later changes nothing in it
             ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found, dict(self.calls),
             self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others, self.stand_ins,
             dict(self.machine.made_up), self.machine.ignored_writes, module.bits, dict(self.machine.made_up_before),
-            self.stand_ins_before, self.endings_before, self.codes_left, self.unmet_because)))
+            self.stand_ins_before, self.endings_before, self.codes_left, self.unmet_because, phase.left_out(
+                notifications=self.endings, statuses=self.statuses_left, installed=self.installed, found=self.found,
+                missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before))))
 
     def _start_notes(self):
         super()._start_notes()
-        self.installed = []
-        self.endings = []  # The (cause, Ending) of each notification of the module that ran
+        self.installed = phase.Kept()
+        self.endings = phase.Kept()  # The (cause, Ending) of each notification of the module that ran
 
     def _file_of(self, data):
         """The file of the module. Another file can have the same bytes, so the one named by its GUID is preferred"""
@@ -342,7 +343,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             super()._note_use(name)
 
     def _note_missing(self, guid):
-        if self._is_main() and guid not in self.missing:
+        if self._is_main():
             self.missing.append(guid)
 
     def _note_found(self, interface):
@@ -351,8 +352,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         if owner and owner.is_main or not self._is_main():
             return
         entry = (interface.guid, owner.name if owner else '')
-        if entry not in self.found:
-            self.found.append(entry)
+        self.found.append(entry)
         if owner is None or not interface.address:
             return
         size = self.machine.registers.size
@@ -518,6 +518,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._error(INVALID_PARAMETER)
         if not wanted:
             return SUCCESS
+        if self.handles.count + len(wanted) > phase.MOST_LIVING:
+            return self._error(OUT_OF_RESOURCES)
         handle = handle or self._new_handle()
         owner = self._caller()
         for guid, address in wanted:

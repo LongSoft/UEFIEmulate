@@ -18,6 +18,7 @@ class Handles:
     def __init__(self):
         self._handles = {}  # {handle: {GUID: Interface}}. Each kind of order here is that of the installing
         self._guids = collections.defaultdict(list)
+        self.count = 0  # Of the interfaces
 
     def __contains__(self, handle):
         return handle in self._handles
@@ -41,11 +42,13 @@ class Handles:
         one = Interface(handle, guid, address, owner)
         self._handles.setdefault(handle, {})[guid] = one
         self._guids[guid].append(one)
+        self.count += 1
         return one
 
     def remove(self, interface):
         """The handle goes with its last protocol"""
         self._guids[interface.guid].remove(interface)
+        self.count -= 1
         del self._handles[interface.handle][interface.guid]
         if not self._handles[interface.handle]:
             del self._handles[interface.handle]

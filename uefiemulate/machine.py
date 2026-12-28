@@ -443,7 +443,8 @@ class Machine:
     def _get(self, values, number, name, size=8):
         self._changes += 1
         value = values.get(number)
-        self._touched[name] = not callable(value)
+        if self._is_suspect:  # Only then somebody asks
+            self._touched[name] = not callable(value)
         if value is None:
             self.make_up(name)
         elif callable(value):

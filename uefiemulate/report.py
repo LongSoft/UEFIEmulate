@@ -9,6 +9,10 @@ RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
 WRONG_ARGUMENTS, WRONG_FILE = 'wrong-arguments', 'wrong-file'  # The words for WRONG
 MAIN = 1  # The number of the module that the user named
+# What the lists of a result are, by the names of its fields
+LISTS = {'notifications': 'notifications', 'statuses': 'status codes', 'installed': 'installed protocols',
+         'found': 'protocols that were found', 'missing': 'protocols or PPIs that were not found',
+         'variables': 'uses of variables', 'notifications_before': 'failed notifications of drivers before'}
 UNKNOWN = 'unknown, as no tree of the image says what the module needs'
 LATER_BOOT_MODE = 0  # What the HOBs tell drivers that run after PEI
 
@@ -52,7 +56,12 @@ def smi_lines(called, which, bits, given):
     lines += ['Handler: ' + line for line in _notifications_text(called.notifications, bits) + _codes_text(
         called.statuses, called.codes, called.codes_left)]
     lines += ['Handler: Installed: protocol ' + guid for guid in called.installed]
-    return lines + ['Handler: Not found: protocol ' + guid for guid in called.missing]
+    lines += ['Handler: Not found: protocol ' + guid for guid in called.missing]
+    return lines + ['Handler: ' + line for line in _left_text(called.lists_left)]
+
+
+def _left_text(left):
+    return ['Not listed: %d more %s' % (number, LISTS[name]) for name, number in left.items()]
 
 
 def text_of(ending, bits):
@@ -69,6 +78,7 @@ def as_text(result):
     lines += _pei_text(result) if isinstance(result, pei.Result) else _dxe_text(result)
     lines += ['Made up: %s, used %d times' % one for one in result.made_up.items()]
     lines += ['Made up by a driver before: %s, used %d times' % one for one in result.made_up_before.items()]
+    lines += _left_text(result.left_out)
     if result.ignored_writes:
         lines += ['Ignored: %d writes to flash' % result.ignored_writes]
     return '\n'.join(lines)
@@ -260,6 +270,7 @@ def as_stream(result, exit_code, module, image, problems):
               if times > 1 else {'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value)}
               for (kind, value), times in result.statuses.items()]
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in result.ports]
+    lines += [_message('left-out', text, 'warning') for text in _left_text(result.left_out)]
     if result.codes_left:
         text = 'Port 80h: %d more codes are not listed' % result.codes_left
         lines.append(_message('codes-left-out', text, 'warning'))

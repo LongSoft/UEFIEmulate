@@ -839,7 +839,8 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""
         accesses = [smm.Access('read', 0x1000, 4, None, 1)]
-        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', accesses, {}, False, 0, [], {}, [], [], 0, [])
+        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', accesses, {}, False, 0, [], {}, [], [], 0, [],
+                         {})
         lines = report.smi_lines(called, ONE, 32, False)
         self.assertIn('Outside: read 4 bytes at 1000h, from unknown code', lines)
 

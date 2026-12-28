@@ -2,6 +2,7 @@
 """What all phases of a firmware share: the machine with its flash and registers, tables of services, and stand-ins"""
 import collections
 import contextlib
+import copy
 import dataclasses
 import uuid
 
@@ -17,6 +18,8 @@ POST_CODES = 0x80  # The port
 # while, in microseconds, and nothing else came between the last ones
 MOST_CODES, MANY_CODES, LONG_WAIT = 8, 24, 100000
 MOST_CODES_KEPT = 10000  # Codes that the module shows and that are listed. More are counted
+MOST_KEPT = 10000  # Entries in each other list of what a module does. More are counted too
+MOST_LIVING = 100000  # Events, and protocols on handles, that are there at one time
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
 MOST_LOGGED_CALLS = 100  # Calls of one stand-in function that are logged. The others are left out of the log
@@ -50,6 +53,46 @@ class Options:
         self.stand_ins = {canonical_guid(guid): answer for guid, answer in self.stand_ins.items()}
 
 
+class Kept(list):
+    """A list of what a module does, up to a limit. `left` is the number of the entries past it"""
+    def __init__(self):
+        super().__init__()
+        self.left = 0
+
+    def append(self, entry, is_failure=False):
+        """A failure still has a place when the list is full of what went well"""
+        if len(self) < MOST_KEPT * (2 if is_failure else 1):
+            super().append(entry)
+        else:
+            self.left += 1
+
+
+class KeptOnce(Kept):
+    """One that has each entry once"""
+    def __init__(self):
+        super().__init__()
+        self._known = set()
+
+    def append(self, entry, is_failure=False):
+        if entry in self._known:
+            return
+        left = self.left
+        super().append(entry, is_failure)
+        if self.left == left:
+            self._known.add(entry)
+
+
+def plain(value):
+    """A copy for a result, which nothing changes any more"""
+    return list(value) if isinstance(value, list) else copy.copy(value)
+
+
+def left_out(**kept):
+    """{name of a list: the number of the entries that it could not take}, for those that are full"""
+    left = {name: one if isinstance(one, int) else one.left for name, one in kept.items()}
+    return {name: number for name, number in left.items() if number}
+
+
 class Phase:
     INTERFACE = 'interface'  # What the phase calls that by which modules find each other
     REGISTERS = REGISTERS  # Where the registers begin
@@ -75,9 +118,10 @@ class Phase:
 
     def _show_lines(self):
         """Gives the log the lines that it did not get yet"""
-        lines = self.lines[:]
+        lines, left = self.lines[:], self.lines.left
         self.lines.clear()
-        for line in lines:
+        self.lines.left = 0
+        for line in lines + (['%d more lines are left out' % left] if left else []):
             self.log(line)
 
     def _try(self, data, seconds):
@@ -98,7 +142,7 @@ class Phase:
     def _make_machine(self, bits, seconds):
         """A new one, on which nothing happened yet"""
         self.close()
-        self.lines = []
+        self.lines = Kept()
         self.machine = Machine(bits, self.lines.append)
         self.machine.seconds = seconds
         self.machine.msrs.update(self.options.msrs)
@@ -112,7 +156,8 @@ class Phase:
 
     def _start_notes(self):
         """What the module does from here on. The run and each call after it have notes of their own"""
-        self.statuses, self.codes, self.missing = collections.Counter(), [], []
+        self.statuses, self.codes, self.missing = collections.Counter(), [], KeptOnce()
+        self.statuses_left = 0  # Those past the limit
         self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
         self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
 
@@ -234,7 +279,10 @@ class Phase:
 
     def _note_status(self, kind, value):
         """Counts a status code. Its first time is in the log, as a module can report one again and again"""
-        if not self.statuses[kind, value]:
+        if (kind, value) not in self.statuses:
+            if len(self.statuses) >= MOST_KEPT:
+                self.statuses_left += 1
+                return
             self.lines.append('status code %Xh of the type %Xh' % (value, kind))
         self.statuses[kind, value] += 1
 

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause
-import unittest
+import unittest.mock
 
 import drivers
+import test_smm
 from drivers import ONE, THREE, TWO
 from test_needed import PORTS
-from uefiemulate import events, report
+from uefiemulate import events, phase, report, smm, utef
 
 EVENTS = '''
 enum { TIMER = 0x80000000u, RUNTIME = 0x40000000, ON_WAIT = 0x100, ON_SIGNAL = 0x200, ON_EXIT_BOOT = 0x201 };
@@ -51,6 +52,70 @@ static void show(void* event, void* context)
             self.assertEqual(result.ending[:2], ('returned', 0))
         for result in self.results(body + 'for (;;) { boot->signal(one); show(0, 0); }', more):
             self.assertEqual(result.ending.kind, 'loop')
+
+    def test_kept_lists_have_a_limit(self):
+        """What a module does again and again is listed so often, and the number of the others is known"""
+        body = '''
+    void *one, *handle, *it;
+    boot->event(ON_SIGNAL, CALLBACK, note, 0, &one);
+    for (u32 i = 0; i < 500; i++) {
+        Guid guid = { i, 0, 0x4000, { 0x80 } }, other = { i, 1, 0x4000, { 0x80 } };
+        u16 name[2] = { (u16)(0x100 + i), 0 };
+        size bytes = 0;
+        handle = 0;
+        boot->signal(one);
+        boot->install(&handle, &guid, 0, 0);
+        boot->locate(&other, 0, &it);
+        system->runtime->variable(name, &ONE, 0, &bytes, 0);
+    }
+    return 0;'''
+        with unittest.mock.patch.object(phase, 'MOST_KEPT', 100):
+            for result in self.results(body, EVENTS):
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                kept = {name: getattr(result, name) for name in ('notifications', 'installed', 'missing', 'variables')}
+                self.assertEqual({name: len(content) for name, content in kept.items()}, dict.fromkeys(kept, 100))
+                self.assertEqual(result.left_out, dict.fromkeys(kept, 400))
+                self.assertIn('Not listed: 400 more notifications', report.as_text(result).splitlines())
+                lines = utef.read(report.as_stream(result, 0, {}, None, ())).lines
+                self.assertEqual([line['level'] for line in lines if line.get('code') == 'left-out'], ['warning'] * 4)
+        self.assertLessEqual(len(self.log), 102)
+        self.assertIn('more lines are left out', self.log[-1])
+
+    def test_failure_past_the_limit_counts(self):
+        """A notification that fails is no less wrong for coming late"""
+        for count, code in ((101, 2), (150, 0)):
+            for bits in self.BITS:
+                with self.subTest(count=count, bits=bits):
+                    module = test_smm.build('''
+    void* registration;
+    smm->notify(&ONE, on_told, &registration);
+    for (int i = 0; i < 150; i++) { void* handle = 0; smm->install(&handle, &ONE, 0, 0); }
+    return 0;''', '''
+static int count;
+static size on_told(const Guid* guid, void* interface, void* handle)
+{
+    (void)guid; (void)interface; (void)handle;
+    return ++count == %d ? ERROR(9) : 0;
+}''' % (count if code else 0), bits)
+                    runner = smm.Smm(b'', smm.Options(), lambda line: None)
+                    self.addCleanup(runner.close)
+                    with unittest.mock.patch.object(phase, 'MOST_KEPT', 100):
+                        result = runner.run(module)
+                    self.assertEqual((result.ending[:2], report.exit_code(result)), (('returned', 0), code))
+                    self.assertEqual(result.left_out['notifications'], 50 - bool(code))
+
+    def test_too_many_events(self):
+        """The memory of the emulator is not for the module to fill"""
+        with unittest.mock.patch.object(phase, 'MOST_LIVING', 100):
+            self.check('''
+    void *it = 0, *handle;
+    size status = 0;
+    int i;
+    for (i = 0; i < 200 && status == 0; i++) status = boot->event(0, 0, 0, 0, &it);
+    CHECK(status == ERROR(RESOURCES) && i > 50 && boot->close_event(it) == 0 && boot->event(0, 0, 0, 0, &it) == 0);
+    for (i = 0, status = 0; i < 200 && status == 0; i++) { handle = 0; status = boot->install(&handle, &ONE, 0, 0); }
+    CHECK(status == ERROR(RESOURCES) && i > 50);
+    return 0;''', EVENTS)
 
     def test_nested(self):
         """A notification can be interrupted by one of a higher level only"""
