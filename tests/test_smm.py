@@ -940,6 +940,29 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 smi = self.start(NUMBER_HANDLER, more, bits).smi(0x42, registers={'RBX': 0x1234})
                 self.assertEqual(smi.ending[:2], ('returned', 0x1234))
 
+    def test_io_register_of_the_save_state(self):
+        """PI, volume 4, EFI_MM_SAVE_STATE_IO_INFO: a software SMI came by a write of its number to port B2h. Others
+        came by no port, and a processor without one gives EFI_NOT_FOUND"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    static const Guid PROCESSOR = { 0xEB346B97, 0x975F, 0x4A9F, { 0x8B, 0x22, 0xF8, 0xE9, 0x2B, 0xB3, 0xD5, 0x69 } };
+    struct State { size (*read)(struct State*, size width, u32 which, size processor, void* value); } *state = 0;
+    struct { u64 data; u16 port; u32 width, kind; u64 more; } it = { 1, 1, 9, 9, 7 };
+    if (table->locate(&PROCESSOR, 0, (void**)&state))
+        return 1;
+    size status = state->read(state, 24, 512, 0, &it);
+    if (status)
+        return status;
+    return it.port == 0xB2 && it.data == 0x42 && it.width == 0 && it.kind == 2 && it.more == 7 ? 0x55 : 2;
+}'''
+        for bits in self.BITS:
+            for body, which, value in ((NUMBER_HANDLER, 0x42, 0x55), (GUID_HANDLER, ONE, 1 << bits - 1 | 14)):
+                with self.subTest(bits=bits, which=which):
+                    smi = self.start(body, more, bits).smi(which)
+                    self.assertEqual((smi.ending[:2], smi.made_up), (('returned', value), {'saved register IO': 1}))
+
     def test_software_smi_gets_its_context_as_the_buffer(self):
         """A handler of a software SMI gets an EFI_MM_SW_CONTEXT as CommBuffer: the index of the CPU, the command, and
         the size of the structure through CommBufferSize"""

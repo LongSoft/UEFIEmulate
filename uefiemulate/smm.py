@@ -44,7 +44,8 @@ REGISTER_NAMES = {4: 'GDTBASE', 5: 'IDTBASE', 6: 'LDTBASE', 7: 'GDTLIMIT', 8: 'I
                   **dict(enumerate(SEGMENT_NAMES, 20)), **{30 + i: 'R%d' % (8 + i) for i in range(8)},
                   **dict(enumerate('RAX RBX RCX RDX RSP RBP RSI RDI RIP'.split(), 38)), 51: 'RFLAGS', 52: 'CR0',
                   53: 'CR3', 54: 'CR4'}
-IS_64_BIT, PROCESSOR_ID = 513, 514  # Registers that no processor has
+IO, IS_64_BIT, PROCESSOR_ID = 512, 513, 514  # Registers that no processor has
+IO_INFO, OUTPUT = struct.Struct('<QH2x2I4x'), 2  # What IO gives: the data, the port, their width (0: 8 bits), the kind
 REGISTER_NUMBERS = {name: number for number, name in REGISTER_NAMES.items()}
 SMI_PORT = 0xB2  # Where a handler of a software SMI finds its number
 BUFFER = 'buffer'  # As the value of a register that the processor saved: the address of the buffer
@@ -95,6 +96,7 @@ class Smm(dxe.Dxe):
         self.is_inside, self.is_locked = False, False
         self.handlers, self.owners = {}, {}  # {handle: Handler}, and {handle: the Driver that registered it}
         self.saved = {}  # {number of a register that the processor saved: value}
+        self.number = None  # That of the software SMI whose handlers are called
         self._listening = None  # What stops the listening to a handler, while one is called
         self.intervals, self.next_port = 0, FREE_PORTS
         result = super()._run_all(data, seconds)
@@ -345,7 +347,19 @@ class Smm(dxe.Dxe):
         widths = {IS_64_BIT: (1,), PROCESSOR_ID: (8,)}.get(register, (2, 4, 8))
         return SUCCESS if width in widths else self._error(INVALID_PARAMETER)
 
+    def _read_io(self, width, buffer):
+        """The access to a port that made the SMI"""
+        if width != IO_INFO.size:
+            return self._error(INVALID_PARAMETER)
+        self.machine.make_up('saved register IO')
+        if self.number is None:
+            return self._error(NOT_FOUND)
+        self.machine.write(buffer, IO_INFO.pack(self.number & 0xFF, SMI_PORT, 0, OUTPUT))
+        return SUCCESS
+
     def _read_state(self, _this, width, register, processor, buffer):
+        if register == IO and buffer and processor < ONE_PROCESSOR:
+            return self._read_io(width, buffer)
         status = self._is_register(width, register, processor, buffer)
         if status == SUCCESS:
             if register == IS_64_BIT:
@@ -417,7 +431,7 @@ class Smm(dxe.Dxe):
                 raise ValueError('%r is no register' % name)
             saved[REGISTER_NUMBERS[name.upper()]] = data if value == BUFFER else value
         previous, port = self.saved, self.machine.ports.get(SMI_PORT)
-        self.saved = {**previous, **saved}
+        self.saved, self.number = {**previous, **saved}, which if is_number else None
         if is_number:
             self.machine.ports[SMI_PORT] = which
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
@@ -437,7 +451,7 @@ class Smm(dxe.Dxe):
         finally:
             self._listening()
             self._listening = None
-            self.saved = previous
+            self.saved, self.number = previous, None
             if is_number:
                 if port is None:
                     self.machine.ports.pop(SMI_PORT, None)
