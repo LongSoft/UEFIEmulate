@@ -19,6 +19,7 @@ POST_CODES = 0x80  # The port
 MOST_CODES, MANY_CODES, LONG_WAIT = 8, 24, 100000
 MOST_CODES_KEPT = 10000  # Codes that the module shows and that are listed. More are counted
 MOST_KEPT = 10000  # Entries in each other list of what a module does. More are counted too
+MOST_KNOWN = 100000  # Entries that such a list remembers, so that each one counts once
 MOST_LIVING = 100000  # Events, and protocols on handles, that are there at one time
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
@@ -83,9 +84,8 @@ class KeptOnce(Kept):
     def append(self, entry, is_failure=False):
         if entry in self._known:
             return
-        left = self.left
         super().append(entry, is_failure)
-        if self.left == left:
+        if len(self._known) < MOST_KNOWN:
             self._known.add(entry)
 
 
@@ -163,8 +163,8 @@ class Phase:
 
     def _start_notes(self):
         """What the module does from here on. The run and each call after it have notes of their own"""
-        self.statuses, self.codes, self.missing = collections.Counter(), [], KeptOnce()
-        self.statuses_left = 0  # Those past the limit
+        self.statuses, self.codes, self.missing = KeptOnce(), [], KeptOnce()
+        self.status_times = collections.Counter()  # {one of the statuses: how often it came}
         self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
         self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
 
@@ -296,12 +296,13 @@ class Phase:
 
     def _note_status(self, kind, value):
         """Counts a status code. Its first time is in the log, as a module can report one again and again"""
-        if (kind, value) not in self.statuses:
-            if len(self.statuses) >= MOST_KEPT:
-                self.statuses_left += 1
+        if (kind, value) not in self.status_times:
+            listed = len(self.statuses)
+            self.statuses.append((kind, value))
+            if len(self.statuses) == listed:
                 return
             self.lines.append('status code %Xh of the type %Xh' % (value, kind))
-        self.statuses[kind, value] += 1
+        self.status_times[kind, value] += 1
 
     def _copy(self, target, source, size):
         self.machine.write(target, self.machine.read(source, size))

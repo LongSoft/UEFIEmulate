@@ -132,9 +132,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
             dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before, self.codes_left,
             self.unmet_because, phase.left_out(
-                notifications=self.endings, statuses=self.statuses_left, installed=self.installed, found=self.found,
+                notifications=self.endings, statuses=self.statuses, installed=self.installed, found=self.found,
                 missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before),
-            dict(self.statuses))))
+            dict(self.status_times))))
 
     def _with_driver(self, ending):
         """An ending that a driver before the module brought about names it, also if that was in a service it called"""

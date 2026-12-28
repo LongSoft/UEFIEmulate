@@ -5,7 +5,7 @@ import unittest.mock
 import drivers
 import images
 from drivers import ONE, THREE, TWO
-from uefiemulate import dxe, loader, machine, pei
+from uefiemulate import dxe, loader, machine, pei, phase
 
 
 class Memory(drivers.Drivers):
@@ -157,6 +157,26 @@ class Memory(drivers.Drivers):
         for result in self.results('*(volatile u32*)0x10020 = 0; return 0;'):
             self.assertEqual((result.ending.kind, result.ignored_writes), ('fault', 0))
             self.assertIn('write to 10020h, where the emulator has its functions', result.ending.reason)
+
+    def test_entries_past_the_limit_count_once(self):
+        """"Not listed" says how many different ones there are, however often the module asked for each"""
+        body = '''
+    static const Guid CODES = { 0xD2B2B828, 0x0826, 0x48A7, { 0xB3, 0xDF, 0x98, 0x3C, 0, 0x60, 0x24, 0xF0 } };
+    struct { size (*report)(u32, u32, u32, const Guid*, void*); } *it = 0;
+    Guid one = ONE;
+    void* none;
+    CHECK(boot->locate(&CODES, 0, (void**)&it) == 0);
+    for (int turn = 0; turn < 5; turn++)
+        for (one.a = 1; one.a <= 23; one.a++) {
+            CHECK(boot->locate(&one, 0, &none) != 0);
+            CHECK(it->report(1, one.a, 0, 0, 0) == 0);
+        }
+    return 0;'''
+        with unittest.mock.patch.object(phase, 'MOST_KEPT', 20):
+            for result in self.check(body):
+                self.assertEqual(result.left_out, {'missing': 3, 'statuses': 3})
+                self.assertEqual((len(result.missing), len(result.statuses)), (20, 20))
+                self.assertEqual(set(result.status_times.values()), {5})
 
     def test_pool(self):
         """There is always enough if everything is given back"""

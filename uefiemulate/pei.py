@@ -75,11 +75,11 @@ class Pei(phase.Phase):
         if ending.kind == 'returned':
             ending = self.entry_ending
         installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
-        left = phase.left_out(notifications=self.endings, statuses=self.statuses_left, missing=self.missing)
+        left = phase.left_out(notifications=self.endings, statuses=self.statuses, missing=self.missing)
         return Result(ending, list(self.endings), list(self.statuses), self.codes, self.used, self.stand_ins,
                       list(self.missing), dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode,
                       installed, self.hobs.contents(), module.bits, dict(self.machine.made_up_before),
-                      self.stand_ins_before, self.codes_left, left, dict(self.statuses))
+                      self.stand_ins_before, self.codes_left, left, dict(self.status_times))
 
     def _start(self, module, data, file):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""

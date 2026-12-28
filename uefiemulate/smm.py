@@ -479,9 +479,9 @@ class Smm(dxe.Dxe):
         return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
                    self._left_out, self.codes, list(self.statuses), list(self.installed), list(self.missing),
                    self.codes_left, list(self.endings), phase.left_out(
-                       notifications=self.endings, statuses=self.statuses_left, installed=self.installed,
+                       notifications=self.endings, statuses=self.statuses, installed=self.installed,
                        missing=self.missing),
-                   self._last_owner, self._span, dict(self.statuses))
+                   self._last_owner, self._span, dict(self.status_times))
 
     def _all_made_up(self):
         """The handler can be one of a driver before the module, so what is made up for those counts too"""
