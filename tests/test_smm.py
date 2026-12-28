@@ -628,6 +628,16 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual([(one.kind, one.address) for one in smi.outside],
                                  [('run', one.function) for one in result.handlers])
 
+    def test_what_the_emulator_writes_for_itself(self):
+        """A list of handles is in memory outside, and it isn't the handler that writes it"""
+        for bits, smi in self.calls('''
+    size count = 0;
+    void** found = 0;
+    return all->boot->handle_buffer(0, 0, 0, &count, &found) || !count || !found;''', b''):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual([one for one in smi.outside if one.kind == 'write'], [])
+
     def test_ports_are_no_memory(self):
         """The number of a port is no address"""
         for bits, smi in self.calls('u8 value; return table->ports.read(&table->ports, 0, 0xB2, 1, &value);', b''):
@@ -1086,6 +1096,55 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual((first.ending[:2], second.ending.kind), (('returned', 0), 'limit'))
                 self.assertIn('one notification after another', second.ending.reason)
                 self.assertEqual((third.ending, report.smi_code(second, bits)), (first.ending, 2))
+
+    def test_notifications_of_a_faulted_call(self):
+        """Neither the length of its chain nor what was due in it is there in the next call"""
+        more = '''
+static Smm* table;
+static System* all;
+static void* event;
+static size count, wanted;
+static void on_signal(void* event, void* context)
+{
+    (void)context;
+    if (++count < wanted) all->boot->signal(event);
+    else if (wanted == 900) __asm__ volatile("ud2");
+}
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    (void)handle; (void)context; (void)bytes;
+    count = 0;
+    wanted = *(u8*)buffer == 1 ? 900 : 200;
+    if (*(u8*)buffer == 2) {
+        all->boot->raise_tpl(16);
+        all->boot->signal(event);
+        __asm__ volatile("ud2");
+    }
+    if (*(u8*)buffer == 3) all->boot->restore_tpl(all->boot->raise_tpl(16));
+    else all->boot->signal(event);
+    return count;
+}'''
+        body = 'all = system; CHECK(boot->event(0x200, 8, on_signal, 0, &event) == 0);' + GUID_HANDLER
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(body, more, bits)
+                endings = [runner.smi(ONE, content).ending for content in (b'\0', b'\1', b'\0', b'\2', b'\3', b'\0')]
+                self.assertEqual([one.value if one.kind == 'returned' else one.kind for one in endings],
+                                 [200, 'fault', 200, 'fault', 0, 200])
+
+    def test_buffer_of_an_earlier_call(self):
+        """What lies behind the buffer is not what an earlier call had there"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    (void)handle; (void)context; (void)bytes;
+    return ((u8*)buffer)[100];
+}''', bits)
+                self.assertEqual([runner.smi(ONE, content).ending.value for content in (b'\0', b'A' * 2000, b'\0')],
+                                 [0, 0x41, 0])
 
     def test_flags_after_a_faulted_call(self):
         """A call has the same result before and after one that faulted with the flag for strings set"""

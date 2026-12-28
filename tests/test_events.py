@@ -53,6 +53,26 @@ static void show(void* event, void* context)
         for result in self.results(body + 'for (;;) { boot->signal(one); show(0, 0); }', more):
             self.assertEqual(result.ending.kind, 'loop')
 
+    def test_codes_before_a_notification(self):
+        """Those of the entry make no loop with those of a notification that comes behind it"""
+        more = EVENTS + PORTS + '''
+static void show(void* event, void* context)
+{
+    (void)event; (void)context;
+    for (int i = 0; i < 15; i++) {
+        the_system->boot->stall(500000);
+        out8(0x80, 0x11);
+    }
+}'''
+        for result in self.results('''
+    void* event;
+    the_system = system;
+    CHECK(boot->event_ex(ON_SIGNAL, CALLBACK, show, 0, &END_OF_DXE, &event) == 0);
+    show(0, 0);
+    return 0;''', more, events=('end-of-dxe',)):
+            self.assertEqual([one.kind for one in (result.ending, *(ending for _, ending in result.notifications))],
+                             ['returned', 'returned'])
+
     def test_kept_lists_have_a_limit(self):
         """What a module does again and again is listed so often, and the number of the others is known"""
         body = '''

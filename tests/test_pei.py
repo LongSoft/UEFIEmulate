@@ -377,6 +377,22 @@ static void show(u8 code) { post(code); for (u64 start = ticks(); ticks() - star
             for result in self.results(body, more):
                 self.assertEqual(result.ending[:2], ('returned', 7))
 
+    def test_codes_before_a_notification(self):
+        """Those of the entry make no loop with those of a notification that comes in it"""
+        more = '''
+static u64 ticks(void) { u32 a, d; __asm__ volatile("rdtsc" : "=a"(a), "=d"(d)); return (u64)d << 32 | a; }
+static void show(void) { post(0x55); for (u64 start = ticks(); ticks() - start < 1000000000;) {} }
+static size on(Pei pei, Descriptor* one, void* ppi)
+{
+    (void)pei; (void)one; (void)ppi;
+    for (int i = 0; i < 15; i++) show();
+    return 0;
+}
+static const Descriptor calls[] = { { CALLBACK | LAST, &ONE, (void*)on } }, ppi[] = { { PPI | LAST, &ONE, 0 } };'''
+        body = 'for (int i = 0; i < 15; i++) show(); (*pei)->notify(pei, calls); return (*pei)->install(pei, ppi);'
+        for result in self.results(body, more):
+            self.assertEqual((result.ending[:2], len(result.notifications)), (('returned', 0), 1))
+
     def test_port_of_the_codes(self):
         """What the module reads there is up to the user, as with any port"""
         read = 'u8 value; __asm__ volatile("inb $0x80, %0" : "=a"(value));'
