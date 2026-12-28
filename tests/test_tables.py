@@ -538,6 +538,22 @@ static __attribute__((noinline)) void leave(System* system, void* self) { system
     CHECK(volume->section(volume, &ONE, 0x19, 0, (void**)&data, &bytes, &status) == 4 && bytes == 4 && small[1] == 'i');
     return 0;''')
 
+    def test_read_any_section(self):
+        """PI, volume 3: EFI_SECTION_ALL, which is 0, stands for a section of any type"""
+        self.run_in_image('''
+    Image* image = 0;
+    Volume* volume = 0;
+    u8 *data = 0;
+    size bytes = 0;
+    u32 status = 1;
+    CHECK(boot->get(self, &IMAGE, (void**)&image) == 0 && boot->get(image->device, &VOLUME, (void**)&volume) == 0);
+    CHECK(volume->section(volume, (Guid*)(image->path + 4), 0, 0, (void**)&data, &bytes, &status) == 0);
+    CHECK(data[0] == 'M' && data[1] == 'Z');
+    data = 0;
+    CHECK(volume->section(volume, (Guid*)(image->path + 4), 0, 1, (void**)&data, &bytes, &status) == 0);
+    CHECK(bytes == 4 && data[0] == 'm');
+    return 0;''')
+
     def test_blocks(self):
         """Each volume can be read by its blocks and in memory, where a packed one gets a place of its own"""
         self.run_in_image('''

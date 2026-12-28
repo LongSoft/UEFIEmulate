@@ -11,6 +11,7 @@ from uefiemulate import utef
 from uefiemulate.volumes import FILE_HEADER
 
 DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12)
+ALL_SECTIONS = 0  # Stands for sections of any kind
 PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
 DEPEXES = {PEIM: PEI_DEPEX, DXE_DRIVER: DXE_DEPEX, SMM_DRIVER: SMM_DEPEX, COMBINED_SMM_DRIVER: SMM_DEPEX}
 SECONDS = 600  # A large image takes a few
@@ -69,8 +70,8 @@ class File:
             yield from self._all(one.sections)
 
     def bodies(self, kind):
-        """What the sections of a kind have, also those in packed ones"""
-        return [one.body for one in self._all(self.sections) if one.kind == kind]
+        """What the sections of a kind have, or all sections, also those in packed ones"""
+        return [one.body for one in self._all(self.sections) if kind in (one.kind, ALL_SECTIONS)]
 
     @property
     def module(self):
