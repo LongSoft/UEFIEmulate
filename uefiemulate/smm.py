@@ -224,8 +224,8 @@ class Smm(dxe.Dxe):
         for one in list(self.registrations.values()):
             if one.guid == interface.guid:
                 one.new.append(interface)
-                self.due.append((Notice(one.event, self._guid_place(interface.guid), interface.address,
-                                        interface.handle), cause))
+                self._ask_for(Notice(one.event, self._guid_place(interface.guid), interface.address,
+                                     interface.handle), cause)
 
     def _listen(self, guid, function, result):
         """Without a function it takes back what `result` points to"""

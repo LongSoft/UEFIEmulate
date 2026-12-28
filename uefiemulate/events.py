@@ -11,7 +11,9 @@ TIMER, RUNTIME, RUNTIME_CONTEXT, ON_WAIT, ON_SIGNAL = 0x80000000, 0x40000000, 0x
 ON_EXIT_BOOT, ON_ADDRESS_CHANGE = 0x201, 0x60000202
 APPLICATION, HIGHEST = 4, 31  # Levels. A notification has one between them
 CANCEL, PERIODIC, RELATIVE = 0, 1, 2  # What a timer does
-MOST_NOTIFICATIONS = 1000  # In a run. Nobody has so many, unless each one signals the next
+MOST_NOTIFICATIONS = 1000  # In a chain, where each one lets the next one come. Nobody has so many, unless it is endless
+MOST_LOOKS = 1000  # Of one wait at its list, while each look runs a notification
+ENDLESS = 'it asks for one notification after another'
 _NEXT = object()  # What a look at one event of a wait gives when the wait goes on
 
 END_OF_DXE = '02CE967A-DD7E-4FFC-9EE7-810CF0470880'
@@ -51,6 +53,13 @@ class Event:
         self.arguments, self.running_level, self.has_status = (address, context), level, False
 
 
+class _Wait:
+    """A wait for the events of a list, with how often it looked at all of them, and how many notifications had come in
+    the run when the last look began"""
+    def __init__(self, count, addresses, result):
+        self.count, self.addresses, self.result, self.looks, self.told = count, addresses, result, 0, 0
+
+
 class Registration:
     """`new` are the interfaces that came since, and that nobody asked for yet"""
     def __init__(self, guid, event):
@@ -61,47 +70,52 @@ class Events:
     """The part of a phase that has the services for events. The phase has the `machine` and its `handles`"""
     def _start_events(self):
         self.level, self.events, self.registrations = APPLICATION, {}, {}
-        self.due = []  # The (event, cause) of each notification that has to come
+        self.due = []  # The (event, cause, length) of each one that has to come, with the length of its chain so far
+        self.chain = 0  # The length of the chain that the notification ends which runs now, or 0 while none runs
+        self.told = 0  # How many notifications came in this run
         self.endings = []  # The (cause, Ending) of each one of the module's that ran
         self.endings_before = []  # The (cause, Ending, GUID) of each failed notification of a driver before the module
-        self.told = 0  # How many notifications came one after another in the chain that runs now
-        self.too_many = False  # Whether a chain had more than MOST_NOTIFICATIONS, and the run has to end with that
+        self.too_many = False  # Whether a chain of the module had too many, and the run has to end with that
 
     # Notifications
 
     def _next_due(self):
-        """The one of the highest level that may come now, and the first of these. Notifications that come while others
-        wait are one chain, cut after MOST_NOTIFICATIONS of them; the chain is over when nothing waits"""
-        best = max(self.due, key=lambda one: one[0].level, default=None)
-        if best is None:
-            self.told = 0  # The next notification starts a chain of its own
-            return None
-        if best[0].level <= self.level:
-            return None
-        self.told += 1
-        if self.told > MOST_NOTIFICATIONS:
-            self.too_many = True
-            self.due.clear()  # `_call_due` ends the run with this
-            return None
-        self.due.remove(best)
-        event, cause = best
-        event.was_told = True
-        if event.kind & ON_SIGNAL:
-            event.is_signaled = False
-        return event, cause
+        """The one of the highest level that may come now, and the first of these. A chain that is too long ends the
+        run if it is the module's, and is dropped if it is that of a driver before the module"""
+        while True:
+            best = max(self.due, key=lambda one: one[0].level, default=None)
+            if best is None or best[0].level <= self.level:
+                return None
+            event, cause, length = best
+            if length > MOST_NOTIFICATIONS and event.owner.is_main:
+                self.too_many = True
+                self.due.clear()  # `_call_due` ends the run with this
+                return None
+            self.due.remove(best)
+            if event.kind & ON_SIGNAL:
+                event.is_signaled = False
+            if length <= MOST_NOTIFICATIONS:
+                event.was_told = True
+                self.told += 1
+                return best
+            self._note_ending(event, cause, Ending('limit', 0, event.function, ENDLESS))
+
+    def _ask_for(self, event, cause):
+        self.due.append((event, cause, self.chain + 1))
 
     def _run_due(self, then=lambda: SUCCESS):
         """For a service to return: what is due runs first, and then() gives the status"""
         due = self._next_due()
         if due is None:
             return then()
-        event, cause = due
-        before, self.level, depth = self.level, event.running_level, len(self.running)
+        event, cause, length = due
+        before, self.level, self.chain = (self.level, self.chain), event.running_level, length
+        depth = len(self.running)
         self.running.append(event.owner)
 
         def after(value):
             del self.running[depth:]
-            self.level = before
+            self.level, self.chain = before
             self._note_ending(event, cause, Ending('returned', value if event.has_status else 0, event.function, ''))
             return self._run_due(then)
         return self.machine.invoke(event.function, event.arguments, after)
@@ -109,17 +123,15 @@ class Events:
     def _call_due(self):
         """Runs what is due while no code of a driver runs. Returns the Ending of one of the module's that didn't
         return, or None"""
-        self.level = APPLICATION
+        self.level, self.chain = APPLICATION, 0
         while True:
             due = self._next_due()
             if due is None:
-                if self.too_many:
-                    return Ending('limit', 0, 0, 'it asks for one notification after another')
-                return None
-            event, cause = due
+                return Ending('limit', 0, 0, ENDLESS) if self.too_many else None
+            event, cause, self.chain = due
             self.level = event.running_level
             ending = self._call_notification(event)
-            self.level = APPLICATION
+            self.level, self.chain = APPLICATION, 0
             if ending.kind == 'returned' and not event.has_status:
                 ending = ending._replace(value=0)
             self._note_ending(event, cause, ending)
@@ -154,7 +166,7 @@ class Events:
             return
         event.is_signaled = True
         if event.kind & ON_SIGNAL:
-            self.due.append((event, cause))
+            self._ask_for(event, cause)
 
     def _signal_group(self, guid, cause):
         for event in list(self.events.values()):
@@ -261,7 +273,7 @@ class Events:
     def _ask(self, event, cause, then):
         """Runs the notification of an event that finds out whether it is signaled"""
         if not any(one[0] is event for one in self.due):
-            self.due.append((event, cause))
+            self._ask_for(event, cause)
         return self._run_due(then)
 
     def _check(self, address):
@@ -280,26 +292,33 @@ class Events:
             return self._error(INVALID_PARAMETER)
         if self.level != APPLICATION:
             return self._error(UNSUPPORTED)
-        return self._wait_from(0, count, addresses, result)
+        return self._wait_from(_Wait(count, addresses, result), 0)
 
-    def _wait_from(self, first, count, addresses, result):
-        """Looks at the events of a list from the one with this number on. A notification that comes later can signal
-        an event and let the wait go on from the next one. Once the run is past its limit, nothing more is asked"""
-        for number in range(first, count):
-            if self.too_many:
-                return self._error(UNSUPPORTED)  # The run ends with the limit, which `_call_due` gives
-            self.machine.check_time()
-            event = self.events.get(self.machine.number(addresses + number * self.machine.registers.size))
-            if event is None or event.kind & ON_SIGNAL:
-                self.machine.put(result, number)
-                return self._error(INVALID_PARAMETER)
-            if event.is_signaled or event.timer != CANCEL or event.kind & ON_WAIT:
-                status = self._look_at(event, number, count, addresses, result)
-                if status is not _NEXT:
-                    return status
+    def _wait_from(self, wait, first):
+        """Looks at the events of a list from the one with this number on, and again from the start for as long as
+        notifications come, as each one can signal an event of the list. A notification that has to run first lets the
+        wait go on from the next event. Once the run is past its limit, nothing more is asked"""
+        while wait.looks < MOST_LOOKS:
+            told = self.told if first == 0 else wait.told
+            wait.told = told
+            for number in range(first, wait.count):
+                if self.too_many:
+                    return self._error(UNSUPPORTED)  # The run ends with the limit, which `_call_due` gives
+                self.machine.check_time()
+                event = self.events.get(self.machine.number(wait.addresses + number * self.machine.registers.size))
+                if event is None or event.kind & ON_SIGNAL:
+                    self.machine.put(wait.result, number)
+                    return self._error(INVALID_PARAMETER)
+                if event.is_signaled or event.timer != CANCEL or event.kind & ON_WAIT:
+                    status = self._look_at(event, number, wait)
+                    if status is not _NEXT:
+                        return status
+            wait.looks, first = wait.looks + 1, 0
+            if self.told == told:
+                break
         return self.machine.stop('waits', 0, 'it waits for an event that never comes')
 
-    def _look_at(self, event, number, count, addresses, result):
+    def _look_at(self, event, number, wait):
         """Whether an event of the list is signaled, asking its notification first if it has one. When the answer is
         there at once and the event is not signaled, _NEXT says that the wait goes on with the next one. That is a loop
         here and not a call, so a list does not nest the calls as deep as it is long. Otherwise this gives the status
@@ -308,11 +327,11 @@ class Events:
 
         def answer():
             if self._take_signal(event):
-                self.machine.put(result, number)
+                self.machine.put(wait.result, number)
                 return SUCCESS
             if at_once[0]:
                 return _NEXT
-            return self._wait_from(number + 1, count, addresses, result)
+            return self._wait_from(wait, number + 1)
         if event.is_signaled or event.timer != CANCEL or not event.kind & ON_WAIT:
             status = answer()
         else:

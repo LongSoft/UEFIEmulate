@@ -123,6 +123,48 @@ static void work(void* event, void* context)
     for (int i = 0; i < 1500; i++) CHECK(boot->signal(one) == 0);
     return 0;''', EVENTS)
 
+    def test_signals_at_a_raised_level_are_no_chain(self):
+        """A notification that waits for the level to fall does not make one chain of all that come in the meantime"""
+        self.check('''
+    void *low, *high;
+    CHECK(boot->event(ON_SIGNAL, CALLBACK, note, (void*)1, &low) == 0);
+    CHECK(boot->event(ON_SIGNAL, NOTIFY, note, (void*)2, &high) == 0);
+    CHECK(boot->raise_tpl(CALLBACK) == APPLICATION && boot->signal(low) == 0);
+    for (int i = 0; i < 1500; i++) CHECK(boot->signal(high) == 0);
+    CHECK(count == 1500);
+    boot->restore_tpl(APPLICATION);
+    CHECK(count == 1501);
+    return 0;''', EVENTS)
+
+    def test_wait_looks_again(self):
+        """An event can be signaled at a later look at the list, by its own notification or by that of another one"""
+        more = EVENTS + '''
+static void *own, *plain;
+static void second(void* event, void* context) { (void)context; if (++count == 2) the_system->boot->signal(event); }
+static void wake(void* event, void* context) { (void)event; (void)context; the_system->boot->signal(plain); }'''
+        self.check('''
+    void *other, *list[2];
+    size index = 9;
+    the_system = system;
+    CHECK(boot->event(ON_WAIT, CALLBACK, second, 0, &own) == 0 && boot->event(0, 0, 0, 0, &plain) == 0);
+    CHECK(boot->event(ON_WAIT, CALLBACK, wake, 0, &other) == 0);
+    list[0] = plain;
+    list[1] = own;
+    CHECK(boot->wait(2, list, &index) == 0 && index == 1 && count == 2);
+    list[1] = other;
+    CHECK(boot->wait(2, list, &index) == 0 && index == 0);
+    return 0;''', more)
+
+    def test_wait_for_an_event_that_never_comes(self):
+        """Its notification is asked a number of times, and then the wait is over"""
+        for result in self.results('''
+    void* never;
+    size index;
+    boot->event(ON_WAIT, CALLBACK, note, 0, &never);
+    boot->wait(1, &never, &index);
+    return 0;''', EVENTS):
+            self.assertEqual((result.ending.kind, len(result.notifications)), ('waits', 1000))
+
     def test_wait_into_a_chain(self):
         """A wait on a long list whose notification starts an endless chain goes on one event after another, and the run
         ends with the limit, not with the calls of the wait nested as deep as the list is long"""

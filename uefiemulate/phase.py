@@ -101,7 +101,7 @@ class Phase:
         self.statuses, self.codes, self.used, self.stand_ins, self.missing = collections.Counter(), [], {}, [], []
         self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
         self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
-        self.shown, self.shown_at = [], 0  # The last codes that stood there for a while, and when the last one came
+        self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
 
     # What is where
 
@@ -198,9 +198,9 @@ class Phase:
         """Whether the module is the one that asks for what is being done. In a phase of one module, it always is"""
         return True
 
-    def _start_codes(self):
-        """A driver starts with no codes: codes make a loop only with the codes of the same driver"""
-        self.shown, self.shown_at = [], self.machine.clock
+    def _who_shows(self):
+        """Codes make a loop only with those of the same driver. A phase of one module has no other"""
+        return None
 
     def _note_code(self, value):
         if self._is_own(self.machine.place):  # What a driver before the module showed is not the module's to list
@@ -210,11 +210,12 @@ class Phase:
             elif value != self.last_code:  # A run of one code is one code, as it is in the list
                 self.codes_left += 1
             self.last_code = value
-        # A loop is a loop of the run, whoever shows its codes: a driver before the module that is stuck stops the run
-        if self.machine.clock - self.shown_at < LONG_WAIT:
-            self.shown.clear()
-        self.shown, self.shown_at = (self.shown + [value])[-MANY_CODES:], self.machine.clock
-        if len(self.shown) == MANY_CODES and any(self.shown[n:] == self.shown[:-n] for n in range(1, MOST_CODES + 1)):
+        # A driver before the module that is stuck ends only its own call, if no code of the module waits for that
+        who, now = self._who_shows(), self.machine.clock
+        shown, last = self.shown.get(who, ([], now))
+        shown = [*(shown if now - last >= LONG_WAIT else ()), value][-MANY_CODES:]
+        self.shown[who] = shown, now
+        if len(shown) == MANY_CODES and any(shown[n:] == shown[:-n] for n in range(1, MOST_CODES + 1)):
             self.machine.stop('loop', 0, 'it shows the same codes again and again')
 
     def _note_status(self, kind, value):

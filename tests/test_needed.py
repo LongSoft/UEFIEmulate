@@ -330,6 +330,19 @@ class Needed(drivers.Drivers):
         for result in self.told_by_the_module('(void)event; services->install(&handle, &THREE, 0, 0);', 'return 0;'):
             self.assertEqual((result.ending[:2], result.installed), (('returned', 0), [FOUR]))
 
+    def test_endless_chain_of_a_needed_driver(self):
+        """It is dropped, and listed with that driver, and the module goes on"""
+        for result in self.told_by_the_module('(void)event; count++; services->signal(event);', 'return 5;'):
+            self.assertEqual((result.ending[:2], result.notifications), (('returned', 5), []))
+            self.assertEqual([(ending.kind, guid) for _, ending, guid in result.notifications_before], [('limit', TWO)])
+            self.assertIn('one notification after another', result.notifications_before[0][1].reason)
+
+    def test_codes_of_another_drivers_notification(self):
+        """They make no loop together with those of the module"""
+        show = '(void)event; for (int i = 0; i < 23; i++) { out8(0x80, 0x55); services->stall(200000); }'
+        for result in self.told_by_the_module(show, 'boot->stall(200000); out8(0x80, 0x55); return 0;'):
+            self.assertEqual((result.ending[:2], result.ports), (('returned', 0), [(0x80, 0x55)]))
+
     def test_loop_of_another_drivers_notification(self):
         """It ran while a service of the module did, so it ends the module too, and the reason names the driver"""
         show = '(void)event; for (;;) { out8(0x80, 0x55); services->stall(200000); }'

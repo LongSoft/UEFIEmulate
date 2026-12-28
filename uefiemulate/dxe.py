@@ -150,7 +150,6 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
     def _run(self, driver):
         """Runs the entry of a driver"""
         self.running, self.level = [driver], events.APPLICATION
-        self._start_codes()
         checking, self._checking = self._checking, None  # What the driver's code does is asked for by the code itself
         try:
             self._install_image(driver)
@@ -296,15 +295,20 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._checking  # The core checks the dependencies of a driver, and no code of one asks
         return self._caller().is_main
 
-    def _is_main_at(self, address):
-        """Whether the code at this address is the module's own. Where a port is written, the stack says nothing about
+    def _driver_at(self, address):
+        """The driver whose code at this address does something. Where a port is written, the stack says nothing about
         who runs, so the place of the instruction tells"""
-        return next((driver for driver in self.drivers if driver.holds(address)), self._now()).is_main
+        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+            return self._caller()  # A service was called, and the stack tells who called it
+        return next((driver for driver in self.drivers if driver.holds(address)), self._now())
 
     def _is_own(self, address):
         if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
-            return self._is_main()  # A service was called, and the stack tells who called it
-        return self._is_main_at(address)
+            return self._is_main()  # Also while the core checks the dependencies of a driver
+        return self._driver_at(address).is_main
+
+    def _who_shows(self):
+        return self._driver_at(self.machine.place)
 
     def _is_own_call(self):
         return self._is_main()
@@ -723,13 +727,13 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         for pointer in (size, text):
             if pointer:
                 self.machine.put(pointer, 0)
-        level, driver.before = self.level, (self.machine.depth, self.machine.kept())
-        depth = len(self.running)
+        driver.before = self.machine.depth, self.machine.kept()
+        level, depth = (self.level, self.chain), len(self.running)
         self.running.append(driver)
 
         def after(value):
             del self.running[depth:]
-            self.level = level
+            self.level, self.chain = level
             if value & self._error(0):
                 self._unload_image(handle)
             return self._run_due(lambda: value)
