@@ -266,6 +266,12 @@ class Trees(Case):
             with self.subTest(missing=name):
                 self.refused(self.changed(self.at('0.0'), **{name: None}), self.data)
 
+    def test_content_that_is_no_text(self):
+        """It says which form the first line has, so it is looked at before the form is"""
+        for content in (None, [], ['tree'], {}, 5, True):
+            with self.subTest(content=content):
+                self.assertIn('line 1: content', self.refused(self.changed(0, content=content), self.data))
+
     def test_start_and_end(self):
         for fields in (dict(image=None), dict(image=5), dict(image={}), dict(image={'size': 4096}), dict(version=0),
                        dict(image={'size': '4096', 'sha256': SHA256}), dict(image={'size': 1 << 33, 'sha256': SHA256}),

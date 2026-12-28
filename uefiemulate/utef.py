@@ -31,8 +31,9 @@ def read(content, data=None):
         raise found[0]
     start, *lines, end = found[0]
     _check_start(start)
-    _check_each([start], lambda _: utef_fields.STARTS.get(start['content'], utef_fields.START))
-    content = start['content']
+    content = start.get('content')
+    of_content = utef_fields.STARTS.get(content) if type(content) is str else None
+    _check_each([start], lambda _: of_content or utef_fields.START)
     _check_each(lines, lambda line: utef_fields.shape_of(line, content), 2)
     _check_each([end], lambda _: utef_fields.END_OF_AN_OUTCOME if content == 'outcome' else utef_fields.END,
                 len(lines) + 2)
