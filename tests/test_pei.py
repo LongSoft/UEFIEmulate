@@ -10,7 +10,7 @@ import unittest.mock
 import images
 import modules
 import test_machine
-from uefiemulate import loader, machine, pei, phase, volumes
+from uefiemulate import loader, machine, pei, phase, report, volumes
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 FOUR_GB = 1 << 32
@@ -328,6 +328,33 @@ static Descriptor ppis[3000], calls[3000];'''
                     self.assertLess(tracemalloc.get_traced_memory()[1], 100000000)
                 finally:
                     tracemalloc.stop()
+
+    def test_failure_behind_many_notifications(self):
+        """The exit code depends on it, so it is kept when the list is full of those that went well"""
+        more = """
+static size count;
+static size told(Pei pei, Descriptor* self, void* ppi)
+{
+    (void)pei; (void)self; (void)ppi;
+    return ++count == 25 ? (size)1 << (sizeof(size) * 8 - 1) | 7 : 0;
+}
+static Descriptor ppis[30];
+static const Descriptor calls[] = { { %s | LAST, &ONE, (void*)told } };"""
+        body = """
+    for (int i = 0; i < 30; i++) {
+        ppis[i].flags = PPI | (i == 29 ? LAST : 0);
+        ppis[i].guid = &ONE;
+    }
+    (*pei)->notify(pei, calls);
+    (*pei)->install(pei, ppis);
+    return 0;"""
+        for kind in ('DISPATCH', 'CALLBACK'):
+            with unittest.mock.patch.object(phase, 'MOST_KEPT', 20):
+                for result in self.results(body, more % kind):
+                    with self.subTest(kind=kind, bits=result.bits):
+                        self.assertEqual((result.ending[:2], result.left_out), (('returned', 0), {'notifications': 9}))
+                        self.assertEqual(result.notifications[-1][1].value & 0xFF, 7)
+                        self.assertEqual(report.exit_code(result), 2)
 
     def test_kept_status_codes_have_a_limit(self):
         body = 'for (u32 i = 0; i < 500; i++) (*pei)->report(pei, 2, i, 0, 0, 0); return 0;'

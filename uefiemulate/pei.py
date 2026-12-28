@@ -161,7 +161,7 @@ class Pei(phase.Phase):
         if ending.kind != 'returned':
             guid = self.inside[-1]
         if guid is not None:
-            self.endings.append((guid, ending))
+            self.endings.append((guid, ending), self._is_failure(ending))
         return ending
 
     def _next_notification(self):
@@ -211,7 +211,8 @@ class Pei(phase.Phase):
         def after(value):
             self.inside.pop()
             self.shown = shown
-            self.endings.append((notification.guid, Ending('returned', value, notification.function, '')))
+            ending = Ending('returned', value, notification.function, '')
+            self.endings.append((notification.guid, ending), self._is_failure(ending))
             return self._run_now(due)
         return self.machine.invoke(notification.function, (self.services, notification.descriptor, ppi.address), after)
 

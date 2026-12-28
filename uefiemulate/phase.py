@@ -258,6 +258,9 @@ class Phase:
     def _error(self, number):
         return 1 << self.machine.bits - 1 | number
 
+    def _is_failure(self, ending):
+        return ending.kind != 'returned' or bool(ending.value & self._error(0))
+
     def _guid(self, address):
         return str(uuid.UUID(bytes_le=self.machine.read(address, GUID_SIZE))).upper()
 

@@ -159,7 +159,7 @@ class Events:
     def _note_ending(self, event, cause, ending):
         """The module's endings are kept. A notification of a driver before the module that did not return without
         an error is kept with that driver's GUID: it is listed, and it does not count for the exit code"""
-        owner, is_failure = event.owner, ending.kind != 'returned' or bool(ending.value & self._error(0))
+        owner, is_failure = event.owner, self._is_failure(ending)
         if owner.is_main:
             self.endings.append((cause, ending), is_failure)
         elif is_failure:
