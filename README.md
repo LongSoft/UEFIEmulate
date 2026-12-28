@@ -13,11 +13,15 @@ It doesn't start a whole firmware or an operating system. QEMU does that.
 It needs Python 3.9 or later and the package `unicorn`, the engine that emulates the processor:
 
 ```
+git clone https://github.com/LongSoft/UEFIEmulate
+cd UEFIEmulate
 python3 -m venv .venv
 .venv/bin/pip install unicorn
 ```
 
-Then run it in this folder with `.venv/bin/python -m uefiemulate`.
+Then run it in this folder with `.venv/bin/python -m uefiemulate`. On Windows the first command for Python is
+`py -m venv .venv`, and the programs are in `.venv\Scripts` instead of `.venv/bin`. On Windows for ARM it has to be a
+Python for x64, as there is no package of `unicorn` for ARM.
 
 ## Running a module
 
@@ -33,9 +37,9 @@ sees the flash, with its end at 4 GB. If a volume ends with a volume top file, t
 what follows it is left out. Of an image over 64 MB only the last 64 MB are at an address, and of one below 4 KB
 nothing is. The output says so.
 
-A module in packed data needs UEFIExtract of UEFITool 0.42 or later, which finds all files of an image. The emulator
-runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or if it is in the path of programs.
-Data that UEFIExtract can't unpack is named on stderr, as the module may be in it.
+A module in packed data needs UEFIExtract of [UEFITool](https://github.com/LongSoft/UEFITool) 0.42 or later, which
+finds all files of an image. The emulator runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or
+if it is in the path of programs. Data that UEFIExtract can't unpack is named on stderr, as the module may be in it.
 
 | Option | What it does |
 |---|---|
@@ -46,7 +50,7 @@ Data that UEFIExtract can't unpack is named on stderr, as the module may be in i
 | `--log` | prints on stderr what happens on the way |
 | `--uefiextract PROGRAM` | where UEFIExtract is. A name without a folder is looked for in the path of programs, and then in the current folder |
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |
-| `--utef` | prints the result for programs, in UTEF, the exchange format of UEFITool. Its description is in UEFITool's `common/utef`. If nothing could run, the stream says why |
+| `--utef` | prints the result for programs, in [UTEF](https://github.com/LongSoft/UTEF), the exchange format of UEFITool. If nothing could run, the stream says why |
 
 Only for `pei`:
 
@@ -139,8 +143,10 @@ among the other drivers of the image:
 Many of them fail without their hardware. What they did until then stays, and the output says how each one ended, except
 for a needed driver that takes too long: the run starts again without it, and the output lists it as ending at the
 limit. In an image with many of these, a run can take many minutes, as each one adds its 50 seconds and those of the
-drivers before it. Ctrl-C ends the run, but without a result. No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a
-tree of the image, the output says "Depends on: unknown" instead.
+drivers before it. Ctrl-C ends the run, but without a result.
+
+No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a tree of the
+image, the output says "Depends on: unknown" instead.
 
 ## What the result means
 
@@ -255,8 +261,8 @@ don't count.
 
 ## Tests
 
-`python3 -m unittest discover -s tests` runs them. They build their modules with Clang and `lld-link`, and are skipped
-without these.
+`.venv/bin/python -m unittest discover -s tests` runs them in this folder. Most of them build their modules with Clang
+and `lld-link`, and are skipped without these. `tests/utef` holds copies of the examples of the UTEF repository.
 
 ## Licence
 
