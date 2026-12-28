@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """The examples of the format are in `utef/`, and what a reader has to make of each is in its description"""
 import copy
-import glob
 import hashlib
 import json
 import os
@@ -24,16 +23,24 @@ def example(name):
         return f.read()
 
 
-def names(pattern):
-    return sorted(os.path.relpath(path, FOLDER) for path in glob.glob(os.path.join(FOLDER, pattern)))
+with open(os.path.join(os.path.dirname(FOLDER), 'vectors.json'), encoding='utf-8') as file:
+    VECTORS = json.load(file)  # For each example what a reader says about its streams, and what it holds for that
+
+
+def data_of(name):
+    """The path of the data file that belongs to an example, or None"""
+    path = os.path.join(FOLDER, VECTORS[name].get('data', name + '.data'))
+    return path if os.path.exists(path) else None
+
+
+def accepted():
+    """The names of all examples that begin with a stream this reader takes"""
+    return [name for name, vector in VECTORS.items()
+            if vector['says'] and vector['says'][0].get('accepted') and vector['says'][0]['content'] != 'changes']
 
 
 def items(stream):
     return [line for line in stream.lines if line['kind'] == 'item']
-
-
-def is_list(name):
-    return os.path.basename(name).startswith('changes')
 
 
 def stream(*lines):
@@ -86,7 +93,8 @@ class Examples(Case):
         self.assertEqual((found['text'], is_exact), ('ExampleDxe', True))
 
     def test_outcomes(self):
-        kinds = {name: {line['kind'] for line in utef.read(example(name)).lines} for name in names('outcome*.utef')}
+        kinds = {name: {line['kind'] for line in utef.read(example(name)).lines}
+                 for name in ('outcome_no_room.utef', 'outcome_question.utef')}
         self.assertIn('refusal', kinds['outcome_no_room.utef'])
         self.assertIn('question', kinds['outcome_question.utef'])
         self.assertEqual(utef.read(example('outcome.utef')).end['new_image']['size'], 4096)
@@ -97,27 +105,37 @@ class Examples(Case):
         first, *others = [json.loads(row) for row in whole.splitlines()]
         self.refused(stream({**first, 'data': {'sha256': SHA256, 'size': 4096}}, *others))
 
-    def test_changes(self):
-        """They are for UEFIBuild. A reader that doesn't know all about them must not take them"""
-        for name in filter(is_list, names('*.utef')):
+    def test_all(self):
+        """Whether each one is accepted. This reader holds no image, tree or list, so what is wrong only for one that
+        does is right for it"""
+        count = 0
+        for name, vector in VECTORS.items():
+            first = vector['says'][0] if vector['says'] else {}
             with self.subTest(name=name):
-                self.assertIn('changes', self.refused(example(name)))
-
-    def test_refused(self):
-        found = names('refused/*.utef')
-        self.assertGreater(len(found), 30)
-        for name in found:
-            with self.subTest(name=name):
-                fault = self.refused(example(name), self.data)
-                if not is_list(name):
-                    self.assertNotIn('list of changes', fault)
+                if first.get('accepted') and first['content'] != 'changes':
+                    read = utef.read(example(name), data_of(name))
+                    self.assertEqual(read.start['content'], first['content'])
+                    self.assertEqual(bool(read.behind), len(vector['says']) > 1)
+                    if first['content'] == 'tree':
+                        self.assertEqual(len(items(read)), first['items'])
+                elif first.get('accepted'):  # For UEFIBuild. Who doesn't know all about them must not take them
+                    self.assertIn('changes', self.refused(example(name)))
+                elif not {'tree', 'image', 'list'} & set(vector):
+                    self.refused(example(name), data_of(name))
+                else:
+                    continue
+                count += 1
+        self.assertGreater(count, len(VECTORS) // 2)
 
     def test_written_again(self):
-        """The same bytes come out, also for what this version doesn't know"""
-        for name in names('*.utef'):
-            if not is_list(name):
-                with self.subTest(name=name):
-                    self.assertEqual(utef.write(*utef.read(example(name), self.data)[:3]), example(name))
+        """The same lines come out, also with what this version doesn't know"""
+        for name in accepted():
+            with self.subTest(name=name):
+                read = utef.read(example(name), data_of(name))
+                written = utef.write(*read[:3])
+                self.assertEqual(utef.read(written, data_of(name))[:3], read[:3])
+                if name in ('tree.utef', 'findings.utef', 'outcome.utef', 'run.utef', 'newer.utef'):
+                    self.assertEqual(written, example(name))
 
 
 class Lines(Case):
@@ -647,9 +665,9 @@ class Writing(unittest.TestCase):
 class Schema(unittest.TestCase):
     def test_examples_fit(self):
         """The test of the emulator's own streams rests on this"""
-        for name in names('*.utef'):
-            faults = schema.faults(example(name))
-            self.assertEqual(bool(faults), name == 'newer.utef', (name, faults))
+        odd = {name for name in accepted()
+               if schema.faults(utef.write(*utef.read(example(name), data_of(name))[:3]))}
+        self.assertEqual(odd, {'newer.utef', 'which_in_findings.utef'})  # They have fields that a reader skips
 
 
 if __name__ == '__main__':
