@@ -42,8 +42,10 @@ def groups(name):
 
 
 class Event:
-    def __init__(self, address, kind, level, function, context, group):
-        self.address, self.kind, self.level = address, kind, level
+    """`owner` is the Driver whose notification it is. Its function can lie anywhere in memory, so its place does not
+    always tell"""
+    def __init__(self, address, kind, level, function, context, group, owner):
+        self.address, self.kind, self.level, self.owner = address, kind, level, owner
         self.function, self.context, self.group = function, context, group
         self.is_signaled, self.timer, self.was_told = False, CANCEL, False
         self.arguments, self.running_level, self.has_status = (address, context), level, False
@@ -94,9 +96,11 @@ class Events:
         if due is None:
             return then()
         event, cause = due
-        before, self.level = self.level, event.running_level
+        before, self.level, depth = self.level, event.running_level, len(self.running)
+        self.running.append(event.owner)
 
         def after(value):
+            del self.running[depth:]
             self.level = before
             self._note_ending(event, cause, Ending('returned', value if event.has_status else 0, event.function, ''))
             return self._run_due(then)
@@ -119,14 +123,14 @@ class Events:
             if ending.kind == 'returned' and not event.has_status:
                 ending = ending._replace(value=0)
             self._note_ending(event, cause, ending)
-            if ending.kind != 'returned' and self._in_main(event.function):
+            if ending.kind != 'returned' and event.owner.is_main:
                 return ending
 
     def _call_notification(self, event):
         """Runs the function of a notification. One of a driver before the module gets the time of such a driver, and
         the driver runs while its function does"""
-        with self._running_at(event.function):
-            if self._in_main(event.function):
+        with self._running(event.owner):
+            if event.owner.is_main:
                 return self.machine.call(event.function, *event.arguments)
             seconds, self.machine.seconds = self.machine.seconds, self.options.needed_seconds
             try:
@@ -137,13 +141,12 @@ class Events:
     def _note_ending(self, event, cause, ending):
         """The module's endings are all kept. A notification of a driver before the module that did not return without
         an error is kept with that driver's GUID: it is listed, and it does not count for the exit code"""
-        if self._in_main(event.function):
+        owner = event.owner
+        if owner.is_main:
             self.endings.append((cause, ending))
         elif ending.kind != 'returned' or ending.value & self._error(0):
-            owner = next((driver for driver in self.drivers if driver.holds(event.function)), None)
-            guid = owner.name if owner else ''  # The GUID of the file of a driver before the module
-            self.endings_before.append((cause, ending, guid))
-            label = owner.file.title if owner and owner.file else (guid or 'a driver before the module')
+            self.endings_before.append((cause, ending, owner.name))
+            label = owner.file.title if owner.file else owner.name
             self.lines.append('a notification of %s, for %s, ended otherwise: %s' % (label, cause, ending.reason))
 
     def _signal(self, event, cause):
@@ -180,7 +183,7 @@ class Events:
         for one in self.registrations.values():
             guids_of[id(one.event)].append(one.guid)
         for event in self.events.values():
-            if not event.kind & ON_SIGNAL or event.was_told or not self._in_main(event.function):
+            if not event.kind & ON_SIGNAL or event.was_told or not event.owner.is_main:
                 continue
             guids = guids_of[id(event)]
             found += [NAMES.get(guid, guid) for guid in guids if not self.handles.of(guid)]
@@ -216,7 +219,7 @@ class Events:
                 not function or not APPLICATION < level < HIGHEST):
             return self._error(INVALID_PARAMETER)
         address = self._new_handle()
-        self.events[address] = Event(address, kind, level, function, context, guid)
+        self.events[address] = Event(address, kind, level, function, context, guid, self._owner_of(function))
         self.machine.put(result, address)
         return SUCCESS
 

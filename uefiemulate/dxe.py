@@ -275,18 +275,21 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         """The driver that runs now, or the module while no driver runs, as when its dependencies are checked"""
         return self.running[-1] if self.running else self.main
 
+    def _owner_of(self, function):
+        """The driver that a function belongs to which was just given to a service. One that lies in no driver, as it
+        was copied to memory, belongs to the driver that called the service"""
+        return next((driver for driver in self.drivers if driver.holds(function)), None) or self._caller()
+
     @contextlib.contextmanager
-    def _running_at(self, address):
-        """While the code at this address runs as a notification, the driver that it belongs to runs. A jump into a
-        service from the last instruction of that code leaves no return address in the driver, so the stack says
-        otherwise"""
-        owner = next((driver for driver in self.drivers if driver.holds(address)), None)
-        stack = self.running
-        stack.append(owner if owner is not None else self._now())
+    def _running(self, owner):
+        """While a notification runs, its driver does. A jump into a service from its last instruction leaves no return
+        address in the driver, so the stack says otherwise"""
+        depth = len(self.running)
+        self.running.append(owner)
         try:
             yield
         finally:
-            stack.pop()
+            del self.running[depth:]
 
     def _is_main(self):
         if self._checking is not None:
@@ -721,10 +724,11 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             if pointer:
                 self.machine.put(pointer, 0)
         level, driver.before = self.level, (self.machine.depth, self.machine.kept())
+        depth = len(self.running)
         self.running.append(driver)
 
         def after(value):
-            self.running.pop()
+            del self.running[depth:]
             self.level = level
             if value & self._error(0):
                 self._unload_image(handle)

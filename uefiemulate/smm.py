@@ -69,8 +69,8 @@ Options = dxe.Options
 
 class Listener:
     """A function that wants to hear of a protocol of SMM"""
-    def __init__(self, function):
-        self.function, self.was_told = function, False
+    def __init__(self, function, owner):
+        self.function, self.owner, self.was_told = function, owner, False
 
 
 class Notice:
@@ -79,7 +79,7 @@ class Notice:
     kind, level, running_level, has_status = 0, events.HIGHEST + 1, events.HIGHEST, True
 
     def __init__(self, listener, *arguments):
-        self.function, self.arguments = listener.function, arguments
+        self.function, self.owner, self.arguments = listener.function, listener.owner, arguments
         listener.was_told = True
 
 
@@ -89,12 +89,12 @@ class Smm(dxe.Dxe):
 
     def _run_all(self, data, seconds):
         self.is_inside, self.is_locked = False, False
-        self.handlers = {}  # {handle: Handler}
+        self.handlers, self.owners = {}, {}  # {handle: Handler}, and {handle: the Driver that registered it}
         self.saved = {}  # {number of a register that the processor saved: value}
         self._listening = None  # What stops the listening to a handler, while one is called
         self.intervals, self.next_port = 0, FREE_PORTS
         result = super()._run_all(data, seconds)
-        return Result(*result, [one for one in self.handlers.values() if self._in_main(one.function)])
+        return Result(*result, [one for handle, one in self.handlers.items() if self.owners[handle].is_main])
 
     def _place(self, module, data):
         smram = self.machine.add_region(SMRAM, SMRAM_SIZE)
@@ -238,7 +238,7 @@ class Smm(dxe.Dxe):
             del self.registrations[key]
             return SUCCESS
         key = self._new_handle()
-        self.registrations[key] = events.Registration(guid, Listener(function))
+        self.registrations[key] = events.Registration(guid, Listener(function, self._owner_of(function)))
         self.machine.put(result, key)
         self._interfaces(guid)  # One that the emulator has for it comes now
         return self._run_due()
@@ -247,14 +247,15 @@ class Smm(dxe.Dxe):
         found = super()._waits_for()
         with self._in_smm():
             found += [events.NAMES.get(one.guid, one.guid) for one in self.registrations.values()
-                      if not one.event.was_told and self._in_main(one.event.function) and not self.handles.of(one.guid)]
+                      if not one.event.was_told and one.event.owner.is_main and not self.handles.of(one.guid)]
         return list(dict.fromkeys(found))
 
     # Handlers
 
     def _add_handler(self, result, *about):
         handle = self._new_handle()
-        self.handlers[handle] = Handler(*about)
+        self.handlers[handle] = one = Handler(*about)
+        self.owners[handle] = self._owner_of(one.function)
         self.machine.put(result, handle)
         return SUCCESS
 

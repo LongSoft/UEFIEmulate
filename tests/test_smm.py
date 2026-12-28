@@ -163,6 +163,17 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
             self.assertEqual([(one.kind, one.name) for one in result.handlers], [('guid', ONE), ('any', None)])
             self.assertTrue(all(SMRAM <= one.function < SMRAM_END for one in result.handlers))
 
+    def test_handler_in_memory_of_the_module(self):
+        """One that the module copied to memory lies in no driver, and is the module's all the same"""
+        for result in self.check('''
+    void *handle = 0;
+    u8* code = 0;
+    CHECK(smm->pool(6, 16, (void**)&code) == 0);
+    code[0] = 0xC3;
+    CHECK(smm->handler((void*)(size)code, &ONE, &handle) == 0);
+    return 0;'''):
+            self.assertEqual([(one.kind, one.name) for one in result.handlers], [('guid', ONE)])
+
     def test_manage(self):
         """One handler after another gets its turn, until one of them was meant"""
         self.check('''

@@ -3,7 +3,7 @@ import unittest
 
 import drivers
 from drivers import ONE, THREE, TWO
-from uefiemulate import events
+from uefiemulate import events, report
 
 EVENTS = '''
 enum { TIMER = 0x80000000u, RUNTIME = 0x40000000, ON_WAIT = 0x100, ON_SIGNAL = 0x200, ON_EXIT_BOOT = 0x201 };
@@ -289,6 +289,26 @@ class After(drivers.Drivers):
             self.assertEqual(result.ending.kind, 'fault')
             self.assertEqual([(name, ending.kind) for name, ending in result.notifications],
                              [('ready-to-boot', 'fault')])
+
+    def of_the_module(self, body, event, kind):
+        for result in self.results(body, EVENTS, events=(event,)):
+            self.assertEqual((report.exit_code(result), result.ending.kind), (report.ENDED_OTHERWISE, kind))
+            self.assertEqual([(name, ending.kind) for name, ending in result.notifications], [(event, kind)])
+            self.assertEqual(result.notifications_before, [])
+
+    def test_notification_in_pool_memory_is_the_modules(self):
+        """A function that the module copied to memory lies in no driver, and what it does is still the module's"""
+        self.of_the_module('''
+    void* event;
+    u8* code;
+    CHECK(boot->pool(DATA, 16, (void**)&code) == 0);
+    code[0] = 0x0F;
+    code[1] = 0x0B;
+    return boot->event_ex(ON_SIGNAL, CALLBACK, (Notify)(size)code, 0, &READY, &event);''', 'ready-to-boot', 'fault')
+
+    def test_notification_at_an_address_with_no_code(self):
+        self.of_the_module('void* event; return boot->event_ex(ON_SIGNAL, CALLBACK, (Notify)(size)0x12345678, 0, '
+                           '&END_OF_DXE, &event);', 'end-of-dxe', 'fault')
 
     def test_unknown_event(self):
         with self.assertRaises(ValueError):

@@ -313,6 +313,30 @@ class Needed(drivers.Drivers):
                 self.assertEqual(result.ending[:2], ('returned', 0))
                 self.assertNotIn(TWO, result.installed)
 
+    def told_by_the_module(self, notification, body, **options):
+        """The result of a module that installs FOUR first, for which a driver before it has this notification"""
+        more = ('static Boot* services; static void* handle; static int count;'
+                'static void tell(void* event, void* context) { (void)context; %s }' % notification)
+        for bits in self.BITS:
+            other = drivers.build('void* h = 0, *event = 0, *key = 0; services = boot;'
+                                  ' boot->event(0x200, 8, tell, 0, &event); boot->notify(&FOUR, event, &key);'
+                                  ' return boot->install(&h, &TWO, 0, 0);', PORTS + more, bits)
+            main = drivers.build('void* h = 0; CHECK(boot->install(&h, &FOUR, 0, 0) == 0); ' + body, PORTS, bits)
+            with self.subTest(bits=bits):
+                yield self.pair(main, other, **options)
+
+    def test_tail_call_in_a_nested_notification(self):
+        """The same while a service of the module runs, which this driver waited for"""
+        for result in self.told_by_the_module('(void)event; services->install(&handle, &THREE, 0, 0);', 'return 0;'):
+            self.assertEqual((result.ending[:2], result.installed), (('returned', 0), [FOUR]))
+
+    def test_loop_of_another_drivers_notification(self):
+        """It ran while a service of the module did, so it ends the module too, and the reason names the driver"""
+        show = '(void)event; for (;;) { out8(0x80, 0x55); services->stall(200000); }'
+        for result in self.told_by_the_module(show, 'return 0;'):
+            self.assertEqual(result.ending.kind, 'loop')
+            self.assertIn(TWO, result.ending.reason)
+
     def test_jump_with_the_stack_unreadable_into_a_needed_driver(self):
         """A jump into a function of a needed driver, with the stack pointer at 8, is a fault of the module and not a
         traceback of the emulator"""
