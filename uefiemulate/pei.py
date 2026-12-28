@@ -217,14 +217,17 @@ class Pei(phase.Phase):
 
     def _descriptors(self, address):
         """[(descriptor, flags, GUID, pointer)] of a list"""
-        size, found = self.machine.registers.size, []
+        found = []
         while True:
             self.machine.check_time()
-            flags, guid, pointer = (self.machine.number(address + i * size) for i in range(3))
-            found.append((address, flags, self._guid(guid), pointer))
-            if flags & LAST:
+            found.append(self._descriptor(address))
+            if found[-1][1] & LAST:
                 return found
-            address += 3 * size
+            address += 3 * self.machine.registers.size
+
+    def _descriptor(self, address):
+        flags, guid, pointer = (self.machine.number(address + i * self.machine.registers.size) for i in range(3))
+        return address, flags, self._guid(guid), pointer
 
     def _stand_in(self, guid):
         """A PPI whose functions give what the user wants"""
@@ -263,7 +266,7 @@ class Pei(phase.Phase):
     def _reinstall(self, _, old, new):
         for i, ppi in enumerate(self.ppis):
             if ppi.descriptor == old:
-                descriptor, _, guid, address = self._descriptors(new)[0]
+                descriptor, _, guid, address = self._descriptor(new)
                 self.ppis[i] = Ppi(guid, descriptor, address)
                 return self._announce(self._asked_for({guid}), [self.ppis[i]])
         return self._error(NOT_FOUND)

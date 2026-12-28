@@ -93,6 +93,18 @@ class Services(Pei):
         return 2;
     return (*pei)->locate(pei, &TWO, 0, 0, (void**)&found) ? 3 : *found;''', more)
 
+    def test_reinstall_ppi_without_the_last_flag(self):
+        """PI, volume 1, ReinstallPpi: the new descriptor is one, and no list. What is behind it can be anything"""
+        more = 'static u32 first = 7, second = 9;\n' \
+               'static const Descriptor list[] = { { PPI | LAST, &ONE, &first } };' \
+               'static const Descriptor other[] = { { PPI, &TWO, &second }, { PPI, (const Guid*)0x10, 0 } };'
+        self.check(9, '''
+    u32* found = 0;
+    (*pei)->install(pei, list);
+    if ((*pei)->reinstall(pei, list, other))
+        return 1;
+    return (*pei)->locate(pei, &TWO, 0, 0, (void**)&found) ? 3 : *found;''', more)
+
     def test_boot_mode(self):
         for mode in (0, 0x11, 0x20):
             self.check(mode, 'u32 mode = 99; return (*pei)->get_boot_mode(pei, &mode) ? 1 : mode;', boot_mode=mode)
