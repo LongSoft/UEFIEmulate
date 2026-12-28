@@ -92,7 +92,10 @@ class Examples(Case):
         self.assertEqual(utef.read(example('outcome.utef')).end['new_image']['size'], 4096)
 
     def test_no_image(self):
-        self.assertEqual(utef.read(example('no_image.utef')).lines[0]['text'], "The image can't be read")
+        whole = example('no_image.utef')
+        self.assertEqual(utef.read(whole).lines[0]['text'], "The image can't be read")
+        first, *others = [json.loads(row) for row in whole.splitlines()]
+        self.refused(stream({**first, 'data': {'sha256': SHA256, 'size': 4096}}, *others))
 
     def test_changes(self):
         """They are for UEFIBuild. A reader that doesn't know all about them must not take them"""

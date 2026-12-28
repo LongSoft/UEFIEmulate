@@ -37,6 +37,8 @@ def read(content, data=None):
     _check_each(lines, lambda line: utef_fields.shape_of(line, content), 2)
     _check_each([end], lambda _: utef_fields.END_OF_AN_OUTCOME if content == 'outcome' else utef_fields.END,
                 len(lines) + 2)
+    if 'data' in start and 'image' not in start:
+        raise Refused('it names a data file, and not the image that begins it')
     if any(line['kind'] == 'problem' for line in lines):
         if len(lines) != 1 or end['exit'] == 'done':
             raise Refused('a problem is the only thing that a stream can have, and its work was not done')
