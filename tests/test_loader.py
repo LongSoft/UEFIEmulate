@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import struct
+import time
 import unittest
 
 import modules
@@ -104,6 +105,26 @@ class Loader(unittest.TestCase):
         for data in (b'', b'MZ', b'VZ', b'\x7fELF' + bytes(100), bytes(0x1000)):
             with self.assertRaises(loader.DamagedModule):
                 loader.load(data)
+
+    def test_sections_over_each_other(self):
+        """Each one is copied, so many that lie over the same bytes would take for ever"""
+        file, size = bytearray(self.files[64]), 0x600000
+        header = struct.unpack_from('<I', file, 0x3C)[0]
+        table = header + 24 + struct.unpack_from('<H', file, header + 20)[0]
+        section = struct.pack('<8s6I2HI', b'.text', size, 0x100000, size, 0x100000, 0, 0, 0, 0, 0)
+        for count, is_fine in ((3, True), (4000, False)):
+            struct.pack_into('<H', file, header + 6, count)
+            struct.pack_into('<I', file, header + 24 + 56, 2 * size)
+            data = bytes(file[:table]) + section * count
+            data += bytes(2 * size - len(data))
+            started = time.monotonic()
+            with self.subTest(count=count):
+                if is_fine:
+                    self.assertEqual(len(loader.load(data).content), 2 * size)
+                else:
+                    with self.assertRaisesRegex(loader.DamagedModule, 'over each other'):
+                        loader.load(data)
+                self.assertLess(time.monotonic() - started, 0.5)
 
     def test_damaged(self):
         """Either it loads or it is called damaged, whatever is cut off or overwritten"""
