@@ -83,7 +83,8 @@ did outside of SMRAM:
 - `Outside: write 4 bytes at 8000000h, from the buffer` is an access to the buffer, or through a pointer that the
   handler read from the buffer. Every value of the size of a pointer that is 1000h or more counts as a pointer, to the
   page of memory that begins there. So a size or a number in the buffer can count as one too. A read or write through
-  such a pointer is listed in SMRAM as well, as the caller of the SMI chose the address.
+  such a pointer is listed in SMRAM as well, as the caller of the SMI chose the address. In the part of the stack that
+  is in use, where the handler has its own values, only an access at the very address of the pointer is listed.
 - `Outside: read 4 bytes at 8000000h, from code at 2000123h` is an access to memory outside of SMRAM and of the stack,
   made by the instruction at the place given. What functions of the emulator do for themselves is not listed. Neither
   is an access to SMRAM through a pointer that the caller gave in a register, as the emulator doesn't follow those.

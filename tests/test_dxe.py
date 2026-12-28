@@ -134,6 +134,12 @@ class Memory(drivers.Drivers):
     return 0;''', image=b'\xFF' * 0x1000):
             self.assertEqual((result.made_up, result.ignored_writes), ({'memory at 90000000h': 1}, 1))
 
+    def test_write_to_the_functions_of_the_emulator(self):
+        """It is no write to flash, which would change nothing"""
+        for result in self.results('*(volatile u32*)0x10020 = 0; return 0;'):
+            self.assertEqual((result.ending.kind, result.ignored_writes), ('fault', 0))
+            self.assertIn('write to 10020h, where the emulator has its functions', result.ending.reason)
+
     def test_pool(self):
         """There is always enough if everything is given back"""
         self.check('''

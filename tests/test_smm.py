@@ -635,6 +635,45 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.ending[:2], ('returned', 0))
                 self.assertEqual([one.address for one in smi.outside if one.kind == 'write'], [0x150000, 0x1FF000])
 
+    def test_pointer_to_the_handlers_own_stack(self):
+        """A write over the return address or a local value takes the handler over, so it is listed, and only it is"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    volatile size here[4] = { 1, 2, 3, 4 };
+    volatile size place = (size)&here[1];
+    size at = *(size*)buffer;
+    (void)handle; (void)context; (void)bytes;
+    if (!at) return place;
+    *(volatile size*)at = 7;
+    return here[0] + here[1] + here[2] + here[3];
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, more, bits)
+                first = runner.smi(ONE, bytes(bits // 8))
+                place = first.ending.value
+                self.assertTrue(0x100000 < place < 0x1FF000, first.ending)
+                self.assertEqual([one for one in first.outside if one.kind == 'write'], [])
+                smi = runner.smi(ONE, place.to_bytes(bits // 8, 'little'))
+                self.assertEqual(smi.ending[:2], ('returned', 15))
+                self.assertEqual([one[:5] for one in smi.outside if one.kind == 'write'],
+                                 [('write', place, bits // 8, smm.BUFFER, 1)])
+
+    def test_pointer_to_the_functions_of_the_emulator(self):
+        """A write there is a fault, by the code or by a service, and the functions stay as they are"""
+        for handler in ('**(volatile u32**)buffer = 0x90909090; return 0;',
+                        'u32 here = 5; all->boot->copy(*(void**)buffer, &here, 4); return 0;'):
+            for address in (0x10010, 0x10520):
+                for bits, smi in self.calls(handler, [address]):
+                    with self.subTest(handler=handler, address=address, bits=bits):
+                        self.assertEqual(smi.ending.kind, 'fault')
+                        self.assertIn('%Xh' % address, smi.ending.reason)
+                        if handler.startswith('**'):
+                            self.assertIn(('write', address, smm.BUFFER),
+                                          [(one.kind, one.address, one.place) for one in smi.outside])
+
     def test_pointers_read_as_a_block(self):
         """One read can get several pointers. The size in front of the buffer is none"""
         for bits, smi in self.calls('''

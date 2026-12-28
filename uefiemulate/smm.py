@@ -543,10 +543,11 @@ class Smm(dxe.Dxe):
             self._was_inside, self._here = inside, address
 
     def _on_access(self, kind, address, size):
-        if self._is_service(address) or STACK <= self.machine.stack <= address < STACK_TOP:
-            return
-        is_from_buffer = self._from_buffer(address)
-        if self._is_stack(address) and not is_from_buffer:
+        if STACK <= self.machine.stack <= address < STACK_TOP:  # The handler's own values lie there too
+            is_from_buffer = self._is_taken(address)
+        else:
+            is_from_buffer = self._from_buffer(address)
+        if (self._is_stack(address) or self._is_service(address)) and not is_from_buffer:
             return
         if is_from_buffer:
             first, last = self._data_range
@@ -579,15 +580,18 @@ class Smm(dxe.Dxe):
 
     def _take(self, value):
         """Keeps a value that a handler read from the buffer, as a pointer that may be followed, in order"""
-        at = bisect.bisect_left(self._taken, value)
-        if self._taken[at:at + 1] == [value]:
+        if self._is_taken(value):
             return
         if len(self._taken) < MOST_TAKEN:
-            self._taken.insert(at, value)
+            bisect.insort(self._taken, value)
         elif not self._told_of_more:
             self._told_of_more = True
             self.machine.log('the handler read more than %d values from the buffer: the others are not followed'
                              % MOST_TAKEN)
+
+    def _is_taken(self, value):
+        at = bisect.bisect_left(self._taken, value)
+        return self._taken[at:at + 1] == [value]
 
     def _from_buffer(self, address):
         """Whether the address is in the buffer, or near a value that a handler read from it. A pointer covers one

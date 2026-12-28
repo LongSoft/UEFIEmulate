@@ -302,6 +302,7 @@ class Machine:
         self.uc.mem_map(HEAP, HEAP_SIZE)
         self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_function, None, CONTINUE, FUNCTIONS + FUNCTIONS_SIZE - 1)
         self.uc.hook_add(unicorn.UC_HOOK_MEM_UNMAPPED, self._on_nothing)
+        self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE_PROT, self._on_refused)
         self.uc.hook_add(unicorn.UC_HOOK_INSN, self._on_in, None, 1, 0, x86.UC_X86_INS_IN)
         self.uc.hook_add(unicorn.UC_HOOK_INSN, self._on_out, None, 1, 0, x86.UC_X86_INS_OUT)
         self.uc.hook_add(unicorn.UC_HOOK_INSN, self._on_cpuid, None, 1, 0, x86.UC_X86_INS_CPUID)
@@ -432,6 +433,8 @@ class Machine:
         if any(start < address + len(data) and address < start + size for start, size in self._flash):
             self._count_ignored()
             return
+        if address < FUNCTIONS + FUNCTIONS_SIZE and address + len(data) > FUNCTIONS:
+            raise BadPointer(address, len(data))
         data, first = bytes(data), address
         try:
             for start, length in self._pieces(address, len(data)):
@@ -676,11 +679,12 @@ class Machine:
         return address
 
     def _map_functions(self, end):
-        """Maps the pages of the function area up to this address, filled with returns. Other addresses in the area are
-        not memory, so a wild one faults"""
+        """Maps the pages of the function area up to this address, filled with returns. Nothing can be written there,
+        and other addresses in the area are not memory, so a wild one faults"""
         while self._mapped < end:
             self.uc.mem_map(self._mapped, PAGE)
             self.uc.mem_write(self._mapped, RETURN * PAGE)
+            self.uc.mem_protect(self._mapped, PAGE, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
             self._mapped += PAGE
 
     def invoke(self, address, arguments, after):
@@ -803,7 +807,7 @@ class Machine:
     def _settle(self, error):
         """What an error of the engine means: a write to flash changes nothing, and all others end the call"""
         try:
-            if error.errno == unicorn.UC_ERR_WRITE_PROT:
+            if error.errno == unicorn.UC_ERR_WRITE_PROT and not self._fault:
                 self._ignore_write()
                 return
         except unicorn.UcError as second:
@@ -955,6 +959,12 @@ class Machine:
             uc.reg_write(self.registers.result, status or 0)
             if self.bits == 32:
                 uc.reg_write(x86.UC_X86_REG_EDX, (status or 0) >> 32)
+
+    def _on_refused(self, _uc, _access, address, _size, _value, _):
+        """A write to flash, or to the functions, which is a fault"""
+        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+            self._fault = 'write to %Xh, where the emulator has its functions, from %Xh' % (address, self.place)
+        return False
 
     def _on_nothing(self, _uc, access, address, _size, _value, _):
         self._fault = '%s nothing at %Xh, from %Xh' % (ACCESSES.get(access, 'access to'), address, self.place)
