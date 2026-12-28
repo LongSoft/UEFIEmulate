@@ -87,6 +87,7 @@ class Phase:
     def _each_call(self):
         """A call that is made after the run gets the time that the options give each call. The machine kept the time of
         the try that ended the run, which can be the first, short one. What the call logs is shown when it ends"""
+        self._start_notes()
         seconds, self.machine.seconds = self.machine.seconds, self.options.seconds
         try:
             yield
@@ -105,10 +106,15 @@ class Phase:
         self.machine.ports.update(self.options.ports)
         self.machine.listeners[POST_CODES] = self._note_code
         self.machine.is_own = self._is_own
-        self.statuses, self.codes, self.used, self.stand_ins, self.missing = collections.Counter(), [], {}, [], []
-        self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
+        self.used, self.stand_ins = {}, []
         self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
         self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
+        self._start_notes()
+
+    def _start_notes(self):
+        """What the module does from here on. The run and each call after it have notes of their own"""
+        self.statuses, self.codes, self.missing = collections.Counter(), [], []
+        self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
 
     # What is where
 

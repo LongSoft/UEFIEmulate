@@ -638,6 +638,14 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         self.assertRegex(errors, '43h.*42h')
         self.assertEqual(len(errors.strip().splitlines()), 1, errors)
 
+    def test_smi_after_a_faulted_entry(self):
+        """The result of the entry says why no handler is there"""
+        path = self.file('smm.efi', test_smm.build('return *(volatile size*)0;'))
+        code, out, errors = self.run_it(path, '--smi', '42', kind='smm')
+        self.assertEqual((code, errors), (2, ''))
+        self.assertIn('Ended: fault', out)
+        self.assertIn('Not called: no handler for software SMI 42h', out)
+
     def test_smi_that_never_reads_the_buffer(self):
         more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
                ' { return 0; }'

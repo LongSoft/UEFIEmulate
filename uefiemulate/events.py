@@ -73,7 +73,6 @@ class Events:
         self.due = []  # The (event, cause, length) of each one that has to come, with the length of its chain so far
         self.chain = 0  # The length of the chain that the notification ends which runs now, or 0 while none runs
         self.told = 0  # How many notifications came in this run
-        self.endings = []  # The (cause, Ending) of each one of the module's that ran
         self.endings_before = []  # The (cause, Ending, GUID) of each failed notification of a driver before the module
         self.too_many = False  # Whether a chain of the module had too many, and the run has to end with that
 
@@ -89,7 +88,7 @@ class Events:
             event, cause, length = best
             if length > MOST_NOTIFICATIONS and event.owner.is_main:
                 self.too_many = True
-                self.due.clear()  # `_call_due` ends the run with this
+                self._forget_due()  # `_call_due` ends the run with this
                 return None
             self.due.remove(best)
             if event.kind & ON_SIGNAL:
@@ -100,6 +99,12 @@ class Events:
                 return best
             self._note_ending(event, cause, Ending('limit', 0, event.function, ENDLESS))
 
+    def _forget_due(self):
+        for event, *_ in self.due:
+            if event.kind & ON_SIGNAL:
+                event.is_signaled = False
+        self.due.clear()
+
     def _ask_for(self, event, cause):
         self.due.append((event, cause, self.chain + 1))
 
@@ -109,8 +114,8 @@ class Events:
         if due is None:
             return then()
         event, cause, length = due
-        before, self.level, self.chain = (self.level, self.chain), event.running_level, length
-        depth = len(self.running)
+        before, depth = (self.level, self.chain), len(self.running)
+        self.level, self.chain = event.running_level, length
         self.running.append(event.owner)
 
         def after(value):

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
+import copy
 import os
 import unittest.mock
 
@@ -686,10 +687,110 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         # self.log is that of the last one
         self.assertEqual(len([line for line in self.log if 'read more than 4096 values' in line]), 1)
 
+    BUSY = '''
+static Smm* table;
+static size on_told(const Guid* guid, void* interface, void* handle)
+{
+    (void)guid; (void)interface; (void)handle;
+    return ERROR(9);
+}
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    void *it = 0, *registration = 0;
+    u8 value = 0x55;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    table->ports.write(&table->ports, 0, 0x80, 1, &value);
+    table->notify(&THREE, on_told, &registration);
+    table->locate(&TWO, 0, &it);
+    it = 0;
+    return table->install(&it, &THREE, 0, 0);
+}'''
+
+    def test_call_does_not_change_the_result(self):
+        """The result says what the entry did, also after a call of a handler, which has a result of its own"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(build(GUID_HANDLER, self.BUSY, bits))
+                before = copy.deepcopy(result)
+                for _ in range(2):  # Also what an earlier call did is not this one's
+                    smi = runner.smi(ONE)
+                    self.assertEqual(smi.ending[:2], ('returned', 0))
+                    self.assertEqual((smi.codes, smi.missing, smi.codes_left), ([(0x80, 0x55)], [TWO], 0))
+                    self.assertEqual(set(smi.installed), {THREE})
+                self.assertEqual(result, before)
+
+    def test_failed_notification_in_a_call(self):
+        """A notification that fails during a call is that call's, and does not count for the entry"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(build(GUID_HANDLER, self.BUSY, bits))
+                smi = runner.smi(ONE)
+                self.assertEqual([name for name, _ in smi.notifications], [THREE])
+                self.assertEqual((report.exit_code(result), report.smi_code(smi, bits)), (0, 2))
+                lines = report.smi_lines(smi, ONE, bits, False)
+                for text in ('Notification for %s: returned' % THREE, 'Port 80h: 55h', 'Installed: protocol ' + THREE,
+                             'Not found: protocol ' + TWO):
+                    self.assertTrue([line for line in lines if line.startswith('Handler: ' + text)], (text, lines))
+
+    def test_made_up_by_a_needed_drivers_handler(self):
+        """The handler of a driver before the module is called too, and what is made up for it is listed"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    u32 value = 0;
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    return table->ports.read(&table->ports, 1, 0x1234, 1, &value);
+}'''
+        body = '''
+    void* handle = 0;
+    table = smm;
+    CHECK(smm->handler(on_smi, &ONE, &handle) == 0);
+    handle = 0;
+    return smm->install(&handle, &TWO, 0, 0);'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                module = build('return 0;', bits=bits)
+                image = images.volume([file(ONE, images.SMM_DRIVER, module, inside=push(TWO)),
+                                       file(TWO, images.SMM_DRIVER, build(body, more, bits))], 0x80000)
+                runner, result = self.run_one(module, image)
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                smi = runner.smi(ONE)
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertEqual([(name, times) for name, times in smi.made_up.items() if '1234' in name],
+                                 [('port 1234h', 1)])
+
+    def test_call_after_one_that_ended_in_the_middle(self):
+        """A notification that faults ends its call. The next call gets its notifications as if nothing had been"""
+        more = '''
+static Smm* table;
+static System* all;
+static void* event;
+static int count, is_bad;
+static void on_signal(void* event, void* context)
+{
+    (void)event; (void)context;
+    count += is_bad ? *(volatile int*)0x10 : 1;
+}
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    (void)handle; (void)context; (void)bytes;
+    is_bad = *(u8*)buffer;
+    all->boot->signal(event);
+    return (size)count;
+}'''
+        body = 'all = system; CHECK(boot->event(0x200, 8, on_signal, 0, &event) == 0);' + GUID_HANDLER
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(body, more, bits)
+                endings = [runner.smi(ONE, content).ending for content in (b'\0', b'\1', b'\0')]
+                self.assertEqual([ending.kind for ending in endings], ['returned', 'fault', 'returned'])
+                self.assertEqual((endings[0].value, endings[2].value), (1, 2))
+
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""
         accesses = [smm.Access('read', 0x1000, 4, None, 1)]
-        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', accesses, {}, False, 0)
+        called = smm.Smi(machine.Ending('returned', 0, 0, ''), b'', accesses, {}, False, 0, [], {}, [], [], 0, [])
         lines = report.smi_lines(called, ONE, 32, False)
         self.assertIn('Outside: read 4 bytes at 1000h, from unknown code', lines)
 

@@ -2,6 +2,7 @@
 """Runs a DXE driver with the services that the DXE core would give it"""
 import collections
 import contextlib
+import copy
 import dataclasses
 import struct
 import time
@@ -103,7 +104,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self._make_machine(module.bits, seconds)
         self.handles, self.drivers, self.running, self.loaded = handles.Handles(), [], [], {}
         self.pools, self.map_key, self.count = {}, 0, 0
-        self.installed, self.found, self.calls, self.watched = [], [], collections.Counter(), {}
+        self.found, self.calls, self.watched = [], collections.Counter(), {}
         self.guids, self.unmet = {}, []
         self._checking = None  # Whether the module is the driver whose dependencies the core checks now, if one is
         self._asking = False  # Whether the stack is being read now to tell who called a service
@@ -121,10 +122,16 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 ending = ending._replace(reason='%s, in the driver %s' % (ending.reason, other.file.title))
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
-        return Result(ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found,
-                      dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
-                      self.stand_ins, dict(self.machine.made_up), self.machine.ignored_writes, module.bits,
-                      dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before, self.codes_left)
+        return Result(*map(copy.copy, (  # A call that comes later changes nothing in it
+            ending, self.endings, self.statuses, self.codes, self.used, self.installed, self.found, dict(self.calls),
+            self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others, self.stand_ins,
+            dict(self.machine.made_up), self.machine.ignored_writes, module.bits, dict(self.machine.made_up_before),
+            self.stand_ins_before, self.endings_before, self.codes_left)))
+
+    def _start_notes(self):
+        super()._start_notes()
+        self.installed = []
+        self.endings = []  # The (cause, Ending) of each notification of the module that ran
 
     def _file_of(self, data):
         """The file of the module. Another file can have the same bytes, so the one named by its GUID is preferred"""
@@ -175,6 +182,14 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return super()._unmet(file)
         finally:
             self._checking = checking
+
+    @contextlib.contextmanager
+    def _each_call(self):
+        """An earlier call can have ended in the middle of a notification, with others due behind it"""
+        self.level, self.chain, self.running = events.APPLICATION, 0, [self.main]
+        self._forget_due()
+        with super()._each_call():
+            yield
 
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
@@ -735,12 +750,12 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             if pointer:
                 self.machine.put(pointer, 0)
         driver.before = self.machine.depth, self.machine.kept()
-        level, depth = (self.level, self.chain), len(self.running)
+        before, depth = (self.level, self.chain), len(self.running)
         self.running.append(driver)
 
         def after(value):
             del self.running[depth:]
-            self.level, self.chain = level
+            self.level, self.chain = before
             if value & self._error(0):
                 self._unload_image(handle)
             return self._run_due(lambda: value)

@@ -14,15 +14,17 @@ LATER_BOOT_MODE = 0  # What the HOBs tell drivers that run after PEI
 
 def exit_code(result):
     """The same rule for all phases: the entry of a module and all its notifications have to return without an error"""
-    endings = [result.ending, *(ending for _, ending in result.notifications)]
-    is_fine = all(one.kind == 'returned' and not statuses.is_error(one.value, result.bits) for one in endings)
+    return _code_of([result.ending, *(ending for _, ending in result.notifications)], result.bits)
+
+
+def _code_of(endings, bits):
+    is_fine = all(one.kind == 'returned' and not statuses.is_error(one.value, bits) for one in endings)
     return RETURNED if is_fine else ENDED_OTHERWISE
 
 
 def smi_code(called, bits):
-    """The same rule as for the entry: the handler has to return without an error"""
-    is_fine = called.ending.kind == 'returned' and not statuses.is_error(called.ending.value, bits)
-    return RETURNED if is_fine else ENDED_OTHERWISE
+    """The same rule for the handler and the notifications that came while it ran"""
+    return _code_of([called.ending, *(ending for _, ending in called.notifications)], bits)
 
 
 def smi_lines(called, which, bits, given):
@@ -46,7 +48,10 @@ def smi_lines(called, which, bits, given):
         lines.append('Outside: %d more accesses are not listed' % called.left_out)
     if given and not called.read_buffer:
         lines.append('The handler never read the buffer')
-    return lines
+    lines += ['Handler: ' + line for line in _notifications_text(called.notifications, bits) + _codes_text(
+        called.statuses, called.codes, called.codes_left)]
+    lines += ['Handler: Installed: protocol ' + guid for guid in called.installed]
+    return lines + ['Handler: Not found: protocol ' + guid for guid in called.missing]
 
 
 def text_of(ending, bits):
@@ -74,12 +79,18 @@ def _shown(text):
                    else letter.encode('unicode_escape').decode('ascii') for letter in text)
 
 
-def _codes_text(result):
+def _codes_text(status_codes, ports, left):
     lines = ['Status code: %Xh of the type %Xh%s' % (value, kind, ' (%d times)' % times if times > 1 else '')
-             for (kind, value), times in result.statuses.items()] + ['Port %Xh: %Xh' % one for one in result.ports]
-    if result.codes_left:
-        lines.append('Port 80h: %d more codes are not listed' % result.codes_left)
+             for (kind, value), times in status_codes.items()] + ['Port %Xh: %Xh' % one for one in ports]
+    if left:
+        lines.append('Port 80h: %d more codes are not listed' % left)
     return lines
+
+
+def _notifications_text(notifications, bits):
+    """Notifications of events give no status, and those of SMM do"""
+    return ['Notification for %s: %s' % (name, 'returned' if ending[:2] == ('returned', 0) else text_of(ending, bits))
+            for name, ending in notifications]
 
 
 def _services_text(result, what):
@@ -91,7 +102,7 @@ def _services_text(result, what):
 
 def _pei_text(result):
     lines = ['Notification for %s: %s' % (guid, text_of(ending, result.bits)) for guid, ending in result.notifications]
-    lines += _codes_text(result) + ['Boot mode: %Xh' % result.boot_mode]
+    lines += _codes_text(result.statuses, result.ports, result.codes_left) + ['Boot mode: %Xh' % result.boot_mode]
     lines += ['Installed: PPI ' + guid for guid in result.ppis]
     lines += ['Left: HOB of the type %Xh with %s' % (kind, content.hex() or 'nothing') for kind, content in result.hobs]
     return lines + _services_text(result, 'PPI')
@@ -100,9 +111,7 @@ def _pei_text(result):
 def _dxe_text(result):
     names = {driver.guid: '%s (%s)' % (driver.guid, driver.name) if driver.name else driver.guid
              for driver in result.drivers}
-    # Notifications of events give no status, and those of SMM do
-    lines = ['Notification for %s: %s' % (name, 'returned' if ending[:2] == ('returned', 0) else
-                                          text_of(ending, result.bits)) for name, ending in result.notifications]
+    lines = _notifications_text(result.notifications, result.bits)
     lines += ['Notification of a driver before: %s, for %s: %s' % (names.get(guid, guid), cause,
                                                                     text_of(ending, result.bits))
               for cause, ending, guid in result.notifications_before]
@@ -112,7 +121,7 @@ def _dxe_text(result):
     if result.unmet is None:  # No tree says what the module needs, so nothing is known about it
         lines += ['Depends on: unknown, as no tree of the image says what the module needs']
     lines += ['Depends on: protocol %s, which nobody installs' % guid for guid in result.unmet or []]
-    lines += _codes_text(result)
+    lines += _codes_text(result.statuses, result.ports, result.codes_left)
     lines += ['Installed: protocol ' + guid for guid in result.installed]
     lines += ['Found: protocol %s of %s' % (guid, names.get(provider, provider) or 'the emulator')
               for guid, provider in result.found]

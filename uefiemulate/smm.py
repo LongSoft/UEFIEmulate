@@ -59,7 +59,9 @@ MOST_ACCESSES = 1000
 Access = collections.namedtuple('Access', 'kind address size place times')
 # How the handler ended, what the buffer holds after the call, and the Accesses
 # made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
-Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out')
+# codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone
+Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out codes statuses installed '
+                                    'missing codes_left notifications')
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -389,13 +391,10 @@ class Smm(dxe.Dxe):
             raise ValueError(self._nothing_for(which, is_number))
         size = self.machine.registers.size
         try:
-            base = self.machine.allocate(size + len(buffer))  # The size of the buffer, and then the buffer
+            base = self._put_new(len(buffer).to_bytes(size, 'little') + buffer)
         except NoMemory:
             raise ValueError('there is no room in memory for a buffer of %d bytes' % len(buffer)) from None
-        self.machine.put(base, len(buffer))
         data = base + size if buffer else 0
-        if buffer:
-            self.machine.write(data, buffer)
         saved = {}
         for name, value in (registers or {}).items():
             if name.upper() not in REGISTER_NUMBERS:
@@ -412,7 +411,7 @@ class Smm(dxe.Dxe):
         self._left_out = 0  # Accesses that are counted, and not listed
         self._told_of_more = False  # Whether the log has been told that more values were read than are followed
         self._listening = self.machine.listen(self._on_step, self._on_access)
-        made_before = dict(self.machine.made_up)
+        made_before = self._all_made_up()
         try:
             with self._each_call(), self._in_smm():
                 try:
@@ -429,10 +428,14 @@ class Smm(dxe.Dxe):
                 else:
                     self.machine.ports[SMI_PORT] = port
         outside = [Access(*key, times) for key, times in self._seen.items()]
-        made = {name: times - made_before.get(name, 0) for name, times in self.machine.made_up.items()
-                if times > made_before.get(name, 0)}
-        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made, self._read_buffer,
-                   self._left_out)
+        made_up = dict(self._all_made_up() - made_before)
+        return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
+                   self._left_out, self.codes, self.statuses, self.installed, self.missing, self.codes_left,
+                   self.endings)
+
+    def _all_made_up(self):
+        """The handler can be one of a driver before the module, so what is made up for those counts too"""
+        return collections.Counter(self.machine.made_up) + collections.Counter(self.machine.made_up_before)
 
     def _handlers_for(self, which):
         """(handle, Handler) of the handlers for a software SMI with this number, or for this GUID"""
@@ -473,7 +476,8 @@ class Smm(dxe.Dxe):
                 arguments = (handle, self._put_new(one.context), buffer, buffer_size)
             else:
                 arguments = (handle, 0, data, base)
-            ending = self.machine.call(one.function, *arguments)
+            with self._running(self.owners[handle]):
+                ending = self.machine.call(one.function, *arguments)
             if ending.kind != 'returned':
                 break
             if ending.value == SUCCESS or statuses.is_error(ending.value, self.machine.bits):

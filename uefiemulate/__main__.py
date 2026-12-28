@@ -283,11 +283,15 @@ def run(arguments):
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except ValueError as error:
         raise Unusable(error) from None
+    called = not_called = result = None
     try:
         result = runner.run(found.module)
         called = runner.smi(smi, buffer, dict(registers)) if smi is not None else None
     except ValueError as error:
-        raise Unusable('%s: %s' % (a.module, error), report.WRONG_FILE) from None
+        if result is None or report.exit_code(result) == report.RETURNED:
+            word = report.WRONG_ARGUMENTS if result else report.WRONG_FILE
+            raise Unusable('%s: %s' % (a.module, error), word) from None
+        not_called = error  # The result of the entry can say why
     finally:
         runner.close()
     code = report.exit_code(result)
@@ -300,6 +304,8 @@ def run(arguments):
         print(report.as_text(result))
         if called is not None:
             print('\n'.join(report.smi_lines(called, smi, result.bits, bool(buffer))))
+        if not_called:
+            print('Not called: %s' % not_called)
     return code
 
 
