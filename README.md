@@ -138,7 +138,8 @@ among the other drivers of the image:
 
 Many of them fail without their hardware. What they did until then stays, and the output says how each one ended, except
 for a needed driver that takes too long: the run starts again without it, and the output lists it as ending at the
-limit. No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a
+limit. In an image with many of these, a run can take many minutes, as each one adds its 50 seconds and those of the
+drivers before it. Ctrl-C ends the run, but without a result. No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a
 tree of the image, the output says "Depends on: unknown" instead.
 
 ## What the result means
