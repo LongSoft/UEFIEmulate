@@ -86,11 +86,15 @@ def parse(content):
 
 def _rows(content):
     """(number, bytes, whether they can be an object with the end of a line) of each line"""
-    *whole, rest = content.split(b'\n')
-    for number, row in enumerate(whole, 1):
+    start = number = 0
+    while start < len(content):
+        end, number = content.find(b'\n', start), number + 1
+        if end < 0:
+            yield number, content[start:], False
+            return
+        row = content[start:end]
         yield number, row, row[:1] == b'{' and row[-1:] == b'}' and b'\r' not in row
-    if rest:
-        yield len(whole) + 1, rest, False
+        start = end + 1
 
 
 def streams(content):

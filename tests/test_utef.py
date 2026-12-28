@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+import tracemalloc
 import unittest.mock
 
 import schema
@@ -176,6 +177,18 @@ class Lines(Case):
         self.assertEqual(self.read(first + deep + self.RUN), ([True, False], False))
         self.assertEqual(self.read(first + b'{"kind":"end","x-a":"' + b'a' * (1 << 20) + b'"}\n' + self.RUN),
                          ([True, False], False))
+
+    def test_lines_are_taken_one_by_one(self):
+        """What is wrong in the first line is told without memory for all the others"""
+        first = self.RUN.splitlines(True)[0]
+        for content, found in ((b'\n' * 4000000, ([True], False)), (first + b'\n' * 4000000, ([True], False)),
+                               (self.RUN + b'\n' * 4000000, ([False], True))):
+            tracemalloc.start()
+            try:
+                self.assertEqual(self.read(content), found)
+                self.assertLess(tracemalloc.get_traced_memory()[1], 1000000)
+            finally:
+                tracemalloc.stop()
 
     def test_cut_off(self):
         first, last = self.RUN.splitlines(True)
