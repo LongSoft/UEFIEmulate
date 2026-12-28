@@ -9,9 +9,9 @@ import uuid
 import zlib
 
 from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, BadPointer, Ending, NoMemory
-from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, NOT_FOUND,
-                               OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, BadPointer, Ending, NoMemory, TooManyPlaces
+from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, LOAD_ERROR,
+                               NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
 BOOT, RUNTIME = b'BOOTSERV', b'RUNTSERV'  # The signatures of the tables
 LOADED_IMAGE_REVISION = 0x1000
@@ -697,8 +697,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             if loader.load(data).bits != self.machine.bits:
                 return self._error(UNSUPPORTED)
             driver = self._load(caller.name, data, file or caller.file, needed.DXE)
-        except loader.DamagedModule:
-            return self._error(UNSUPPORTED)
+        except (loader.DamagedModule, TooManyPlaces):
+            return self._error(LOAD_ERROR)
         except NoMemory:
             return self._error(OUT_OF_RESOURCES)
         self.loaded[driver.handle] = driver

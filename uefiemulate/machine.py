@@ -124,6 +124,10 @@ class NoMemory(Exception):
     """The module has taken all that there was"""
 
 
+class TooManyPlaces(ValueError):
+    """A module has more places to watch than the engine takes"""
+
+
 class _TimeOver(Exception):
     """The time of a call ended while the emulator worked for it"""
 
@@ -371,8 +375,8 @@ class Machine:
                 hooks.append((address + at, handler, None))
                 at = content.find(code, at + 1)
         if len(hooks) > MOST_PLACES:
-            raise ValueError('it has %d places in its code that would each get a hook, more than the %d '
-                             'the engine takes' % (len(hooks), MOST_PLACES))
+            raise TooManyPlaces('it has %d places in its code that would each get a hook, more than the %d '
+                                'the engine takes' % (len(hooks), MOST_PLACES))
         for at, handler, data in hooks:
             self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, at, at)
 

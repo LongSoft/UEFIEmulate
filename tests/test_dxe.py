@@ -278,6 +278,25 @@ class Modules(drivers.Drivers):
                 runner, result = self.run_one(drivers.build(body, more, bits))
                 self.assertEqual(result.ending[:2], ('returned', 0), 'line %d' % (result.ending.value - drivers.FAILED))
 
+    def test_load_image_of_a_file_that_is_none(self):
+        """One that is damaged, and one with more places that need a hook than the engine takes: the status is a load
+        error, and the module goes on"""
+        for bits in self.BITS:
+            small = drivers.build('return more[0];', 'static volatile u8 more[8400] = { [0 ... 8399] = 0xA5 };', bits)
+            at = small.index(bytes([0xA5]) * 8400)
+            more = 'static u8 FILE[] = { %s };' % ', '.join(str(byte) for byte in small)
+            body = '''
+    void* copy = 0;
+    for (volatile u32 i = 0; i < 8400; i++) FILE[%d + i] = i & 1 ? 0x32 : 0x0F;
+    CHECK(boot->load(0, self, 0, FILE, sizeof(FILE), &copy) == ERROR(LOAD) && !copy);
+    CHECK(boot->load(0, self, 0, FILE, 100, &copy) == ERROR(LOAD) && !copy);
+    for (volatile u32 i = 0; i < 8400; i++) FILE[%d + i] = 0;
+    CHECK(boot->load(0, self, 0, FILE, sizeof(FILE), &copy) == 0 && copy);
+    return 0;''' % (at, at)
+            with self.subTest(bits=bits):
+                result = self.run_one(drivers.build(body, more, bits))[1]
+                self.assertEqual(result.ending[:2], ('returned', 0), 'line %d' % (result.ending.value - drivers.FAILED))
+
     def test_tables(self):
         """Their headers are as the specification says"""
         self.check('''

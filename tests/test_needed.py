@@ -155,6 +155,13 @@ class Needed(drivers.Drivers):
                 result = self.run_one(module, images.volume(files, 0x10000))[1]
                 self.assertEqual((self.ran(result), result.unmet), ([(TWO, ONE, 'fault')], [ONE]))
 
+    def test_needed_driver_with_too_many_places(self):
+        """It has more places that need a hook than the engine takes. The module still runs"""
+        more = 'static volatile u16 more[4200] = { [0 ... 4199] = 0x320F }; more[1]++; '
+        for result in self.run_with('return 5;', push(ONE), (TWO, more + INSTALL % 'ONE', None)):
+            self.assertEqual((result.ending[:2], self.ran(result)), (('returned', 5), [(TWO, ONE, 'fault')]))
+            self.assertIn('places', result.drivers[0].ending.reason)
+
     def test_time_of_the_module(self):
         """It gets as much as the drivers before it took, as they all have to run again if that isn't enough"""
         wait = 'for (volatile u32 i = 0; i < %d; i++);'

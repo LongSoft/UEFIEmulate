@@ -100,7 +100,7 @@ enum { DATA = 4, FREE = 7 };
 enum { ALL_HANDLES, BY_NOTIFY, BY_PROTOCOL };
 enum { BY_HANDLE = 1, GET = 2, TEST = 4, BY_CHILD = 8, BY_DRIVER = 16, EXCLUSIVE = 32 };
 #define ERROR(n) ((size)1 << (sizeof(size) * 8 - 1) | (n))
-enum { INVALID = 2, UNSUPPORTED = 3, TOO_SMALL = 5, NOT_READY = 6, RESOURCES = 9 };
+enum { LOAD = 1, INVALID = 2, UNSUPPORTED = 3, TOO_SMALL = 5, NOT_READY = 6, RESOURCES = 9 };
 enum { NOT_FOUND = 14, DENIED = 15, STARTED = 20 };
 
 static const Guid ONE = { 0x11110000, 0, 0x4000, { 0x80 } }, TWO = { 0x22220000, 0, 0x4000, { 0x80 } };

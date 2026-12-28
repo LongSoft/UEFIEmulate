@@ -4,7 +4,7 @@ import collections
 import uuid
 
 from uefiemulate import depex, loader
-from uefiemulate.machine import Ending, NoMemory
+from uefiemulate.machine import Ending, NoMemory, TooManyPlaces
 from uefiemulate.tree import COMBINED_SMM_DRIVER, DXE_DEPEX, DXE_DRIVER, SMM_DEPEX, SMM_DRIVER
 
 A_PRIORI = 'FC510EE7-FFDC-11D4-BD41-0080C73C8881'  # The file with the list of drivers that run before all others
@@ -178,7 +178,7 @@ class Needed:
             if loader.load(file.module).bits != self.machine.bits:
                 return Ending('fault', 0, 0, 'it is for another kind of processor')
             return self._run(self._load(file.guid, file.module, file, phase))
-        except loader.DamagedModule as error:
+        except (loader.DamagedModule, TooManyPlaces) as error:
             return Ending('fault', 0, 0, str(error))
         except NoMemory as error:
             return Ending('fault', 0, 0, 'no memory is left for %s' % error)
