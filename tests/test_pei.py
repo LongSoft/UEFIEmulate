@@ -2,6 +2,7 @@
 import hashlib
 import os
 import time
+import tracemalloc
 import unittest.mock
 
 import images
@@ -286,6 +287,32 @@ static const Guid NEWER = { 0x5473C07A, 0x3DCB, 0x4DCA, { 0xBD, 0x6F, 0x1E, 0x96
             self.assertEqual(list(result.statuses), [(2, 0x4711)])
             self.assertEqual(result.ports, [(0x80, 0x42), (0x80, 0x43)])
             self.assertEqual(result.services, {'ReportStatusCode': 1})
+
+    def test_many_ppis_and_notifications(self):
+        """Each notification is for each PPI, and the pairs are only made one after another"""
+        more = '''
+static size told(Pei pei, Descriptor* what, void* ppi) { (void)pei; (void)what; (void)ppi; return 0; }
+static Descriptor ppis[3000], calls[3000];'''
+        body = '''
+    for (int i = 0; i < 3000; i++) {
+        size last = i == 2999 ? LAST : 0;
+        ppis[i].flags = last | PPI;
+        calls[i].flags = last | %s;
+        ppis[i].guid = calls[i].guid = &ONE;
+        calls[i].what = (void*)told;
+    }
+    (*pei)->notify(pei, calls);
+    (*pei)->install(pei, ppis);
+    return 0;'''
+        for kind in ('DISPATCH', 'CALLBACK'):
+            with self.subTest(kind=kind):
+                tracemalloc.start()
+                try:
+                    for result in self.results(body % kind, more, seconds=1):
+                        self.assertEqual(result.ending.kind, 'limit')
+                    self.assertLess(tracemalloc.get_traced_memory()[1], 100000000)
+                finally:
+                    tracemalloc.stop()
 
     def test_kept_status_codes_have_a_limit(self):
         body = 'for (u32 i = 0; i < 500; i++) (*pei)->report(pei, 2, i, 0, 0, 0); return 0;'

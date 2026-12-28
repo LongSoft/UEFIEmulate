@@ -61,7 +61,7 @@ class Pei(phase.Phase):
         module = loader.load(data)
         self._make_machine(module.bits, seconds)
         self.boot_mode = self.options.boot_mode
-        self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], [], set(), set()
+        self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], collections.deque(), set(), set()
         self.endings, self.inside, self.starts_again = phase.Kept(), [], False
         module = self._place(module, data)
         file = self.flash.file_around(data) or self._make_file(module, data)
@@ -83,7 +83,7 @@ class Pei(phase.Phase):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""
         ending = self._call(None, module.entry, file, self.services)
         if self.starts_again:
-            ending = self._notify_until(ending, lambda: self.waiting.pop(0) if self.waiting else None)
+            ending = self._notify_until(ending, self._next_waiting)
             if ending.kind == 'returned':
                 if not module.is_fixed:
                     module = self._put_into_memory(data)
@@ -162,7 +162,8 @@ class Pei(phase.Phase):
 
     def _next_notification(self):
         """The (notification, PPI) to run next. The ones whose PPI nobody installed come last, with a stand-in for it"""
-        if not self.waiting:
+        due = self._next_waiting()
+        if due is None:
             others = [n for n in self.notifications if n.descriptor not in self.told]
             if not others:
                 return None
@@ -171,19 +172,35 @@ class Pei(phase.Phase):
                 ppis = self._volume_ppis(guid)
             else:
                 ppis = [self._stand_in(guid)]
-            self._announce([(n, ppi) for n in others if n.guid == guid for ppi in ppis], can_wait=True)
-        return self.waiting.pop(0)
+            self.waiting.append((n, ppi) for n in others if n.guid == guid for ppi in ppis)
+            due = self._next_waiting()
+        return due
 
-    def _announce(self, due, can_wait=False):
-        """Runs those that don't wait before the service returns, one after another"""
-        self.told.update(n.descriptor for n, _ in due)
-        self.waiting += [(n, ppi) for n, ppi in due if can_wait or n.can_wait]
-        return self._run_now([(n, ppi) for n, ppi in due if not can_wait and not n.can_wait])
+    def _next_waiting(self):
+        """The first (notification, PPI) of those that wait, or None"""
+        while self.waiting:
+            due = next(self.waiting[0], None)
+            if due is not None:
+                self.told.add(due[0].descriptor)
+                return due
+            self.waiting.popleft()
+        return None
+
+    def _announce(self, notifications, ppis):
+        """Runs those that don't wait before the service returns, one after another. Each notification is for each PPI
+        with its GUID, and as those can be millions of pairs, a pair is only made when it is its turn"""
+        def pairs(notifications):
+            return ((n, ppi) for n in notifications for ppi in ppis if ppi.guid == n.guid)
+        later = [n for n in notifications if n.can_wait]
+        if later:
+            self.waiting.append(pairs(later))
+        return self._run_now(pairs([n for n in notifications if not n.can_wait]))
 
     def _run_now(self, due):
-        if not due:
+        notification, ppi = next(due, (None, None))
+        if notification is None:
             return SUCCESS
-        notification, ppi = due[0]
+        self.told.add(notification.descriptor)
         self.inside.append(notification.guid)
         shown, self.shown = self.shown, {}
 
@@ -191,7 +208,7 @@ class Pei(phase.Phase):
             self.inside.pop()
             self.shown = shown
             self.endings.append((notification.guid, Ending('returned', value, notification.function, '')))
-            return self._run_now(due[1:])
+            return self._run_now(due)
         return self.machine.invoke(notification.function, (self.services, notification.descriptor, ppi.address), after)
 
     def _descriptors(self, address):
@@ -237,14 +254,14 @@ class Pei(phase.Phase):
     def _install(self, _, address):
         new = [Ppi(guid, descriptor, ppi) for descriptor, _, guid, ppi in self._descriptors(address)]
         self.ppis += new
-        return self._announce([(n, ppi) for n in self.notifications for ppi in new if n.guid == ppi.guid])
+        return self._announce(self._asked_for({ppi.guid for ppi in new}), new)
 
     def _reinstall(self, _, old, new):
         for i, ppi in enumerate(self.ppis):
             if ppi.descriptor == old:
                 descriptor, _, guid, address = self._descriptors(new)[0]
                 self.ppis[i] = Ppi(guid, descriptor, address)
-                return self._announce([(n, self.ppis[i]) for n in self.notifications if n.guid == guid])
+                return self._announce(self._asked_for({guid}), [self.ppis[i]])
         return self._error(NOT_FOUND)
 
     def _locate(self, _, guid, instance, descriptor, interface):
@@ -265,7 +282,11 @@ class Pei(phase.Phase):
         new = [Notification(guid, descriptor, function, not flags & CALLBACK)
                for descriptor, flags, guid, function in self._descriptors(address)]
         self.notifications += new
-        return self._announce([(n, ppi) for n in new for ppi in self.ppis if ppi.guid == n.guid])
+        guids = {n.guid for n in new}
+        return self._announce(new, [ppi for ppi in self.ppis if ppi.guid in guids])
+
+    def _asked_for(self, guids):
+        return [n for n in self.notifications if n.guid in guids]
 
     # Boot mode, HOBs and memory
 
