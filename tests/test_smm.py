@@ -7,7 +7,7 @@ import drivers
 import images
 import trees
 from drivers import ONE, THREE, TWO, error
-from test_needed import AND, END, push
+from test_needed import AND, COPY, END, push
 from uefiemulate import machine, report, smm, tree
 from uefiemulate.machine import PAGE
 from uefiemulate.smm import Handler
@@ -801,6 +801,23 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 endings = [runner.smi(ONE, content).ending for content in (b'\0', b'\1', b'\0')]
                 self.assertEqual([ending.kind for ending in endings], ['returned', 'fault', 'returned'])
                 self.assertEqual((endings[0].value, endings[2].value), (1, 2))
+
+    def test_flags_after_a_faulted_call(self):
+        """A call has the same result before and after one that faulted with the flag for strings set"""
+        more = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    (void)handle; (void)context; (void)bytes;''' + COPY + '''
+    if (*(u8*)buffer) __asm__ volatile("std; ud2");
+    return to[0] == 1 && to[1] == 2 && to[2] == 3 ? 0 : 1;
+}'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, more, bits)
+                first, second, third = (runner.smi(ONE, content) for content in (b'\0', b'\1', b'\0'))
+                self.assertEqual((first.ending[:2], second.ending.kind), (('returned', 0), 'fault'))
+                self.assertEqual(first, third)
 
     def test_codes_do_not_add_up_over_calls(self):
         """Each call that shows one code is no loop, however many calls there are"""

@@ -53,6 +53,9 @@ IDLE = re.compile(rb'(?:\xF3?\x90'  # PAUSE and NOP
                   rb')*', re.DOTALL)
 FLOATS = (*(x86.UC_X86_REG_FP0 + i for i in range(8)), x86.UC_X86_REG_FPSW)  # The MMX registers are parts of them
 VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(16))  # Half as many for 32-bit code
+# What a module finds in the control registers of the FPU and of SSE, by the UEFI specification
+FPU_CONTROL, SSE_CONTROL = {32: 0x27F, 64: 0x37F}, 0x1F80
+FLAGS = 2  # At the start of a call: only the one that is always set
 
 Registers = collections.namedtuple('Registers', 'mode size result upper count stack place arguments shadow others')
 REGISTERS = {
@@ -251,6 +254,9 @@ class Machine:
         self.uc.hook_add(unicorn.UC_HOOK_INSN, self._on_cpuid, None, 1, 0, x86.UC_X86_INS_CPUID)
         if bits == 32:
             self._make_segments()
+        self.uc.reg_write(x86.UC_X86_REG_FPCW, FPU_CONTROL[bits])
+        self.uc.reg_write(x86.UC_X86_REG_MXCSR, SSE_CONTROL)
+        self._before = None  # The state of the processor before a call that did not return
 
     def close(self):
         """Frees the memory, which is a lot. Nothing works any more behind this"""
@@ -590,7 +596,18 @@ class Machine:
         return Ending('limit', 0, self.place, 'it was still running after %g s' % self.seconds)
 
     def call(self, address, *arguments):
-        """Runs a function until it returns, or until its time is over"""
+        """Runs a function until it returns, or until its time is over. The processor stays as the function leaves it,
+        but only if it returns: one that ends in the middle leaves nothing behind"""
+        if self._before is not None:
+            self.uc.context_restore(self._before)
+        self._before = self.uc.context_save()
+        self.uc.reg_write(x86.UC_X86_REG_EFLAGS, FLAGS)
+        ending = self._call(address, *arguments)
+        if ending.kind == 'returned':
+            self._before = None
+        return ending
+
+    def _call(self, address, *arguments):
         self._frames.clear()
         self._ending = None
         self._enter(STACK_TOP, END, address, arguments)

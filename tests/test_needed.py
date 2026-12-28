@@ -77,6 +77,13 @@ class Candidates(unittest.TestCase):
 
 INSTALL = 'void* handle = 0; return boot->install(&handle, &%s, 0, 0);'
 LOCATE = 'void* it; return boot->locate(&%s, 0, &it);'
+# Three bytes, with the instruction whose direction is a flag
+COPY = '''
+    u8 from[3] = { 1, 2, 3 }, to[3] = { 0 };
+    void *source = from, *target = to;
+    size count = 3;
+    __asm__ volatile("rep movsb" : "+S"(source), "+D"(target), "+c"(count) : : "memory");
+'''
 PORTS = ('static void out8(u16 p, u8 v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(p)); }'
          'static u8 in8(u16 p) { u8 v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }')
 
@@ -193,6 +200,31 @@ class Needed(drivers.Drivers):
         for result in self.run_with('return 0;', push(ONE), (TWO, 'return 0;', None), alone=True, stand_ins={ONE: 0},
                                     first=[TWO]):
             self.assertEqual((result.unmet, result.stand_ins, result.stand_ins_before), ([], [ONE], []))
+
+    def after_a_fault(self, wrong, body):
+        """Runs this body behind a driver that installs what the module needs, does what is wrong, and faults"""
+        for result in self.run_with(COPY + body, push(ONE), (TWO, '''
+    void* handle = 0;
+    size value;
+    (void)value;
+    boot->install(&handle, &ONE, 0, 0);
+    %s
+    __asm__ volatile("ud2");
+    return 0;''' % wrong, None)):
+            self.assertEqual(self.ran(result), [(TWO, ONE, 'fault')])
+            self.assertEqual(result.ending[:2], ('returned', 0))
+
+    def test_flags_of_a_driver_that_faulted(self):
+        """The module starts with the flags that a caller has to give it, so strings go upwards"""
+        self.after_a_fault('__asm__ volatile("std");', 'return to[0] == 1 && to[1] == 2 && to[2] == 3 ? 0 : 1;')
+
+    def test_control_registers_of_a_driver_that_faulted(self):
+        """What it turned off in the processor is on for the module, and it does not stop at each instruction"""
+        for wrong in ('mov %%cr4, %0; and $-0x201, %0; mov %0, %%cr4', 'mov %%cr0, %0; or $8, %0; mov %0, %%cr0',
+                      'pushf; pop %0; or $0x100, %0; push %0; popf'):
+            with self.subTest(wrong=wrong):
+                self.after_a_fault('__asm__ volatile("%s" : "=&r"(value));' % wrong,
+                                   '__asm__ volatile("movaps %%xmm0, %%xmm1" : : : "xmm1"); return 0;')
 
     def test_loop_before_the_module(self):
         """A driver before the module that shows the same codes again and again is in a loop, as the module would be.

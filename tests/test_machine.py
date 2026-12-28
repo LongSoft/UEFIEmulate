@@ -97,6 +97,51 @@ class MachineTest(unittest.TestCase):
         return machine.call(entry, *arguments)
 
 
+class Processor(MachineTest):
+    def test_dec_before_rdtsc(self):
+        """In 32-bit code, the bytes that are prefixes for 64 bits are instructions of their own"""
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                machine, entry = self.machine('''
+    u32 count = 5, low, high;
+    __asm__ volatile("dec %%ecx; rdtsc" : "+c"(count), "=a"(low), "=d"(high));
+    return count;''', bits)
+                self.assertEqual(machine.call(entry)[:2], ('returned', 4))
+                self.assertEqual(machine.made_up, {'time stamp counter': 1})
+
+    def test_dec_loop_is_no_idle_loop(self):
+        """A loop that counts down in a register ends"""
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                body = '''
+    u32 count = 200000;
+    __asm__ volatile("1: dec %%eax; test %%eax, %%eax; jnz 1b" : "+a"(count));
+    return count;'''
+                self.assertEqual(self.run_code(body, bits=bits, seconds=5)[:2], ('returned', 0))
+
+    def test_rdmsr_with_a_prefix(self):
+        """A prefix that changes nothing is a part of the instruction"""
+        for bits, prefix in ((64, '0x48'), (64, '0x66'), (32, '0x66')):
+            with self.subTest(bits=bits, prefix=prefix):
+                machine, entry = self.machine('''
+    u32 low = 1, high = 0;
+    __asm__ volatile(".byte %s, 0x0f, 0x30; xor %%%%eax, %%%%eax; .byte %s, 0x0f, 0x32"
+                     : "+a"(low), "+d"(high) : "c"(0x277));
+    return low;''' % (prefix, prefix), bits)
+                written = []
+                machine.msrs[0x277] = lambda value: written.append(value) if value is not None else 0x1234
+                self.assertEqual(machine.call(entry)[:2], ('returned', 0x1234))
+                self.assertEqual(written, [1])
+
+    def test_controls_of_floating_point(self):
+        """They are what the UEFI specification says that a module finds"""
+        for bits, control in ((32, 0x27F), (64, 0x37F)):
+            with self.subTest(bits=bits):
+                body = 'u16 one; u32 two; __asm__ volatile("fnstcw %0; stmxcsr %1" : "=m"(one), "=m"(two));' \
+                       'return two << 16 | one;'
+                self.assertEqual(self.run_code(body, bits=bits)[:2], ('returned', 0x1F80 << 16 | control))
+
+
 class Endings(MachineTest):
     def test_returns(self):
         for bits in (32, 64):
