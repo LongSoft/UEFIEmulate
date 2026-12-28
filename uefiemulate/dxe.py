@@ -9,8 +9,8 @@ import uuid
 import zlib
 
 from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import (FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, BadPointer, Ending, NoMemory, Pools,
-                                 TooManyPlaces)
+from uefiemulate.machine import (FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, STACK, STACK_TOP, BadPointer, Ending, NoMemory,
+                                 Pools, TooManyPlaces)
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, LOAD_ERROR,
                                NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
@@ -113,6 +113,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         self.pools, self.map_key, self.count = Pools(), 0, 0
         self.found, self.calls, self.watched = phase.KeptOnce(), collections.Counter(), {}
         self.guids = {}
+        # {place on the stack: (return address, Driver)} of the functions of other drivers that the module called
+        self.entered = {}
         self.unmet, self.unmet_because = None, ''  # None: nothing is known
         self._checking = None  # Whether the module is the driver whose dependencies the core checks now, if one is
         self._asking = False  # Whether the stack is being read now to tell who called a service
@@ -318,6 +320,10 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._now()
         finally:
             self._asking = False
+        # A function whose last instruction is a jump into the service left the return address of its own caller there
+        entered, driver = self.entered.get(stack, (None, None))
+        if entered == address:
+            return driver
         return next((driver for driver in self.drivers if driver.holds(address)), self._now())
 
     def _now(self):
@@ -430,8 +436,13 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             self.watched[address] = (guid, number)
 
     def _note_call(self, address):
+        stack = self.machine.stack
+        self.entered.pop(stack, None)  # That of an earlier function
         if self._is_main():
             self.calls[self.watched[address]] += 1
+            back = self._pointer_at(stack)
+            if back is not None and STACK <= stack < STACK_TOP:
+                self.entered[stack] = back, self._driver_at(address)
 
     # Memory
 

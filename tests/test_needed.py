@@ -535,6 +535,31 @@ static void* mine[] = { (void*)by_service, (void*)by_itself };'''
                     self.assertEqual(ending.kind, 'fault')
                     self.assertTrue(ending.reason.endswith(', in the driver ' + THREE), ending.reason)
 
+    def test_function_that_ends_with_a_jump_into_a_service(self):
+        """What the service does counts for the driver that the function belongs to, and later calls for the module"""
+        more = '''
+static Boot* all;
+static void* place;
+static __attribute__((naked)) size leave(void* to, void* a, void* b, size c) { __asm__ volatile("jmp *%s"); }
+static void* mine[] = { (void*)leave };'''
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                other = drivers.build('void* h = 0; (void)all; (void)place; return boot->install(&h, &ONE, 0, mine);',
+                                      more % ('4(%esp)' if bits == 32 else '%rcx'), bits)
+                code = '''
+    size (**it)(void* to, void* a, void* b, size c) = 0;
+    void* found;
+    CHECK(boot->locate(&ONE, 0, (void**)&it) == 0);
+    it[0](JUMP, 0, 0, 0);
+    CHECK(boot->locate(&FOUR, 0, &found) != 0);
+    return 0;'''.replace('JUMP', '(void*)boot->free_pool')
+                module = drivers.build(code, bits=bits)
+                image = images.volume([file(TWO, module, push(ONE)), file(THREE, other)], 0x40000)
+                result = self.run_one(module, image)[1]
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                self.assertEqual(result.services, {'LocateProtocol': 2})
+                self.assertEqual((result.missing, result.calls), ([FOUR], {(ONE, 0): 1}))
+
     def test_writes_to_flash_by_a_driver_before(self):
         """They are not the module's"""
         write = '*(volatile u32*)0xFFFFFFF0 = 1; '
