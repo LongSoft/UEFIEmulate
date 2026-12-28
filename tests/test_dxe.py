@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause
-import unittest
+import unittest.mock
 
 import drivers
 import images
 from drivers import ONE, THREE, TWO
-from uefiemulate import dxe, loader, pei
+from uefiemulate import dxe, loader, machine, pei
 
 
 class Memory(drivers.Drivers):
@@ -56,6 +56,50 @@ class Memory(drivers.Drivers):
     boot->copy(it, eleven, 2);
     CHECK(code() == 11);
     return 0;''')
+
+    COPIED = '''
+    static const u8 code[] = { %s };
+    void* it = 0;
+    boot->pool(DATA, 100, &it);
+    for (size i = 0; i < sizeof(code); i++) ((volatile u8*)it)[i] = code[i];
+    %s'''
+
+    def test_copied_code_is_watched(self):
+        """Code that a module puts into other memory by itself reads the same registers and the same time"""
+        read_msr = '0xB9, 0x77, 2, 0, 0, 0x0F, 0x32, 0xC3'  # mov ecx, 277h; rdmsr; ret
+        read_time = '0x0F, 0x31, 0xC3'  # rdtsc; ret
+        body = self.COPIED % (read_msr, 'return ((int (*)(void))it)() == 0x1234 ? 0 : 1;')
+        for result in self.check(body, msrs={0x277: 0x1234}):
+            self.assertEqual(result.made_up, {})
+        body = self.COPIED % (read_time, '''
+    for (int i = 0; i < 3; i++) ((int (*)(void))it)();
+    return (size)((int (*)(void))it)();''')
+        first, second = self.results(body), self.results(body)
+        for one, other in zip(first, second):
+            self.assertEqual((one.ending.kind, one.made_up), ('returned', {'time stamp counter': 4}))
+            self.assertEqual(one.ending, other.ending)
+
+    def test_copied_code_that_is_replaced(self):
+        """The place of an instruction that needs help can hold another one later"""
+        body = self.COPIED % ('0x0F, 0x31, 0xC3', '''
+    ((int (*)(void))it)();
+    ((volatile u8*)it)[0] = 0xB0;  /* mov al, 31h; ret */
+    return (((int (*)(void))it)() & 0xFF) == 0x31 ? 0 : 1;''')
+        for result in self.check(body):
+            self.assertEqual(result.made_up, {'time stamp counter': 1})
+
+    def test_endless_loop_in_copied_code(self):
+        """It is seen at once, as one in a module is"""
+        for result in self.results(self.COPIED % ('0xF3, 0x90, 0xEB, 0xFC', '((void (*)(void))it)(); return 0;')):
+            self.assertEqual(result.ending.kind, 'loop')
+
+    def test_too_many_places_in_copied_code(self):
+        """The limit for the code of a module holds for this code too"""
+        body = self.COPIED % ('0x0F, 0x31, ' * 3 + '0xC3', '((void (*)(void))it)(); return 0;')
+        with unittest.mock.patch.object(machine, 'MOST_PLACES', 2):
+            for result in self.results(body):
+                self.assertEqual(result.ending.kind, 'fault')
+                self.assertIn('places in copied code', result.ending.reason)
 
     def test_pool(self):
         """There is always enough if everything is given back"""

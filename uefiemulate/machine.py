@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """One processor with its memory, on which functions of a module run. What a real machine would have and this one
 doesn't is made up, and each such place is named in `made_up`"""
+import bisect
 import collections
 import contextlib
 import gc
@@ -261,6 +262,9 @@ class Machine:
         self.uc.reg_write(x86.UC_X86_REG_FPCW, FPU_CONTROL[bits])
         self.uc.reg_write(x86.UC_X86_REG_MXCSR, SSE_CONTROL)
         self._before = None  # The state of the processor before a call that did not return
+        self._watched, self._copied = [], set()  # The (start, end) of the code of modules, and the places in other code
+        self._starts_anew = False  # Whether the engine only stopped to get hooks for such code
+        self.uc.hook_add(unicorn.UC_HOOK_EDGE_GENERATED, self._on_new_block)
 
     def close(self):
         """Frees the memory, which is a lot. Nothing works any more behind this"""
@@ -391,17 +395,50 @@ class Machine:
     def watch(self, address, size):
         """Finds the instructions for MSRs, the time and random numbers in this code, as the engine has no other way to
         know what they are used for, and the jumps of loops that look endless"""
-        content = self.read(address, size)
-        hooks = [(address + moving.start(), self._on_time if moving.group(1) else self._on_chance,
-                  len(moving.group(1) or b'')) for moving in MOVING[self.bits].finditer(content)]
-        hooks += [(address + at, self._on_jump, content[at]) for at in _idle_loops(content, self.bits)]
-        hooks += [(address + found.start(), self._on_wrmsr if found.group(1) == WRMSR else self._on_rdmsr, None)
-                  for found in FOR_MSRS[self.bits].finditer(content)]
-        if len(hooks) > MOST_PLACES:
+        places = self._places(self.read(address, size))
+        if len(places) > MOST_PLACES:
             raise TooManyPlaces('it has %d places in its code that would each get a hook, more than the %d '
-                                'the engine takes' % (len(hooks), MOST_PLACES))
-        for at, handler, data in hooks:
-            self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, at, at)
+                                'the engine takes' % (len(places), MOST_PLACES))
+        for at, handler, data in places:
+            self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, address + at, address + at)
+        bisect.insort(self._watched, (address, address + size))
+
+    def _places(self, content):
+        """[(place, handler, data)] of what watch() looks for in this code"""
+        found = [(one.start(), self._on_time if one.group(1) else self._on_chance, len(one.group(1) or b''))
+                 for one in MOVING[self.bits].finditer(content)]
+        found += [(one.start(), self._on_wrmsr if one.group(1) == WRMSR else self._on_rdmsr, None)
+                  for one in FOR_MSRS[self.bits].finditer(content)]
+        return found + [(at, self._on_jump, content[at]) for at in _idle_loops(content, self.bits)]
+
+    def _on_new_block(self, uc, block, _before, _):
+        """The engine is about to run code that it didn't know, or that changed. A module can put code into other
+        memory by itself, so what watch() did not see is looked at here. The engine then has to start at this block
+        anew, as it asks for hooks only while it translates"""
+        address = block.pc
+        number = bisect.bisect_left(self._watched, (address + 1,))  # Of those that start up to here
+        if number and address < self._watched[number - 1][1] or FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+            return
+        places = [(address + at, handler, data) for at, handler, data in self._places(self._peek(address, block.size))
+                  if address + at not in self._copied]
+        if not places:
+            return
+        if len(self._copied) + len(places) > MOST_PLACES:
+            self.stop('fault', 0, 'it has more than %d places in copied code that would each get a hook' % MOST_PLACES)
+        else:
+            self._copied.update(at for at, *_ in places)
+            for at, handler, data in places:
+                handler = handler if handler == self._on_jump else self._on_copied
+                self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, at, at)
+            self._starts_anew = True
+        uc.emu_stop()
+
+    def _on_copied(self, uc, address, size, _):
+        """An instruction of copied code that needs help, if it is still there"""
+        for at, handler, data in self._places(self._peek(address, size)):
+            if at == 0 and handler != self._on_jump:
+                handler(uc, address, size, data)
+                break
 
     def _get(self, values, number, name, size=8):
         self._changes += 1
@@ -653,11 +690,15 @@ class Machine:
         """Runs until something happens. Returns whether that was the end of the time, or None if it has to go on"""
         if seconds <= 0:
             return True
+        self._starts_anew = False
         try:
             with _Alarm(seconds, self.uc.emu_stop) as alarm:
                 self.uc.emu_start(self.place, END)
         except unicorn.UcError as error:
             self._settle(error)
+            return None
+        if self._starts_anew:
+            self.uc.ctl_flush_tb()
             return None
         return alarm.is_over
 
@@ -749,8 +790,11 @@ class Machine:
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, on_write)]
         try:
             while not found and not self._ending and self.place != END and len(states) < LOOK_STEPS:
+                self._starts_anew = False
                 try:
                     self._steps(LOOK_STEPS - len(states))
+                    if self._starts_anew:
+                        continue
                     if not self._ending and self.place != END and len(states) < LOOK_STEPS:
                         self._ending = self._halted()
                 except unicorn.UcError as error:
