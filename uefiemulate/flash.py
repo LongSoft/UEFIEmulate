@@ -52,9 +52,9 @@ class Flash:
                 machine.map('flash', start, self.image[start - self.base:end - self.base], is_flash=True)
 
     def map_registers(self, machine):
-        """Those that lie in the middle of a large flash"""
-        if self.base < REGISTERS:
-            machine.device('registers', REGISTERS, REGISTERS_END)
+        """Those that lie in the middle of a large flash, or over its beginning"""
+        if self.base < REGISTERS_END:
+            machine.device('registers', max(self.base, REGISTERS), REGISTERS_END)
 
     def offset(self, address):
         """The place in the image, or None"""
@@ -79,14 +79,17 @@ class Flash:
             for i in range(bisect.bisect_right(self._places[offset], behind), len(found)):
                 yield found[i]
 
-    def file_around(self, data):
-        """The address of the file that has these bytes in it, or None"""
-        place = self.image.find(data)
-        for address in sorted(self._all_places):
+    def file_around(self, data, guid=''):
+        """The address of the file that has these bytes in it, or None. The one with this GUID is preferred, as another
+        can have the same bytes"""
+        found = []
+        for address, name, _ in sorted(file for files in self._files.values() for file in files):
             start, size = volumes.content(self.image, address - self.base)
-            if start <= place and place + len(data) <= start + size:
-                return address
-        return None
+            if self.image.find(data, start, start + size) >= 0:
+                if not guid or name == guid:
+                    return address
+                found.append(address)
+        return found[0] if found else None
 
     def section(self, file, kind):
         """The address of what the first section of a kind has behind its header, or None"""

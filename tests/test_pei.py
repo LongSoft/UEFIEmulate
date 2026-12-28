@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import hashlib
 import os
+import struct
 import time
 import tracemalloc
 import unittest.mock
@@ -679,6 +680,53 @@ class Flash(Pei):
                     result = runner.run(code)
                     self.assertEqual(result.ending[:2], ('returned', value), result.ending.reason)
                     self.assertEqual(result.ignored_writes, ignored)
+
+    def small_te(self, bits, place):
+        """A TE file for this place, whose code returns 55h. Its base is far in front of it, as its header is cut"""
+        code, cut, size = b'\xb8\x55\0\0\0\xc3', 0x1B8, 40
+        first = cut + size
+        return struct.pack('<2sHBBHIIQ16x', b'VZ', {32: 0x14C, 64: 0x8664}[bits], 1, 0xB, cut, first, first,
+                           place + size - cut) + struct.pack('<8s4I12xI', b'.text', len(code), first, len(code), first,
+                                                             0x60000020) + code
+
+    def check_place(self, bits, place_in_volume):
+        """Runs a small module that starts at a place of the only volume, which is the whole image"""
+        size, headers = 0x10000, 0x48 + 24 + 4
+        code = self.small_te(bits, FOUR_GB - size + place_in_volume)
+        files = [images.file(ONE, images.PEIM, images.section(images.TE, code))]
+        if place_in_volume > headers:
+            files.insert(0, images.file(TWO, images.RAW, bytes(place_in_volume - headers - 24)))
+        image = images.volume(files, size, images.FFS2)
+        self.assertEqual(image.index(code), place_in_volume)
+        runner = pei.Pei(image, pei.Options(), lambda line: None)
+        self.addCleanup(runner.close)
+        self.assertEqual(runner.run(code).ending[:3], ('returned', 0x55, machine.END))
+        self.assertIn('the module runs in the flash', ' '.join(self.lines_of(image, code)))
+
+    def lines_of(self, image, code):
+        lines = []
+        runner = pei.Pei(image, pei.Options(), lines.append)
+        self.addCleanup(runner.close)
+        runner.run(code)
+        return lines
+
+    def test_te_module_at_the_start_of_the_flash(self):
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                self.check_place(bits, 0x48 + 24 + 4)
+
+    def test_te_module_in_the_last_page(self):
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                self.check_place(bits, 0xFF64)
+
+    def test_registers_with_every_size_of_flash(self):
+        """Those of the chipset are there with each size, also if the flash begins in the middle of them"""
+        body = 'static const u32 places[] = { 0xFEC00000, 0xFED000F0, 0xFED40000, 0xFEE00030 }; u32 n = 0;' \
+               'for (int i = 0; i < 4; i++) n += *(volatile u32*)(size)places[i]; return n;'
+        for size in range(0x1000000, 0x1580000, 0x80000):
+            with self.subTest(size=hex(size)):
+                self.check(0, body, image=b'\x11' * size)
 
     def test_end_of_the_flash(self):
         """The volume top file ends at 4 GB, whatever comes behind it or in front of the image"""

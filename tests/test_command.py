@@ -723,6 +723,43 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         self.assertEqual(code, 1)
         self.assertIn('something else', errors)
 
+    def test_place_that_is_taken(self):
+        """Also one that is only taken later, as by a function of the emulator, or SMRAM"""
+        path = self.file('module.efi', self.module('return 0;'))
+        driver = self.file('driver.efi', test_smm.build('return 0;'))
+        for kind, module, *arguments in (
+                ('pei', path, '--at', '0'), ('pei', path, '--at', '1000'), ('pei', path, '--at', '20000'),
+                ('pei', path, '--at', '4F000'), ('pei', path, '--memory', '11000=5'),
+                ('pei', path, '--memory', '50000=5'), ('smm', driver, '--at', '20000000'),
+                ('smm', driver, '--at', '20FFF000')):
+            with self.subTest(kind=kind, arguments=arguments):
+                code, _, errors = self.run_it(module, *arguments, kind=kind)
+                self.assertEqual(code, 1)
+                self.assertRegex(errors, 'something else|below')
+        self.assertEqual(self.run_it(path, '--memory', '410=5')[0], 0)  # The system's data for old programs
+
+    def test_place_above_4_gb(self):
+        """The module is there, and nothing else. PEI has no memory there"""
+        body = 'return *(volatile u8*)(size)%s;'
+        for address, code in (('0x180000000', 2), ('0x300000000', 2), ('&entry', 0)):
+            path = self.file('driver.efi', drivers.build(body % address))
+            with self.subTest(address=address):
+                self.assertEqual(self.run_it(path, '--at', '200000000', kind='dxe')[0], code)
+        code, _, errors = self.run_it(self.file('module.efi', self.module('return 0;', 64)), '--at', '200000000')
+        self.assertEqual(code, 1)
+        self.assertIn('4 GB', errors)
+
+    def test_same_bytes_in_two_files(self):
+        """A module that is named by its GUID gets its own file, and not another with the same bytes"""
+        module = self.module('return file[2];')
+        files = [images.file(guid, images.PEIM, images.section(images.PE32, module)) for guid in (ONE, TWO)]
+        path = self.file('image.bin', images.volume(files, 0x20000, images.FFS2))
+        for guid, value in ((ONE, '11h'), (TWO, '22h')):
+            with self.subTest(guid=guid):
+                code, out, _ = self.run_it(guid, '--image', path)
+                self.assertEqual(code, 0)
+                self.assertIn('returned ' + value, out)
+
     def test_wrong_arguments(self):
         """One line on stderr, and no traceback"""
         module = self.file('module.efi', self.module('return 0;'))

@@ -6,7 +6,7 @@ import struct
 import uuid
 
 from uefiemulate import hobs, loader, phase, volumes
-from uefiemulate.flash import Flash  # noqa: F401, as programs that use this module look for it here
+from uefiemulate.flash import FOUR_GB, Flash  # noqa: F401, as programs that use this module look for Flash here
 from uefiemulate.machine import PAGE, Ending, NoMemory
 from uefiemulate.phase import (ALREADY_STARTED, DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES,
                                SUCCESS, WIDTHS, Service)
@@ -43,10 +43,12 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 @dataclasses.dataclass
 class Options(phase.Options):
     boot_mode: int = 0
+    # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
+    named: str = ''
 
-    def __init__(self, boot_mode=0, *options, **named):  # The boot mode comes first, so Options(0x11) sets it
-        super().__init__(*options, **named)  # Then the others, in the order of the fields of the phase
-        self.boot_mode = boot_mode
+    def __init__(self, boot_mode=0, *options, named='', **others):  # The boot mode is first, so Options(0x11) sets it
+        super().__init__(*options, **others)  # Then the others, in the order of the fields of the phase
+        self.boot_mode, self.named = boot_mode, phase.canonical_guid(named) if named else ''
 
 
 class Pei(phase.Phase):
@@ -64,7 +66,7 @@ class Pei(phase.Phase):
         self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], collections.deque(), set(), set()
         self.endings, self.inside, self.starts_again = phase.Kept(), [], False
         module = self._place(module, data)
-        file = self.flash.file_around(data) or self._make_file(module, data)
+        file = self.flash.file_around(data, self.options.named) or self._make_file(module, data)
         self._make_tables()
         try:
             ending = self._start(module, data, file)
@@ -112,9 +114,11 @@ class Pei(phase.Phase):
         wanted = self.options.address
         if wanted is not None:
             module = loader.load(data, wanted)
+            if module.base + len(module.content) > FOUR_GB:
+                raise ValueError('a PEI module has to be below 4 GB, and not at %Xh' % module.base)
         if wanted is None and module.is_flat and self.flash.holds(module.file, data):
             self.lines.append('the module runs in the flash, at %Xh' % module.file)
-            machine.watch(module.base, len(module.content))
+            machine.watch(module.file, len(data))  # A TE file has not all that its size in memory counts
         elif module.is_fixed or wanted is not None:
             taken.append(self._map_module(module))
         else:

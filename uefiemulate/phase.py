@@ -8,7 +8,7 @@ import uuid
 
 from uefiemulate import loader
 from uefiemulate.flash import FOUR_GB, Flash
-from uefiemulate.machine import PAGE, Machine, with_patience
+from uefiemulate.machine import FUNCTIONS, PAGE, Machine, with_patience
 
 SUCCESS, LOAD_ERROR, INVALID_PARAMETER, UNSUPPORTED, BAD_BUFFER_SIZE, BUFFER_TOO_SMALL = 0, 1, 2, 3, 4, 5
 NOT_READY, OUT_OF_RESOURCES = 6, 9
@@ -165,6 +165,8 @@ class Phase:
 
     def _map_module(self, module):
         """Puts a module where it wants to be. Returns the (start, end) of its pages"""
+        if module.base < FUNCTIONS:
+            raise ValueError('the module can not be at %Xh, as nothing is below %Xh' % (module.base, FUNCTIONS))
         first = module.base // PAGE * PAGE
         content = bytes(module.base - first) + module.content
         self.machine.map('module', first, content)
@@ -172,11 +174,11 @@ class Phase:
         return first, first + -(-len(content) // PAGE) * PAGE
 
     def _map_registers(self, taken):
-        """Puts registers around the flash and what else is `taken`, and where the user described some"""
+        """Puts registers around the flash and what else is `taken`, up to 4 GB, and where the user described some"""
         machine, start = self.machine, self.REGISTERS
         for first, end in sorted([(self.flash.base, FOUR_GB), *taken]):
-            if start < first:
-                machine.device('registers', start, first)
+            if start < min(first, FOUR_GB):
+                machine.device('registers', start, min(first, FOUR_GB))
             start = max(start, end)
         self.flash.map_registers(machine)
         others = {address // PAGE * PAGE for address in self.options.memory if not machine.is_device(address)}

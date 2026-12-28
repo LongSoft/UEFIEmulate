@@ -279,7 +279,7 @@ def runner_of(a, found, log):
     options = {'ports': dict(a.port), 'msrs': dict(a.msr), 'memory': dict(a.memory), 'stand_ins': dict(a.stand_in),
                'seconds': a.seconds, 'address': a.at}
     if a.kind == 'pei':
-        return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, **options), log)
+        return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid, **options), log)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
                    hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid)
     runner = smm.Smm if a.kind == 'smm' else dxe.Dxe

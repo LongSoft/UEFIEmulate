@@ -285,10 +285,13 @@ class Machine:
         self.uc.reg_write(x86.UC_X86_REG_CS, CODE)
 
     @staticmethod
-    def _claim(name, address, work):
+    def _claim(name, address, size, work):
+        """Runs what maps this area. The one for the functions is mapped later, as far as it is needed"""
         try:
+            if address < SEGMENTS + PAGE and address + size > FUNCTIONS:
+                raise ValueError
             work()
-        except unicorn.UcError:
+        except (unicorn.UcError, ValueError):
             raise ValueError('%s would lie over something else at %Xh' % (name, address)) from None
 
     def map(self, name, address, content, is_flash=False):
@@ -296,7 +299,7 @@ class Machine:
         size = -(-len(content) // PAGE) * PAGE
         if address % PAGE:
             raise ValueError('%s would start at %Xh, in the middle of a page' % (name, address))
-        self._claim(name, address, lambda: self.uc.mem_map(address, size))
+        self._claim(name, address, size, lambda: self.uc.mem_map(address, size))
         self.uc.mem_write(address, bytes(content))
         if is_flash:
             self._flash.append((address, size))
@@ -310,7 +313,7 @@ class Machine:
 
         def write(_uc, offset, _size, value, _):
             self._set(self.memory, start + offset, 'memory at %Xh' % (start + offset), value)
-        self._claim(name, start, lambda: self.uc.mmio_map(start, end - start, read, None, write, None))
+        self._claim(name, start, end - start, lambda: self.uc.mmio_map(start, end - start, read, None, write, None))
         self._devices.append((start, end))
         self.log('%s at %Xh to %Xh' % (name, start, end))
 

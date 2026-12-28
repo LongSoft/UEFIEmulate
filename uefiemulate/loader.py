@@ -12,7 +12,6 @@ SECTION_HEADER = struct.Struct('<8s6I2HI')
 RELOCATION_DIRECTORY = 5
 RELOCATIONS_REMOVED = 1  # A mark in the file header
 ABSOLUTE, HIGH, LOW, HIGH_LOW, DIR64 = 0, 1, 2, 3, 10  # Kinds of relocations. The first one is for alignment
-PAGE = 0x1000
 MOST_COPIED = 4  # Times its size in memory that all sections of a module together have, or they are over each other
 MAX_SIZE = 0x8000000  # No module comes near to it, and a damaged header can ask for all memory
 MAX_FILE_SIZE = 0xFFFF00  # What a file in a volume can hold, behind its headers
@@ -99,7 +98,7 @@ def _content(data, headers):
         raise DamagedModule('it would take %Xh bytes of memory' % max(end, size))
     if sum(file_size for _, _, file_size, _ in sections) > MOST_COPIED * size:
         raise DamagedModule('its sections lie over each other')
-    content = bytearray(-(-size // PAGE) * PAGE)
+    content = bytearray(size)
     header_bytes = data[:headers.headers_size - headers.moved]
     content[headers.moved:headers.moved + len(header_bytes)] = header_bytes
     for address, _, file_size, place in sections:
