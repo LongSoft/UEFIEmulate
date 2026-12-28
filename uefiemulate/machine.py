@@ -313,6 +313,7 @@ class Machine:
         self._before = None  # The state of the processor before a call that did not return
         self._hooked = set()  # The (address, whether it is a jump) of each instruction that has a hook
         self._copied = 0  # How many of them are not in a module as it was loaded
+        self._needs = {}  # What _on_place found for the bytes of an instruction
         self._starts_anew = False  # Whether the engine only stopped to get hooks for such code
         self.uc.hook_add(unicorn.UC_HOOK_EDGE_GENERATED, self._on_new_block)
 
@@ -528,10 +529,15 @@ class Machine:
 
     def _on_place(self, uc, address, size, _):
         """An instruction that needs help, if it is still there"""
-        for at, handler, data in self._places(self._peek(address, size)):
-            if at == 0 and handler != self._on_jump:
-                handler(uc, address, size, data)
-                break
+        content = bytes(self._peek(address, size))
+        if content not in self._needs:
+            if len(self._needs) >= MOST_PLACES:
+                self._needs.clear()
+            self._needs[content] = next(((handler, data) for at, handler, data in self._places(content)
+                                         if at == 0 and handler != self._on_jump), None)
+        if self._needs[content]:
+            handler, data = self._needs[content]
+            handler(uc, address, size, data)
 
     def _get(self, values, number, name, size=8):
         self._changes += 1

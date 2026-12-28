@@ -112,6 +112,16 @@ class Memory(drivers.Drivers):
         for result in self.results(self.COPIED % ('0xF3, 0x90, 0xEB, 0xFC', '((void (*)(void))it)(); return 0;')):
             self.assertEqual(result.ending.kind, 'loop')
 
+    def test_many_looks_at_the_clock(self):
+        """A driver that waits can read the time a million times, so what this instruction needs is found out once"""
+        with unittest.mock.patch.object(machine.Machine, '_places', autospec=True,
+                                        side_effect=machine.Machine._places) as places:
+            self.check('''
+    for (int i = 0; i < 1000; i++)
+        __asm__ volatile("rdtsc" : : : "eax", "edx", "cc");
+    return 0;''')
+        self.assertLess(places.call_count, 100)
+
     def test_loop_of_several_blocks(self):
         """Its jump back can be a block by itself, which doesn't make it a loop with nothing in it"""
         # mov ecx, 1000; again: dec ecx; jz end; jmp again; end: ret
