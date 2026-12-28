@@ -50,7 +50,8 @@ SMI_PORT = 0xB2  # Where a handler of a software SMI finds its number
 BUFFER = 'buffer'  # As the value of a register that the processor saved: the address of the buffer
 # Values that a handler read from the buffer, and that may be pointers. More than that are not followed
 MOST_TAKEN = 4096
-MOST_ACCESSES = 1000  # Accesses outside of SMRAM that are listed for a call. More are counted
+# Accesses outside of SMRAM that are listed for a call: so many reads, and so many writes and runs. More are counted
+MOST_ACCESSES = 1000
 
 # What a handler did outside of SMRAM: kind is 'read', 'write' or 'run' (a call of code), at address, with the size of
 # the access (0 for a call). place is the address of the instruction that did it, or BUFFER if the access is to the
@@ -407,6 +408,7 @@ class Smm(dxe.Dxe):
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
         self._span, self._data_range = (base, base + size + len(buffer)), (data, data + len(buffer))
         self._read_buffer = False  # Whether a read reached the bytes of the buffer, and not only its size
+        self._listed = {True: 0, False: 0}  # {whether they are reads: how many different accesses are listed}
         self._left_out = 0  # Accesses that are counted, and not listed
         self._told_of_more = False  # Whether the log has been told that more values were read than are followed
         self._listening = self.machine.listen(self._on_step, self._on_access)
@@ -504,11 +506,13 @@ class Smm(dxe.Dxe):
             self._note(kind, address, size, self._here)
 
     def _note(self, kind, address, size, place):
-        key = (kind, address, size, place)
-        if key in self._seen or len(self._seen) < MOST_ACCESSES:
-            self._seen[key] += 1
-        else:
-            self._left_out += 1
+        key, is_read = (kind, address, size, place), kind == 'read'
+        if key not in self._seen:
+            if self._listed[is_read] >= MOST_ACCESSES:
+                self._left_out += 1
+                return
+            self._listed[is_read] += 1
+        self._seen[key] += 1
 
     def _take_pointers(self, address, size):
         """What a read of the buffer got, as pointers. One read can get several of them"""
@@ -521,8 +525,11 @@ class Smm(dxe.Dxe):
 
     def _take(self, value):
         """Keeps a value that a handler read from the buffer, as a pointer that may be followed, in order"""
+        at = bisect.bisect_left(self._taken, value)
+        if self._taken[at:at + 1] == [value]:
+            return
         if len(self._taken) < MOST_TAKEN:
-            bisect.insort(self._taken, value)
+            self._taken.insert(at, value)
         elif not self._told_of_more:
             self._told_of_more = True
             self.machine.log('the handler read more than %d values from the buffer: the others are not followed'

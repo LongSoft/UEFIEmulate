@@ -70,9 +70,15 @@ class Phase:
     def run(self, data):
         """Runs the entry of a module, and then the notifications that it asked for"""
         result = with_patience(self.options.seconds, lambda seconds: (self._try(data, seconds), self.machine.seconds))
-        for line in self.lines:
-            self.log(line)
+        self._show_lines()
         return result
+
+    def _show_lines(self):
+        """Gives the log the lines that it did not get yet"""
+        lines = self.lines[:]
+        self.lines.clear()
+        for line in lines:
+            self.log(line)
 
     def _try(self, data, seconds):
         raise NotImplementedError
@@ -80,12 +86,13 @@ class Phase:
     @contextlib.contextmanager
     def _each_call(self):
         """A call that is made after the run gets the time that the options give each call. The machine kept the time of
-        the try that ended the run, which can be the first, short one"""
+        the try that ended the run, which can be the first, short one. What the call logs is shown when it ends"""
         seconds, self.machine.seconds = self.machine.seconds, self.options.seconds
         try:
             yield
         finally:
             self.machine.seconds = seconds
+            self._show_lines()
 
     def _make_machine(self, bits, seconds):
         """A new one, on which nothing happened yet"""

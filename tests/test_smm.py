@@ -652,6 +652,40 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.ending[:2], ('returned', 0))
                 self.assertEqual((len(smi.outside), smi.left_out), (1000, 2000))
 
+    def test_many_reads_leave_room_for_writes(self):
+        """What a handler writes matters most, and is listed also after more reads than the list takes"""
+        body = '''
+    size i, end = *bytes - sizeof(size);
+    for (i = 0; i < end; i++) ((volatile u8*)buffer)[i];
+    **(volatile u32**)((u8*)buffer + end) = 1;
+    return 0;'''
+        for bits, smi in self.calls(body, [0] * 0x400 + [0x8000000]):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertIn(smm.Access('write', 0x8000000, 4, smm.BUFFER, 1), smi.outside)
+                self.assertGreater(smi.left_out, 0)
+
+    def test_one_value_read_often(self):
+        """A value that was read many times takes the place of one"""
+        body = '''
+    size i;
+    for (i = 0; i < 5000; i++) *(volatile size*)buffer;
+    **((volatile u32**)buffer + 1) = 1;
+    return 0;'''
+        for bits, smi in self.calls(body, [0x8000000, 0x20800000]):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+                self.assertIn(smm.Access('write', 0x20800000, 4, smm.BUFFER, 1), smi.outside)
+
+    def test_log_of_a_call(self):
+        """What a call has to say reaches the log when it ends, one time"""
+        body = 'size i; for (i = 0; i < *bytes / sizeof(size); i++) ((volatile size*)buffer)[i]; return 0;'
+        for bits, smi in self.calls(body, [0x8000000 + i * PAGE for i in range(4097)]):
+            with self.subTest(bits=bits):
+                self.assertEqual(smi.ending[:2], ('returned', 0))
+        # self.log is that of the last one
+        self.assertEqual(len([line for line in self.log if 'read more than 4096 values' in line]), 1)
+
     def test_report_of_an_access_whose_place_is_unknown(self):
         """An access that the emulator did not place still gets its line, and the report does not stop"""
         accesses = [smm.Access('read', 0x1000, 4, None, 1)]
