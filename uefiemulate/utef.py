@@ -42,7 +42,7 @@ def read(content, data=None):
     if any(line['kind'] == 'problem' for line in lines):
         if len(lines) != 1 or end['exit'] == 'done':
             raise Refused('a problem is the only thing that a stream can have, and its work was not done')
-        data = None
+        data = utef_tree.check_problem(start, data)
     else:
         data = _check_content(start, lines, end, data)
     if len(found) > 1:

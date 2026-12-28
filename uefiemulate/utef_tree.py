@@ -25,7 +25,7 @@ def place_of(line):
 def check(start, lines, data):
     """Raises Refused. Returns the content of the data file, or None if the stream names none. `data` is that content,
     the path of the file, or None if there is none"""
-    content = _data(start, data) if 'data' in start else None
+    content = _data(start, data)
     items = Items(start)
     for line in lines:
         if line['kind'] == 'item':
@@ -34,6 +34,13 @@ def check(start, lines, data):
             raise Refused('a message is about an item that is not there, or stands before it')
     items.finish()
     return content
+
+
+def check_problem(start, data):
+    """As check() does it, for a tree without items because of a problem"""
+    if 'data' in start and start['data']['size'] != start['image']['size']:
+        raise Refused(OTHER_SIZE)
+    return _data(start, data)
 
 
 def _content_of_file(path, size):
@@ -55,6 +62,8 @@ def _content_of_file(path, size):
 
 
 def _data(start, data):
+    if 'data' not in start:
+        return None
     size, image_size = start['data']['size'], start['image']['size']
     if data is None:
         raise Refused('its data file is missing')

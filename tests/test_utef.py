@@ -362,6 +362,18 @@ class Trees(Case):
             with self.subTest(kinds=[line['kind'] for line in lines][:4]):
                 self.refused(stream(*lines), self.data)
 
+    def test_problem_and_data(self):
+        """There are no items, so the data file has the image only"""
+        image = self.data[:4096]
+        named = {'sha256': hashlib.sha256(image).hexdigest(), 'size': 4096}
+        lines = {'kind': 'problem', 'text': 'A'}, dict(DONE, exit='wrong-file', exit_code=6)
+        content = stream(start('tree', image=named, data=named), *lines)
+        self.assertEqual(utef.read(content, image).data, image)
+        self.assertIn('missing', self.refused(content))
+        self.assertIn('hash', self.refused(content, image[1:] + b'A'))
+        self.assertIn('size', self.refused(stream(start('tree', image=named, data=self.lines[0]['data']), *lines),
+                                           self.data))
+
     def test_long_paths(self):
         index = self.at('0.0.0.0')
         self.refused(self.changed(index, path='0.' + '9' * 5000), self.data)
