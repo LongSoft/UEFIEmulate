@@ -170,13 +170,16 @@ class Lines(Case):
             line = b'{"x-a":' + opened * count + b'0' + closed * count + b'}\n'
             self.assertEqual(self.read(first + line + last + self.RUN), ([True, False], False))
 
-    def test_end_that_is_wrong(self):
-        """It ends its stream all the same, so that the next one can begin"""
-        first, _ = self.RUN.splitlines(True)
-        deep = b'{"kind":"end","x-a":' + b'[' * 64 + b']' * 64 + b'}\n'
-        self.assertEqual(self.read(first + deep + self.RUN), ([True, False], False))
-        self.assertEqual(self.read(first + b'{"kind":"end","x-a":"' + b'a' * (1 << 20) + b'"}\n' + self.RUN),
-                         ([True, False], False))
+    def test_line_over_a_limit_is_no_start_and_no_end(self):
+        """Nobody has to look into it, so it can't say what it is"""
+        first, last = self.RUN.splitlines(True)
+        for more in (b'[' * 64 + b']' * 64, b'"' + b'a' * (1 << 20) + b'"'):
+            start, end = (line[:-2] + b',"x-a":' + more + b'}\n' for line in (first, last))
+            with self.subTest(more=more[:2]):
+                self.assertEqual(self.read(first + end + self.RUN), ([True], False))
+                self.assertEqual(self.read(first + end + last + self.RUN), ([True, False], False))
+                self.assertEqual(self.read(start + last + self.RUN), ([True], False))
+                self.assertEqual(self.read(self.RUN + start + last), ([False], True))
 
     def test_lines_are_taken_one_by_one(self):
         """What is wrong in the first line is told without memory for all the others"""

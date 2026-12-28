@@ -12,11 +12,7 @@ PARTS = re.compile(r'"(?:[^"\\]|\\.)*"|[{\[\]}]|[^"{}\[\]]+|"', re.DOTALL)  # Of
 
 
 class Refused(ValueError):
-    """The stream can't be used, and why. For a line, `kind` is what it says that it is, as a line that is refused can
-    be the first or the last one of its stream all the same"""
-    def __init__(self, reason, kind=None):
-        super().__init__(reason)
-        self.kind = kind
+    """The stream can't be used, and why"""
 
 
 def _number(text):
@@ -49,39 +45,30 @@ def _load(text):
         raise Refused(NO_JSON) from None
 
 
-def _load_deep(text):
-    """(how deep the objects and lists in it are nested, the outermost one with a 0 for each that it has). Each is read
-    on its own, from the innermost ones on, so that no depth is too much and all of the text is checked"""
-    around, deepest, found = [[]], 0, None
-    for part in PARTS.findall(text):
-        if part in ('{', '['):
-            around.append([part])
-            deepest = max(deepest, len(around) - 1)
-        elif part in ('}', ']') and len(around) > 1:
-            found = _load(''.join(around.pop()) + part)
-            around[-1].append('0')
-        else:
-            around[-1].append(part)
-    if around != [['0']]:
-        raise Refused(NO_JSON)
-    return deepest, found
+def _is_too_deep(text):
+    """Whether its objects and lists are nested too deep. What looks like one in a text doesn't count"""
+    depth = 0
+    for part in PARTS.finditer(text):
+        if part.group() in ('{', '['):
+            depth += 1
+            if depth > MOST_DEPTH:
+                return True
+        elif part.group() in ('}', ']'):
+            depth -= 1
+    return False
 
 
 def parse(content):
-    """The object in a line, which begins with { and ends with }. Raises Refused"""
+    """The object in a line, which begins with { and ends with }. The limits come before all else. Raises Refused"""
+    if len(content) > MOST_LINE_BYTES:
+        raise Refused('it has more than %d bytes' % MOST_LINE_BYTES)
     try:
         text = content.decode('utf-8')
     except ValueError:
         raise Refused(NO_JSON) from None
-    depth, line = _load_deep(text) if text.count('{') + text.count('[') > MOST_DEPTH else (1, None)
-    if depth <= MOST_DEPTH:
-        line = _load(text)
-    kind = line.get('kind') if type(line.get('kind')) is str else None
-    if depth > MOST_DEPTH:
-        raise Refused('its objects and lists are nested more than %d deep' % MOST_DEPTH, kind)
-    if len(content) > MOST_LINE_BYTES:
-        raise Refused('it has more than %d bytes' % MOST_LINE_BYTES, kind)
-    return line
+    if text.count('{') + text.count('[') > MOST_DEPTH and _is_too_deep(text):
+        raise Refused('its objects and lists are nested more than %d deep' % MOST_DEPTH)
+    return _load(text)
 
 
 def _rows(content):
@@ -107,8 +94,8 @@ def streams(content):
             try:
                 line = parse(row)
             except Refused as error:
-                wrong = Refused('line %d: %s' % (number, error), error.kind)
-        kind = wrong.kind if wrong else line.get('kind')
+                wrong = Refused('line %d: %s' % (number, error))
+        kind = line.get('kind')  # A line that is refused has none, as it can't be trusted to say what it is
         if lines is None:
             if kind != 'start' and found:
                 return found, 'line %d and all behind it are no stream' % number
