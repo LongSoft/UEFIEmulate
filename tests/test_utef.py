@@ -407,7 +407,10 @@ class Shapes(Case):
     def test_packed(self):
         inside = self.item('0.0.0', 0x108, 8, 0x100, [(0, 0x10)])
         utef.read(self.tree(self.packed(), inside))
-        for lines in ((self.packed(inner=None), self.item('0.0.0', 0, 8)), (self.packed(inner=None), inside),
+        # What could not be unpacked can have items in its body, as it is
+        utef.read(self.tree(self.packed(inner=None), self.item('0.0.0', 0, 8), self.item('0.0.1', 8, 8)))
+        for lines in ((self.packed(inner=None), self.item('0.0.0', 8, 9)), (self.packed(inner=None), inside),
+                      (self.packed(inner=None), self.item('0.0.0', 0, 8), self.item('0.0.1', 4, 8)),
                       (self.packed(inner={'at': 0x101, 'size': 0x40}),),
                       (self.packed(inner={'at': 0xF0, 'size': 0x40}),),
                       (self.packed(inner={'at': 0x100, 'size': 1 << 32}),),

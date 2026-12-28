@@ -109,7 +109,7 @@ class Items:
         if around is None or int(row) != self.rows[above]:
             raise Refused('is out of order')
         self.rows[above] += 1
-        if 'continues' in around or 'packing' in around and 'inner' not in around:
+        if 'continues' in around:
             raise Refused('lies in one that has no items')
         if 'inner' in around:
             first, room = around['inner']['at'], around['inner']['size']
