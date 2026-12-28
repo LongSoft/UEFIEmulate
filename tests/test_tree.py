@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -219,6 +221,136 @@ class Damaged(unittest.TestCase):
         for count, text in ((100, 'nested'), (1100, 'path')):  # The format has a limit of its own for paths
             with self.subTest(count=count), self.assertRaisesRegex(tree.NoTree, text):
                 tree.read(*nested_sections(count))
+
+
+# Reads a tree in which the types of a volume, a file and a section are later ones, without the fields that writers give
+# them, and with free space that has no subtype
+LATER_READER = '''import sys
+sys.path[:0] = %r
+import json, images, trees
+from uefiemulate import tree
+content, data = trees.tree(images.volume([images.file(%r, 7, images.section(images.PE32, b'MZ one')),
+                                          images.file(%r, images.RAW, b'raw')], 0x10000))
+lines = [json.loads(line) for line in content.splitlines()]
+for line in lines:
+    new = {'0.0': 'later-volume', '0.0.0': 'later-file', '0.0.0.0': 'later-section', '0.0.1': 'free-space'}
+    if line.get('path') in new:
+        line['type'] = new[line['path']]
+        line.pop('subtype', None)
+        if line['type'] == 'free-space':
+            del line['number'], line['guid']
+found = tree.read(b''.join(json.dumps(line).encode() + b'\\n' for line in lines), data)
+print(found.files[0].module, found.problems)
+'''
+
+
+class NewTypes(unittest.TestCase):
+    """A later UEFIExtract has types of items that nobody knows here. What such an item could hide is named"""
+    def read(self, new, *files, known=(), **more):
+        """The tree of these files, in which the items at the paths in `new` have other types, and nothing that only
+        the types of today have. Those at the paths in `known` stay as they are and get the fields in `more`"""
+        content, data = trees.tree(images.volume(files, 0x10000))
+        lines = [json.loads(line) for line in content.splitlines()]
+        for line in lines:
+            item = line.get('item', line)  # A message points to one
+            if item.get('path') in new:
+                item['type'] = new[item['path']]
+                for name in ('number', 'guid', 'subtype'):
+                    item.pop(name, None)
+            if line.get('path') in known:
+                line.update(more)
+        return tree.read(b''.join(json.dumps(line).encode() + b'\n' for line in lines), data)
+
+    def test_file(self):
+        """A driver in it is no file here"""
+        found = self.read({'0.0.1': 'kind-of-file'}, driver(ONE, b'MZ one'), driver(TWO, b'MZ two'))
+        self.assertEqual([f.guid for f in found.files], [ONE])
+        self.assertEqual(len(found.problems), 1)
+        self.assertIn('kind-of-file', found.problems[0])
+        self.assertIn('0.0.1', found.problems[0])
+
+    def test_section(self):
+        """The module in it is not found, and the file that it belongs to is known"""
+        packed = images.packed(images.section(images.PE32, b'MZ one'))
+        found = self.read({'0.0.0.0': 'kind-of-section'}, images.file(ONE, images.DXE_DRIVER, packed))
+        self.assertIsNone(found.files[0].module)
+        self.assertEqual(len(found.problems), 1)
+        self.assertIn('kind-of-section', found.problems[0])
+        self.assertIn(ONE, found.problems[0])
+
+    def test_volume(self):
+        """All files in it are missing"""
+        found = self.read({'0.0': 'kind-of-volume'}, driver(ONE, b'MZ one'))
+        self.assertEqual((found.files, len(found.problems)), ([], 1))
+        self.assertIn('kind-of-volume', found.problems[0])
+
+    def test_fields_of_a_file(self):
+        """One without anything in it is named for its number, its GUID or its microcode"""
+        for name, value in (('number', 7), ('guid', TWO), ('microcode', '0x906ea')):
+            with self.subTest(name=name):
+                found = self.read({'0.0.1': 'kind-of-file'}, driver(ONE, b'MZ'), images.file(TWO, images.RAW, b'raw'),
+                                  known=('0.0.1',), **{name: value})
+                self.assertEqual(len(found.problems), 1)
+                self.assertIn('kind-of-file', found.problems[0])
+
+    def test_nothing_to_miss(self):
+        """An item without any of that is no problem, and so is one with a whole volume in it"""
+        self.assertEqual(self.read({'0.0.0.0.0': 'kind-of-gap'}, driver(ONE, b'\0\0\0\0MZ one')).problems, [])
+        found = self.read({'0': 'kind-of-image'}, driver(ONE, b'MZ one'))
+        self.assertEqual(([f.module for f in found.files], found.problems), ([b'MZ one'], []))
+
+    def test_packed_data_in_it(self):
+        """Nobody can say that it belongs to the known file around both, as the new item can be a file too"""
+        damaged = bytearray(images.packed(b'content'))
+        damaged[24:30] = bytes(6)
+        packed = images.packed(bytes(damaged))
+        around = images.file(FOUR, images.VOLUME, packed)
+        self.assertEqual([FOUR in one for one in self.read({}, around).problems], [True])
+        found = self.read({'0.0.0.0': 'kind-of-store'}, around)
+        about = [one for one in found.problems if 'zlib' in one]
+        self.assertEqual(len(about), 1)
+        self.assertNotIn(FOUR, about[0])
+        for text in ('0.0.0.0.0', 'kind-of-store', 'which file'):
+            self.assertIn(text, about[0])
+
+    def test_packed_data_in_a_harmless_item(self):
+        """Nothing else is said about such an item, so the message about the data names it"""
+        damaged = bytearray(images.packed(b'content'))
+        damaged[24:30] = bytes(6)
+        around = images.file(FOUR, images.VOLUME, images.packed(bytes(damaged)))
+        found = self.read({'0.0.0.0': 'kind-of-store', '0.0.0.0.0': 'free-space'}, around)
+        self.assertEqual(len(found.problems), 1)
+        self.assertNotIn(FOUR, found.problems[0])
+        for text in ('zlib', '0.0.0.0.0', 'kind-of-store', 'which file'):
+            self.assertIn(text, found.problems[0])
+
+    def test_schema_that_has_grown(self):
+        """The types that a later schema adds are found by what they are. Nothing more is asked of those of today, and
+        nothing at all of the new ones"""
+        with tempfile.TemporaryDirectory() as folder:
+            package = os.path.join(folder, 'uefiemulate')
+            shutil.copytree(os.path.dirname(tree.__file__), package, ignore=shutil.ignore_patterns('__pycache__'))
+            path = os.path.join(package, 'utef.schema.json')
+            with open(path, encoding='utf-8') as f:
+                schema = json.load(f)
+            rules = schema['$defs']
+            for kind in ('file', 'section', 'volume'):
+                rules['type']['enum'].append('later-' + kind)
+                rules['kinds-of-items']['properties'][kind]['enum'].append('later-' + kind)
+            for rule in rules['line-item']['allOf']:
+                if rule.get('then') == {'required': ['subtype']}:
+                    rule['if']['properties']['type']['enum'].append('free-space')
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(schema, f)
+            program = os.path.join(folder, 'read.py')
+            with open(program, 'w', encoding='utf-8') as f:
+                f.write(LATER_READER % ([folder, HERE], ONE, TWO))
+            done = subprocess.run([sys.executable, '-I', program], capture_output=True, text=True, timeout=60)
+            self.assertEqual((done.stdout, done.stderr), ("b'MZ one' []\n", ''))
+
+    def test_type_that_would_act_on_the_terminal(self):
+        with self.assertRaises(tree.NoTree):
+            self.read({'0.0.0': 'kind\x1b[2J'}, driver(ONE, b'MZ one'))
 
 
 class Extracting(unittest.TestCase):

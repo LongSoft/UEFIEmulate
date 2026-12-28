@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from uefiemulate import utef
+from uefiemulate.utef_fields import FILES, SECTIONS, TYPES, VOLUMES
 from uefiemulate.volumes import FILE_HEADER, LARGE_SECTION, LARGE_SECTION_HEADER, SECTION_HEADER
 
 DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12)
@@ -16,6 +17,7 @@ LARGE_SECTION_MARK = LARGE_SECTION.to_bytes(3, 'little')
 PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
 DEPEXES = {PEIM: PEI_DEPEX, DXE_DRIVER: DXE_DEPEX, SMM_DRIVER: SMM_DEPEX, COMBINED_SMM_DRIVER: SMM_DEPEX}
 SECONDS = 600  # A large image takes a few
+MARKS = frozenset(('number', 'guid', 'microcode'))  # The fields that only files, sections, volumes and microcode have
 MOST_NESTED_SECTIONS = 64  # Sections in sections. Those deeper make the tree unusable, as they are no real firmware
 IMAGE, STREAM_DATA = 'bios.bin', 'bios.utef.data'
 
@@ -139,16 +141,16 @@ def _tree(stream, data):
             raise NoTree('sections are nested more than %d deep' % MOST_NESTED_SECTIONS)
         return [Section(one, data, [*sections(one['path'], depth + 1), *(content(i) for i in inside[one['path']]
                                                                         if i['type'] == 'executable-image')])
-                for one in inside[path] if one['type'] == 'section']
+                for one in inside[path] if one['type'] in SECTIONS]
 
     files, volumes, places, known = [], [], {}, set()
     for item in items:
         path = item['path']
-        if item['type'] == 'volume':
+        if item['type'] in VOLUMES:
             places[path] = len(volumes)
             place = item['place'][0]['at'] if len(item['place']) == 1 else None
             volumes.append(Volume(item.get('guid', ''), [], content(item), place))
-        elif item['type'] == 'file' and path.rpartition('.')[0] in places:
+        elif item['type'] in FILES and path.rpartition('.')[0] in places:
             if utef.size_of(item) < FILE_HEADER:  # The header is read from the bytes of the file
                 raise NoTree('the file %s is shorter than its header' % path)
             volume = places[path.rpartition('.')[0]]
@@ -166,18 +168,43 @@ def _key(line):
     return utef.place_of(line), line['type']
 
 
+def _can_hide(items):
+    """The items of unknown types that can be a file, a section, a volume or an update of microcode. They have a field
+    that only those have, or a section without its file in them, or a file without its volume"""
+    by_path, found, seen = {item['path']: item for item in items}, set(), set()
+    for item in items:
+        path, kind = item['path'], item['type']
+        if kind not in TYPES and not MARKS.isdisjoint(item):
+            found.add(path)
+        around = FILES if kind in SECTIONS else VOLUMES if kind in FILES else None  # What it always lies in
+        above = path.rpartition('.')[0]
+        while around and above and (above, around) not in seen and by_path[above]['type'] not in around:
+            seen.add((above, around))
+            if by_path[above]['type'] not in TYPES:
+                found.add(above)
+            above = above.rpartition('.')[0]
+    return [item for item in items if item['path'] in found]
+
+
 def _problems(stream, items):
-    names = {item['path']: item for item in items if item['type'] == 'file'}
+    by_path = {item['path']: item for item in items}
     found = []
 
     def place(path):
-        """The file that an item belongs to, or its path"""
+        """The file that an item belongs to, or its path. An item of an unknown type around it can be a file too"""
         above = path
         while above:
-            if above in names and 'guid' in names[above]:
-                return names[above]['guid']
+            kind = by_path[above]['type']
+            if kind in FILES and 'guid' in by_path[above]:
+                return by_path[above]['guid']
+            if kind not in TYPES and above != path:
+                return '%s (nobody knows in which file, as %s has the unknown type %s)' % (path, above, kind)
             above = above.rpartition('.')[0]
         return path
+    for item in _can_hide(items):
+        path, where = item['path'], place(item['path'])
+        found.append('the item %s%s has the type %s, which is not known here. Files and modules in it can be missing'
+                     % (path, '' if where == path else ' in ' + where, item['type']))
     packed = [item for item in items if 'packing' in item and 'inner' not in item]
     for item in packed:
         found.append('data in %s is packed with %s, and could not be unpacked'

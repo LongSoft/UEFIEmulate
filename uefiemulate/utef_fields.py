@@ -8,13 +8,17 @@ from uefiemulate.utef_lines import LARGEST, Refused
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'utef.schema.json'), 'rb') as _file:
     _SCHEMA = json.load(_file)['$defs']
-# The types of items, and those of them that have a subtype. The format says that both are what its schema lists
-TYPES = frozenset(_SCHEMA['type']['enum'])
-WITH_SUBTYPE = next(frozenset(rule['if']['properties']['type']['enum']) for rule in _SCHEMA['line-item']['allOf']
-                    if rule.get('then') == {'required': ['subtype']})
+# The types of items that version 1 began with, and those of them that have a subtype. Neither list ever changes, and
+# only for these types it is checked which of the next fields are there
+FIRST_TYPES = frozenset(_SCHEMA['first-type']['enum'])
+WITH_SUBTYPE = frozenset(_SCHEMA['first-type-with-subtype']['enum'])
 NUMBERED = ('file', 'section')  # The types of items that have a number
 WITH_GUID = ('file', 'section', 'volume')
 MICROCODE = ('intel-microcode', 'amd-microcode')
+# All types that are known here, and what some of them are. A later schema has more
+TYPES = frozenset(_SCHEMA['type']['enum'])
+FILES, SECTIONS, VOLUMES = (frozenset(_SCHEMA['kinds-of-items']['properties'][kind]['enum'])
+                            for kind in ('file', 'section', 'volume'))
 MOST_TEXT, MOST_RANGES, MOST_ROWS = 65536, 32, 128
 MOST_FILE_BYTES = 1 << 32
 ROW = re.compile('0|[1-9][0-9]{0,%d}' % (len(str(LARGEST)) - 1))  # One of those in a path
@@ -94,11 +98,10 @@ GUID = _pattern('GUID', '[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}')
 NAME = _pattern('fixed name', '[a-z0-9]+(?:-[a-z0-9]+)*')
 CODE = _pattern('code of a message', '[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*')
 PATH = _form('path', lambda value: type(value) is str and _are_rows(value.split('.')))
-TYPE = _form('type of an item', lambda value: type(value) is str and value in TYPES)
 RANGE = Shape({'at': NUMBER, 'size': NUMBER})
 PLACE = _list_of(RANGE, MOST_RANGES)
 FILE = Shape({'sha256': SHA256, 'size': FILE_BYTES})
-POINTER = Shape({'place': PLACE, 'type': TYPE}, {'guid': GUID, 'path': PATH})  # What a line says to point to an item
+POINTER = Shape({'place': PLACE, 'type': NAME}, {'guid': GUID, 'path': PATH})  # What a line says to point to an item
 COVERAGE = Shape({'amount': _names('full', 'partial'), 'by': _names('signature', 'hash'),
                   'result': _names('invalid', 'not-verified', 'valid')})
 LEVEL = _names('info', 'warning', 'error')
@@ -106,11 +109,14 @@ LEVEL = _names('info', 'warning', 'error')
 
 def _item_rule(item):
     kind = item['type']
+    _no(item, 'name', 'guid' in item, 'is for items without a GUID')
+    if kind not in FIRST_TYPES:
+        return
     only(item, 'number', kind in NUMBERED, 'is for files and sections, and always there')
-    only(item, 'subtype', kind in WITH_SUBTYPE, 'is for the types that have some, and always there')
+    if kind in WITH_SUBTYPE and 'subtype' not in item:  # One that had none can have its first by now
+        raise Refused('subtype is missing')
     only(item, 'microcode', kind in MICROCODE, 'is for updates of microcode, and always there')
     _no(item, 'guid', kind not in WITH_GUID, 'is for files, sections and volumes')
-    _no(item, 'name', 'guid' in item, 'is for items without a GUID')
 
 
 def _module_rule(line):
@@ -144,6 +150,7 @@ def _hob_rule(line):
 
 def _refusal_rule(line):
     _no(line, 'error', line['reason'] != 'build', 'goes with the reason build')
+    _no(line, 'error', line.get('error') == 'needs-version3', 'was renamed to needs-newer-version')
     _no(line, 'missing', line.get('error') not in ('no-room', 'size-too-large'), 'goes with a lack of room')
 
 
@@ -158,7 +165,7 @@ MODULE = {'module': COUNT}
 GUID_FIELD, TIMES = {'guid': GUID}, {'times': NUMBER}
 KINDS = {
     'problem': Shape({'text': TEXT}),
-    'item': Shape({'path': PATH, 'place': PLACE, 'type': TYPE, 'at': NUMBER, 'header': NUMBER, 'body': NUMBER},
+    'item': Shape({'path': PATH, 'place': PLACE, 'type': NAME, 'at': NUMBER, 'header': NUMBER, 'body': NUMBER},
                   {'subtype': NAME, 'number': HEADER_NUMBER, 'tail': COUNT, 'alignment': COUNT, 'guid': GUID,
                    'name': TEXT, 'text': TEXT, 'packing': NAME, 'inner': RANGE, 'image_ranges': _list_of(RANGE, 2),
                    'continues': POINTER, 'address': HEX, 'microcode': HEX, 'coverage': COVERAGE, 'info': TEXT},
@@ -166,26 +173,18 @@ KINDS = {
     'message': Shape({'level': LEVEL, 'code': CODE, 'text': TEXT}, {'item': POINTER}),
     'remark': Shape({'level': _names('info', 'error'), 'text': TEXT}, {'line': COUNT, 'items': _list_of(POINTER)}),
     'resolved': Shape({'line': COUNT, 'items': _list_of(POINTER)}),
-    'refusal': Shape({'reason': _names('build', 'not-parsed', 'other-tree', 'new-message', 'not-linked', 'container',
-                                       'pfr-capsule')},
-                     {'error': _names('no-such-item', 'other-size', 'overlapping', 'items-dont-fill', 'not-packable',
-                                      'no-room', 'size-too-large', 'places-change', 'not-placeable', 'has-to-stay',
-                                      'linked-two-ways', 'other-boot-block', 'other-unpacked-size',
-                                      'overwrites-itself', 'unusable-stream', 'needs-newer-version'),
+    'refusal': Shape({'reason': NAME},
+                     {'error': NAME,
                       'missing': NUMBER, 'tried': ABOUT, 'in_the_way': ABOUT, 'ways_out': TEXT}, _refusal_rule),
-    'question': Shape({'risk': _names('broken-hash', 'unverified-hash', 'recovery', 'moved-target', 'wrong-checksum',
-                                      'own-file', 'start-order', 'volume-version', 'larger-window'),
+    'question': Shape({'risk': NAME,
                        'text': TEXT, 'allowed': BOOLEAN}, {'items': _list_of(ABOUT)}),
     'note': Shape({'text': TEXT}, {'item': POINTER}),
-    'log': Shape({'result': _names('changed', 'not-packed', 'copied', 'kept', 'right-now', 'replaced', 'packed',
-                                   'moved', 'grown', 'linked', 'inserted', 'removed', 'not-linked', 'unaligned',
-                                   'renewed', 'passed', 'reordered', 'widened', 'shrunk', 'other-header',
-                                   'new-version', 'stays', 'tried', 'failed', 'unchanged'), 'text': TEXT},
+    'log': Shape({'result': NAME, 'text': TEXT},
                  {'item': POINTER, 'causes': _list_of(POINTER), 'written': _list_of(RANGE), 'packed_size': COUNT}),
     'module': Shape({'id': COUNT, 'role': _names('main', 'needed')},
                     {'item': POINTER, 'text': TEXT, 'wanted_for': GUID}, _module_rule),
     'call': Shape({**MODULE, 'what': _names('entry', 'notification', 'handler'),
-                   'ending': _names('returned', 'loop', 'waits', 'fault', 'limit', 'reset', 'exit')},
+                   'ending': NAME},
                   {**GUID_FIELD, 'number': NUMBER, 'status': HEX, 'status_name': NAME, 'address': HEX, 'reason': TEXT},
                   _call_rule),
     'interface': Shape({**GUID_FIELD, 'change': _names('installed', 'removed', 'found', 'called', 'missing', 'unmet',
@@ -194,8 +193,7 @@ KINDS = {
     'variable': Shape({**MODULE, **GUID_FIELD, 'name': TEXT,
                        'change': _names('read', 'missing', 'written', 'deleted')}, {'bytes': BYTES}),
     'handler': Shape({**MODULE, 'function': HEX,
-                      'how': _names('guid', 'any', 'software', 'sleep', 'io-trap', 'timer', 'gpi', 'power-button',
-                                    'standby-button', 'usb')}, {**GUID_FIELD, 'number': NUMBER}, _handler_rule),
+                      'how': NAME}, {**GUID_FIELD, 'number': NUMBER}, _handler_rule),
     'access': Shape({**MODULE, 'how': _names('read', 'write', 'run'), 'where': _names('buffer', 'outside'),
                      'address': HEX, 'size': NUMBER, 'from': HEX, **TIMES}),
     'code': Shape({'value': HEX}, {'code_type': HEX, 'port': HEX}, _code_rule),

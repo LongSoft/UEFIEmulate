@@ -298,7 +298,7 @@ class Trees(Case):
 
     def test_missing_and_wrong_fields(self):
         for name, wrong in (('path', ''), ('path', '1'), ('path', '0.00'), ('path', 5), ('place', []), ('place', 5),
-                            ('place', [5]), ('place', [{'at': 0}]), ('type', 5), ('type', 'nobody-knows'), ('at', '0'),
+                            ('place', [5]), ('place', [{'at': 0}]), ('type', 5), ('type', 'Nobody Knows'), ('at', '0'),
                             ('at', True), ('header', []), ('body', {}), ('inner', 5), ('inner', {'at': 0, 'size': 1}),
                             ('guid', 7), ('guid', 'abc'), ('guid', A_GUID.lower()), ('tail', 0), ('alignment', 0),
                             ('subtype', None), ('subtype', 'FFS 2'), ('number', 5), ('address', '0x0A'), ('info', ''),
@@ -670,7 +670,9 @@ class Schema(unittest.TestCase):
         """The test of the emulator's own streams rests on this"""
         odd = {name for name in accepted()
                if schema.faults(utef.write(*utef.read(example(name), data_of(name))[:3]))}
-        self.assertEqual(odd, {'newer.utef', 'which_in_findings.utef'})  # They have fields that a reader skips
+        # A reader takes names and fields that a writer of today doesn't have
+        self.assertEqual({name for name in odd if 'new_' not in name},
+                         {'newer.utef', 'subtype_on_none.utef', 'which_in_findings.utef'})
 
 
 if __name__ == '__main__':
