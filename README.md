@@ -87,8 +87,12 @@ did outside of SMRAM:
 - `The handler never read the buffer` is printed when a buffer was given, and no handler read from it.
 
 Calls are listed only while a handler runs. The exit code follows the rule above, with 2 for a handler that returns an
-error and 1 when no handler is registered for the number or GUID. `--utef` does not write these calls yet, although its
-schema has a place for them, so it can't be given with `--smi`.
+error and 1 when no handler is registered for the number or GUID.
+
+With `--utef`, the call is a `call` line with `what` `handler`, what the handler did outside of SMRAM are `access` lines,
+and the buffer after the call is in the `state` line. An `access` through a pointer from the buffer has
+`"x-through-buffer":true`, and a call of a function of the emulator has its name in `x-service`. Other lines about the
+handler, such as an `interface` that it didn't find, have `"x-handler":true`, as the entry has lines of these kinds too.
 
 A handler has the services of its MM system table, which find only MM protocols and give memory in SMRAM. It should not
 call the boot services (PI 1.10, IV-1.10), which only the entry of the driver has (IV-1.8), as that leaves SMRAM. If it

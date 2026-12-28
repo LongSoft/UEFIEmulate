@@ -202,10 +202,17 @@ def _pei_lines(result, module):
     return lines + _interfaces('installed', result.ppis, module=MAIN)
 
 
-def _dxe_lines(result, module):
-    lines, numbers = [module], {'': None}
+def _numbers(result):
+    """{GUID: number} of the drivers before the module"""
+    numbers = {}
     for number, driver in enumerate(result.drivers, MAIN + 1):
         numbers.setdefault(driver.guid, number)
+    return numbers
+
+
+def _dxe_lines(result, module):
+    lines, numbers = [module], _numbers(result)
+    for number, driver in enumerate(result.drivers, MAIN + 1):
         line = {'kind': 'module', 'id': number, 'role': 'needed', 'item': driver.reference, 'text': driver.name,
                 'wanted_for': driver.wanted_for}
         lines += [{name: value for name, value in line.items() if value},
@@ -264,29 +271,68 @@ def _start_line(image):
             'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
 
 
-def as_stream(result, exit_code, module, image, problems):
-    """`module` is what its line says next to its number, `image` is described(), or None without one"""
+def _code_lines(status_codes, ports, left):
+    lines = [{'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value),
+              **({'x-times': times} if times > 1 else {})} for (kind, value), times in status_codes.items()]
+    lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in ports]
+    if left:
+        lines.append(_message('codes-left-out', 'Port 80h: %d more codes are not listed' % left, 'warning'))
+    return lines
+
+
+def _access(one, span, numbers):
+    is_in_buffer = span[0] <= one.address < span[1]
+    line = {'kind': 'access', 'module': numbers.get(one.owner, MAIN), 'how': one.kind,
+            'where': 'buffer' if is_in_buffer else 'outside', 'address': _hex(one.address), 'size': one.size,
+            'from': _hex(one.code or 0), 'times': one.times}
+    if one.service:
+        line['x-service'] = one.service
+    if one.place == smm.BUFFER and not is_in_buffer:
+        line['x-through-buffer'] = True
+    return line
+
+
+def _smi_lines(called, which, given, result):
+    """A call of handlers. A line of a kind that the entry has too gets a mark"""
+    numbers, bits = _numbers(result), result.bits
+    name = {'guid': which} if isinstance(which, str) else {'number': which}
+    lines = [_call('handler', called.ending, bits, numbers.get(called.owner, MAIN), **name)]
+    lines += [_access(one, called.span, numbers) for one in called.outside]
+    if called.left_out:
+        lines.append(_message('accesses-left-out', '%d more accesses of the handler are not listed' % called.left_out,
+                              'warning'))
+    if given and not called.read_buffer:
+        lines.append(_message('buffer-not-read', 'The handler never read the buffer'))
+    more = [_notification(cause, ending, bits) for cause, ending in called.notifications]
+    more += _interfaces('installed', called.installed, module=MAIN)
+    more += _interfaces('missing', called.missing, module=MAIN)
+    more += _code_lines(called.statuses, called.codes, called.codes_left)
+    more += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in called.made_up.items()]
+    more += [_message('left-out', text, 'warning') for text in _left_text(called.lists_left)]
+    return lines + [{**line, 'x-handler': True} for line in more]
+
+
+def as_stream(result, exit_code, module, image, problems, call=None, not_called=''):
+    """`module` is what its line says next to its number, `image` is described(), or None without one. `call` is None or
+    (an Smi, the GUID or the number that it was for, whether there was a buffer), and `not_called` says why not"""
     start = _start_line(image)
     is_pei = isinstance(result, pei.Result)
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
-    lines += [{'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value), 'x-times': times}
-              if times > 1 else {'kind': 'code', 'code_type': _hex(kind), 'value': _hex(value)}
-              for (kind, value), times in result.statuses.items()]
-    lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value)} for port, value in result.ports]
     lines += [_message('left-out', text, 'warning') for text in _left_text(result.left_out)]
-    if result.codes_left:
-        text = 'Port 80h: %d more codes are not listed' % result.codes_left
-        lines.append(_message('codes-left-out', text, 'warning'))
+    lines += _code_lines(result.statuses, result.ports, result.codes_left)
     if is_pei:
         lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex()} for kind, content in result.hobs]
     lines += [{'kind': 'service', 'module': MAIN, 'name': name, 'times': n} for name, n in result.services.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in result.made_up.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times, 'x-before': True}
               for name, times in result.made_up_before.items()]
+    lines += _smi_lines(*call, result) if call else []
+    if not_called:
+        lines.append(_message('not-called', 'Not called: ' + not_called, 'warning', module=MAIN))
     lines += [{'kind': 'state', 'boot_mode': _hex(result.boot_mode if is_pei else LATER_BOOT_MODE),
-               'ignored_writes': result.ignored_writes}]
+               'ignored_writes': result.ignored_writes, **({'buffer': call[0].buffer.hex()} if call else {})}]
     lines += [_message('image-problem', text, 'warning') for text in problems]
     return utef.write(start, lines, {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})
 

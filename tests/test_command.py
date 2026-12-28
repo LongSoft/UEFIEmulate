@@ -692,15 +692,74 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         self.assertIn('Handler: returned', out)
         self.assertIn('(not found)', out)
 
+    CALLED = '''
+static void post(u8 value) { __asm__ volatile("outb %0, $0x80" : : "a"(value)); }
+static Smm* table;
+static Boot* services;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    void *it = 0;
+    u32* words = buffer;
+    u8 value = 0;
+    services->stall(1);
+    post(0x22);
+    *(volatile u32*)*(size*)buffer = 7;
+    words[2] = 9;
+    table->locate(&TWO, 0, &it);
+    table->ports.read(&table->ports, 0, 0x1234, 1, &value);
+    it = 0;
+    return table->install(&it, &THREE, 0, 0) ? ERROR(1) : ERROR(14);
+}'''
+
     def test_smi_with_utef(self):
-        """The stream does not write the calls of handlers yet"""
+        """What the handler did, with the code that did it. What the lines of the entry could be too has a mark"""
+        body = 'services = boot;\npost(0x11);' + test_smm.GUID_HANDLER
+        buffer = self.file('buffer.bin', bytes.fromhex('000000050000000000000000'))
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                path = self.file('smm.efi', test_smm.build(body, self.CALLED, bits))
+                code, lines = self.stream(path, '--smi', ONE, '--buffer', buffer, kind='smm')
+                self.assertEqual((code, lines[-1]['exit']), (2, 'ended-otherwise'))
+                self.assertIn({'kind': 'call', 'module': 1, 'what': 'handler', 'guid': ONE, 'ending': 'returned',
+                               'status': '%#x' % (1 << bits - 1 | 14), 'status_name': 'not-found'}, lines)
+                found = [line for line in lines if line['kind'] == 'access' and line['how'] != 'read']
+                self.assertEqual([(one['module'], one['how'], one['where'], one['size'], one['times'],
+                                   one.get('x-through-buffer')) for one in found],
+                                 [(1, 'run', 'outside', 0, 1, None), (1, 'write', 'outside', 4, 1, True),
+                                  (1, 'write', 'buffer', 4, 1, None)])
+                self.assertEqual(found[1]['address'], '0x5000000')
+                self.assertEqual(found[0]['x-service'], 'Stall')
+                self.assertTrue(all(0x20000000 <= int(one['from'], 16) < 0x21000000 for one in found), found)
+                self.assertEqual([line['buffer'] for line in lines if line['kind'] == 'state'],
+                                 ['000000050000000009000000'])
+                marked = [line for line in lines if line.get('x-handler')]
+                for line in ({'kind': 'interface', 'module': 1, 'guid': TWO, 'change': 'missing'},
+                             {'kind': 'interface', 'module': 1, 'guid': THREE, 'change': 'installed'},
+                             {'kind': 'made-up', 'text': 'port 1234h', 'times': 1},
+                             {'kind': 'code', 'port': '0x80', 'value': '0x22'}):
+                    self.assertIn({**line, 'x-handler': True}, marked)
+                self.assertIn({'kind': 'code', 'port': '0x80', 'value': '0x11'}, lines)
+
+    def test_software_smi_with_utef(self):
         more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
                ' { return 0; }'
-        path = self.file('smm.efi', test_smm.build(test_smm.GUID_HANDLER, more))
-        with contextlib.redirect_stderr(io.StringIO()) as errors:
-            code, lines = self.stream(path, '--smi', ONE, kind='smm')
+        path = self.file('smm.efi', test_smm.build(test_smm.NUMBER_HANDLER, more))
+        code, lines = self.stream(path, '--smi', '42', kind='smm')
+        self.assertEqual((code, lines[-1]['exit']), (0, 'done'))
+        self.assertIn({'kind': 'call', 'module': 1, 'what': 'handler', 'number': 0x42, 'ending': 'returned',
+                       'status': '0x0', 'status_name': 'success'}, lines)
+        self.assertEqual([line['buffer'] for line in lines if line['kind'] == 'state'], [''])
+        code, lines = self.stream(path, '--smi', '42', '--buffer', self.file('buffer.bin', b'secret'), kind='smm')
+        self.assertEqual([line['code'] for line in self.messages(lines)], ['buffer-not-read'])
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, lines = self.stream(path, '--smi', '43', kind='smm')
         self.assertEqual((code, lines[-1]['exit']), (1, 'wrong-arguments'))
-        self.assertIn('--utef', errors.getvalue())
+
+    def test_smi_that_nobody_handles_after_a_failed_entry(self):
+        """The entry says why there is no handler, so its result is the stream, with a message"""
+        code, lines = self.stream(self.file('smm.efi', test_smm.build('return ERROR(1);')), '--smi', ONE, kind='smm')
+        self.assertEqual((code, [line['code'] for line in self.messages(lines)]), (2, ['not-called']))
+        self.assertNotIn('buffer', next(line for line in lines if line['kind'] == 'state'))
 
     def test_wrong_arguments_of_a_driver(self):
         path = self.file('module.efi', drivers.build('return 0;'))

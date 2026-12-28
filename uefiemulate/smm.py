@@ -57,14 +57,16 @@ MOST_ACCESSES = 1000
 # What a handler did outside of SMRAM: kind is 'read', 'write' or 'run' (a call of code), at address, with the size of
 # the access (0 for a call). place is the address of the instruction that did it, or BUFFER if the access is to the
 # buffer or through a pointer that came from it. times is how often the same access was made. service is the name of the
-# function if that is one of the emulator's own, such as a boot service, and else ''
-Access = collections.namedtuple('Access', 'kind address size place times service', defaults=('',))
+# function if that is one of the emulator's own, such as a boot service, and else ''. code is the address of the first
+# instruction that made the access, also of one through the buffer. owner is the GUID of its driver, '' for the module
+Access = collections.namedtuple('Access', 'kind address size place times service code owner', defaults=('', None, ''))
 # How the handler ended, what the buffer holds after the call, and the Accesses
 # made_up: what the call made up, and how often. read_buffer: whether a read reached the bytes of the buffer
 # codes, statuses, installed, missing, codes_left and notifications are what a Result has too, for the call alone, and
-# lists_left is what the Result calls left_out
+# lists_left is what the Result calls left_out. owner is the GUID of the driver whose handler was the last one, '' for
+# the module. span is where the buffer was: the address of its size, which is in front of it, and that of its end
 Smi = collections.namedtuple('Smi', 'ending buffer outside made_up read_buffer left_out codes statuses installed '
-                                    'missing codes_left notifications lists_left')
+                                    'missing codes_left notifications lists_left owner span', defaults=('', (0, 0)))
 
 # A handler that the module registered. kind is 'guid', 'any' or that of a Source. The name is a GUID for the first,
 # None for the second, and else the first number of the context, which is all that the module said about it, as bytes
@@ -444,6 +446,7 @@ class Smm(dxe.Dxe):
         if is_number:
             self.machine.ports[SMI_PORT] = which
         self._seen, self._taken, self._here, self._was_inside = collections.Counter(), [], None, True
+        self._makers = {}  # {what is seen: (the code that did it first, the name of its driver)}
         self._span, self._data_range = (base, base + size + len(buffer)), (data, data + len(buffer))
         self._read_buffer = False  # Whether a read reached the bytes of the buffer, and not only its size
         self._listed = {True: 0, False: 0}  # {whether they are reads: how many different accesses are listed}
@@ -466,12 +469,14 @@ class Smm(dxe.Dxe):
                     self.machine.ports.pop(SMI_PORT, None)
                 else:
                     self.machine.ports[SMI_PORT] = port
-        outside = [Access(*key, times, self.outer_functions.get(key[1], '')) for key, times in self._seen.items()]
+        outside = [Access(*key, times, self.outer_functions.get(key[1], ''), *self._makers[key])
+                   for key, times in self._seen.items()]
         made_up = dict(self._all_made_up() - made_before)
         return Smi(ending, self.machine.read(data, len(buffer)) if buffer else b'', outside, made_up, self._read_buffer,
                    self._left_out, self.codes, self.statuses, list(self.installed), list(self.missing), self.codes_left,
                    list(self.endings), phase.left_out(notifications=self.endings, statuses=self.statuses_left,
-                                                installed=self.installed, missing=self.missing))
+                                                installed=self.installed, missing=self.missing),
+                   self._last_owner, self._span)
 
     def _all_made_up(self):
         """The handler can be one of a driver before the module, so what is made up for those counts too"""
@@ -516,6 +521,7 @@ class Smm(dxe.Dxe):
                     arguments = (handle, self._lend(one.context), *self._software_context(which))
             else:
                 arguments = (handle, 0, data, base)
+            self._last_owner = self.owners[handle].name
             with self._running(self.owners[handle]):
                 ending = self.machine.call(one.function, *arguments)
             if ending.kind != 'returned':
@@ -555,6 +561,8 @@ class Smm(dxe.Dxe):
                 self._left_out += 1
                 return
             self._listed[is_read] += 1
+            code = address if self._here is None else self._here  # None: the handler itself is outside
+            self._makers[key] = code, self._driver_at(code).name
         self._seen[key] += 1
 
     def _take_pointers(self, address, size):

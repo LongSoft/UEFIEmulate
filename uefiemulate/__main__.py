@@ -291,8 +291,6 @@ def run(arguments):
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')
-    if smi is not None and a.utef:
-        raise Unusable('--utef does not write the calls of handlers yet: leave out --utef, or leave out --smi')
     buffer = read(buffer_file) if buffer_file else b''
     try:
         found = named(a)
@@ -319,7 +317,9 @@ def run(arguments):
         code = report.ENDED_OTHERWISE
     if a.utef:
         described = report.described(found.image) if found.image else None
-        sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems))
+        call = (called, smi, bool(buffer)) if called is not None else None
+        sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems, call,
+                                                 str(not_called or '')))
     else:
         print(report.as_text(result))
         if called is not None:

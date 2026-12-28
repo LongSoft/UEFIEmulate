@@ -618,7 +618,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
     return 0;''', [0x8000000, 0x8010000, 0x20F01000, 0]):
             with self.subTest(bits=bits):
                 self.assertEqual(smi.ending[:2], ('returned', 0))
-                self.assertIn(smm.Access('write', 0x20F01000, 4, smm.BUFFER, 1), smi.outside)
+                self.assertIn(('write', 0x20F01000, 4, smm.BUFFER, 1), [one[:5] for one in smi.outside])
 
     def test_size_in_front_of_the_buffer_is_no_pointer(self):
         """A buffer as large as an address does not make that address one that the caller gave"""
@@ -665,7 +665,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 buffer = b''.join(target.to_bytes(width, 'little') for target in targets)
                 smi = self.start(GUID_HANDLER, more, bits).smi(ONE, buffer)
                 self.assertEqual(smi.ending[:2], ('returned', 0))
-                self.assertIn(smm.Access('write', targets[-1], 4, smm.BUFFER, 1), smi.outside)
+                self.assertIn(('write', targets[-1], 4, smm.BUFFER, 1), [one[:5] for one in smi.outside])
 
     def test_accesses_outside_are_listed_up_to_a_limit(self):
         """Each access outside of SMRAM is listed once, up to a limit, and the others are counted"""
@@ -694,7 +694,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         for bits, smi in self.calls(body, [0] * 0x400 + [0x8000000]):
             with self.subTest(bits=bits):
                 self.assertEqual(smi.ending[:2], ('returned', 0))
-                self.assertIn(smm.Access('write', 0x8000000, 4, smm.BUFFER, 1), smi.outside)
+                self.assertIn(('write', 0x8000000, 4, smm.BUFFER, 1), [one[:5] for one in smi.outside])
                 self.assertGreater(smi.left_out, 0)
 
     def test_one_value_read_often(self):
@@ -707,7 +707,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         for bits, smi in self.calls(body, [0x8000000, 0x20800000]):
             with self.subTest(bits=bits):
                 self.assertEqual(smi.ending[:2], ('returned', 0))
-                self.assertIn(smm.Access('write', 0x20800000, 4, smm.BUFFER, 1), smi.outside)
+                self.assertIn(('write', 0x20800000, 4, smm.BUFFER, 1), [one[:5] for one in smi.outside])
 
     def test_log_of_a_call(self):
         """What a call has to say reaches the log when it ends, one time"""
@@ -763,6 +763,18 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                              'Not found: protocol ' + TWO):
                     self.assertTrue([line for line in lines if line.startswith('Handler: ' + text)], (text, lines))
 
+    WRITES = '''
+    void* two = 0;
+    CHECK(smm->install(&two, &TWO, 0, 0) == 0);'''
+    WRITER = '''
+static Smm* table;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    *(volatile u32*)0x5000000 = 1;
+    *(volatile u32*)buffer = 2;
+    return 0;
+}'''
+
     def test_made_up_by_a_needed_drivers_handler(self):
         """The handler of a driver before the module is called too, and what is made up for it is listed"""
         more = '''
@@ -790,6 +802,27 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual(smi.ending[:2], ('returned', 0))
                 self.assertEqual([(name, times) for name, times in smi.made_up.items() if '1234' in name],
                                  [('port 1234h', 1)])
+                self.assertEqual((smi.owner, {one.owner for one in smi.outside}), (TWO, set()))
+
+    def test_access_has_its_code_and_driver(self):
+        """Also one through the buffer, whose place is no address"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                inner = build(self.WRITES + GUID_HANDLER, self.WRITER, bits)
+                image = images.volume([file(ONE, images.SMM_DRIVER, build('return 0;', bits=bits), inside=push(TWO)),
+                                       file(TWO, images.SMM_DRIVER, inner)], 0x80000)
+                runner, result = self.run_one(build('return 0;', bits=bits), image)
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                smi = runner.smi(ONE, bytes(8))
+                self.assertEqual((smi.ending[:2], smi.owner), (('returned', 0), TWO))
+                writes = {one.place: one for one in smi.outside if one.kind == 'write'}
+                self.assertEqual(set(map(type, writes)), {int, str})
+                for place, one in writes.items():
+                    self.assertEqual(one.owner, TWO)
+                    self.assertTrue(0x20000000 <= one.code < 0x21000000)
+                    self.assertIn(place, (one.code, smm.BUFFER))
+                start, end = smi.span
+                self.assertTrue(start < writes[smm.BUFFER].address < end and end - start == 8 + bits // 8)
 
     def test_many_calls(self):
         """The memory of a call is there again when it ended, also after a fault"""
@@ -890,7 +923,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 runner.machine.put(0x8000000, 0x1234, 4)
                 smi = runner.smi(ONE, (0x8000000).to_bytes(bits // 8, 'little'))
                 self.assertEqual(smi.ending[:2], ('returned', 0x1234))
-                self.assertIn(smm.Access('read', 0x8000000, 4, 'buffer', 1), smi.outside)
+                self.assertIn(('read', 0x8000000, 4, 'buffer', 1), [one[:5] for one in smi.outside])
 
     def test_calls_code_outside_of_smram(self):
         """The code is in the buffer, which is outside, so the call is listed with the buffer as its place"""
@@ -923,7 +956,7 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 runner = self.start(GUID_HANDLER, more, bits)
                 smi = runner.smi(ONE, (0x20F00000).to_bytes(bits // 8, 'little'))
                 self.assertEqual(runner.machine.number(0x20F00000, 4), 0x5A5A)
-                self.assertIn(smm.Access('write', 0x20F00000, 4, 'buffer', 1), smi.outside)
+                self.assertIn(('write', 0x20F00000, 4, 'buffer', 1), [one[:5] for one in smi.outside])
 
     def test_access_outside_that_comes_from_the_handler(self):
         """Without a pointer from the buffer, an access outside of SMRAM is listed with the place of its instruction"""
