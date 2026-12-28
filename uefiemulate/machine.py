@@ -24,12 +24,16 @@ KIND = 4  # Of memory that nobody said more about, by the numbers of the UEFI sp
 MOST_KINDS = 255
 LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
 END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
-RETURN, RDMSR, WRMSR = b'\xc3', b'\x0f\x32', b'\x0f\x30'
+RETURN = b'\xc3'
 # The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED. The engine gives the values of
 # the second two
 MOST_PLACES = 4096  # Of one module's code, the places that get a hook: each hook is checked for every block translated
-MOVING = re.compile(rb'(?=[\x66\x48-\x4F]{0,2}\x0F(?:(\x31|\x01\xF9)|\xC7[\xF0-\xFF]))', re.DOTALL)
+PREFIXES = {32: rb'\x66{0,2}', 64: rb'[\x66\x48-\x4F]{0,2}'}  # In 32-bit code, 40h to 4Fh are INC and DEC
+MOVING = {bits: re.compile(rb'(?=' + some + rb'\x0F(?:(\x31|\x01\xF9)|\xC7[\xF0-\xFF]))', re.DOTALL)
+          for bits, some in PREFIXES.items()}
 RDTSCP_LENGTH = 2  # Of what MOVING finds for it behind 0Fh
+FOR_MSRS = {bits: re.compile(rb'(?=' + some + rb'\x0F([\x30\x32]))', re.DOTALL) for bits, some in PREFIXES.items()}
+WRMSR = b'\x30'  # And else RDMSR, behind 0Fh
 MILLION = 1000000
 # The clock of the processor, and the microseconds that each look at any timer takes
 MEGAHERTZ, CLOCK_STEP = 3400, 286
@@ -45,12 +49,12 @@ JUMP, JUMP_IF_ZERO, JUMP_SIZE, ZERO_FLAG = 0xEB, 0x74, 2, 0x40
 # Short jumps backwards, and the instructions in a loop that change nothing and see nothing but the stack, by EBP or ESP
 BACKWARDS = re.compile(rb'(?=[\xEB\x74\x75][\xE0-\xFE])')
 ON_STACK = rb'(?:[\x45\x4D\x55\x5D\x75\x7D].|[\x44\x4C\x54\x5C\x74\x7C]\x24.|[\x04\x0C\x14\x1C\x34\x3C]\x24)'
-IDLE = re.compile(rb'(?:\xF3?\x90'  # PAUSE and NOP
-                  rb'|[\x48\x4C]?(?:[\x8A\x8B]|\x0F[\xB6\xB7])' + ON_STACK +  # MOV and MOVZX from the stack
-                  rb'|\x48?[\x84\x85][\xC0\xC9\xD2\xDB\xF6\xFF]'  # TEST of a register with itself
-                  rb'|\x48?[\x80\x83](?:\x7D.|\x7C\x24.|\x3C\x24).'  # CMP of the stack with a number
-                  rb'|[\x48\x4C]?[\x38-\x3B]' + ON_STACK +  # CMP of the stack with a register
-                  rb')*', re.DOTALL)
+IDLE = {bits: re.compile(rb'(?:\xF3?\x90'  # PAUSE and NOP
+                         rb'|' + wide + rb'(?:[\x8A\x8B]|\x0F[\xB6\xB7])' + ON_STACK +  # MOV, MOVZX from the stack
+                         rb'|' + wide + rb'[\x84\x85][\xC0\xC9\xD2\xDB\xF6\xFF]'  # TEST of a register with itself
+                         rb'|' + wide + rb'[\x80\x83](?:\x7D.|\x7C\x24.|\x3C\x24).'  # CMP of the stack with a number
+                         rb'|' + wide + rb'[\x38-\x3B]' + ON_STACK +  # CMP of the stack with a register
+                         rb')*', re.DOTALL) for bits, wide in ((32, rb''), (64, rb'[\x48\x4C]?'))}
 FLOATS = (*(x86.UC_X86_REG_FP0 + i for i in range(8)), x86.UC_X86_REG_FPSW)  # The MMX registers are parts of them
 VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(16))  # Half as many for 32-bit code
 # What a module finds in the control registers of the FPU and of SSE, by the UEFI specification
@@ -92,12 +96,12 @@ def with_patience(limit, run):
         seconds *= MORE
 
 
-def _idle_loops(code):
+def _idle_loops(code, bits):
     """The places of the jumps at the end of loops that nothing can end once their jump is taken twice"""
     for jump in BACKWARDS.finditer(code):
         at = jump.start()
         start = at + JUMP_SIZE + code[at + 1] - 256  # The distance is a negative byte
-        if IDLE.fullmatch(code, start, at):
+        if IDLE[bits].fullmatch(code, start, at):
             yield at
 
 
@@ -389,13 +393,10 @@ class Machine:
         know what they are used for, and the jumps of loops that look endless"""
         content = self.read(address, size)
         hooks = [(address + moving.start(), self._on_time if moving.group(1) else self._on_chance,
-                  len(moving.group(1) or b'')) for moving in MOVING.finditer(content)]
-        hooks += [(address + at, self._on_jump, content[at]) for at in _idle_loops(content)]
-        for code, handler in ((RDMSR, self._on_rdmsr), (WRMSR, self._on_wrmsr)):
-            at = content.find(code)
-            while at >= 0:
-                hooks.append((address + at, handler, None))
-                at = content.find(code, at + 1)
+                  len(moving.group(1) or b'')) for moving in MOVING[self.bits].finditer(content)]
+        hooks += [(address + at, self._on_jump, content[at]) for at in _idle_loops(content, self.bits)]
+        hooks += [(address + found.start(), self._on_wrmsr if found.group(1) == WRMSR else self._on_rdmsr, None)
+                  for found in FOR_MSRS[self.bits].finditer(content)]
         if len(hooks) > MOST_PLACES:
             raise TooManyPlaces('it has %d places in its code that would each get a hook, more than the %d '
                                 'the engine takes' % (len(hooks), MOST_PLACES))
@@ -507,17 +508,17 @@ class Machine:
     def pass_time(self, microseconds):
         self.clock += microseconds
 
-    def _on_rdmsr(self, uc, address, _size, _):
+    def _on_rdmsr(self, uc, address, size, _):
         number = uc.reg_read(x86.UC_X86_REG_ECX)
         value = self._get(self.msrs, number, 'MSR %Xh' % number)
         self._give_number(value)
-        self.place = address + len(RDMSR)
+        self.place = address + size
 
-    def _on_wrmsr(self, uc, address, _size, _):
+    def _on_wrmsr(self, uc, address, size, _):
         number = uc.reg_read(x86.UC_X86_REG_ECX)
         value = uc.reg_read(x86.UC_X86_REG_EDX) << 32 | uc.reg_read(x86.UC_X86_REG_EAX)
         self._set(self.msrs, number, 'MSR %Xh' % number, value)
-        self.place = address + len(WRMSR)
+        self.place = address + size
 
     def interrupt_table(self, address, size):
         """Says where it is. Nothing interrupts a module, but modules ask for the place"""
