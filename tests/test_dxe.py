@@ -112,6 +112,14 @@ class Memory(drivers.Drivers):
     return 0;''', memory={0x90000000: 0x1122334455667788, 0x90000008: 5}):
             self.assertEqual(result.made_up, {})
 
+    def test_register_read_by_a_write_to_flash(self):
+        """Flash refuses the write, and the read of the same instruction counts once"""
+        for result in self.check('''
+    void *from = (void*)0x90000000, *to = (void*)0xFFFFFF00;
+    __asm__ volatile("movsl" : "+S"(from), "+D"(to) : : "memory");
+    return 0;''', image=b'\xFF' * 0x1000):
+            self.assertEqual((result.made_up, result.ignored_writes), ({'memory at 90000000h': 1}, 1))
+
     def test_pool(self):
         """There is always enough if everything is given back"""
         self.check('''
@@ -395,6 +403,33 @@ class Modules(drivers.Drivers):
     CHECK(boot->unload(handle) == 0);
     CHECK(boot->unload(handle) == ERROR(INVALID));
     return 0;''')
+
+    def test_exit_after_the_image_returned(self):
+        """Exit ends an image that runs. A notification of one whose entry returned has nothing to end"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                small = drivers.build('''
+    void *event = 0, *handle = 0;
+    me = self;
+    services = boot;
+    if (boot->event(0x200, 8, on_signal, 0, &event)) return 1;
+    return boot->install(&handle, &ONE, 0, event);''', '''
+static void* me;
+static Boot* services;
+static void on_signal(void* event, void* context)
+{
+    void* handle = 0;
+    size status = services->exit(me, 0x99, 0, 0);
+    services->install(&handle, &TWO, 0, (void*)status);
+}''', bits)
+                more = 'static const u8 FILE[] = { %s };' % ', '.join(str(byte) for byte in small)
+                runner, result = self.run_one(drivers.build('''
+    void *copy = 0, *event = 0, *status = 0;
+    CHECK(boot->load(0, self, 0, (void*)FILE, sizeof(FILE), &copy) == 0 && boot->start(copy, 0, 0) == 0);
+    CHECK(boot->locate(&ONE, 0, &event) == 0 && boot->signal(event) == 0);
+    CHECK(boot->locate(&TWO, 0, &status) == 0 && (size)status == ERROR(INVALID));
+    return 0;''', more, bits))
+                self.assertEqual(result.ending[:2], ('returned', 0), result.ending.value - drivers.FAILED)
 
     def test_unload_calls_the_images_function(self):
         """UEFI 2.11, 7.4.3: a started image is asked first, and stays if it does not want to go or has no function"""

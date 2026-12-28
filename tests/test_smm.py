@@ -390,6 +390,17 @@ static void on_boot(void* event, void* context) { all->boot->stall(1); }'''
             self.assertIn('ready-to-lock', result.ending.reason)
             self.assertEqual(result.waits_for, ['smm-end-of-dxe'])
 
+    def test_refused_boot_service_does_nothing(self):
+        """The module did not install what it asked for when the boot services were gone"""
+        for result in self.results('''
+    void* key = 0;
+    all = system;
+    return boot->event_ex(0x200, 8, on_boot, 0, &READY_TO_BOOT, &key);''', '''
+static System* all;
+static void on_boot(void* event, void* context) { void* it = 0; all->boot->install(&it, &ONE, 0, 0); }''',
+                                   events=('ready-to-lock', 'ready-to-boot')):
+            self.assertEqual((result.ending.kind, result.installed), ('fault', []))
+
     def test_events_from_outside(self):
         """An event of the boot services is for code outside of SMM, but one can ask for it from inside"""
         for result in self.results('''

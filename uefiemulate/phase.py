@@ -207,6 +207,8 @@ class Phase:
         """The address of a function that does the work of a service"""
         def work(machine, arguments):
             self._note_use(service.name)
+            if machine.is_over:
+                return None
             if service.work is None:
                 machine.make_up('service ' + service.name)
                 return self._error(UNSUPPORTED)

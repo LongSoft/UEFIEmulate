@@ -526,7 +526,7 @@ class Machine:
         if self._is_suspect:  # Only then somebody asks
             self._touched[name] = not callable(value)
         if value is None:
-            self.make_up(name)
+            self.make_up(name, values is self.memory)
         elif callable(value):
             value = value(None)
         return (value or 0) & (1 << 8 * size) - 1
@@ -534,7 +534,7 @@ class Machine:
     def _set(self, values, number, name, value):
         """This is no change by itself. Only what the module reads afterwards can be one"""
         if number not in values:
-            self.make_up(name)
+            self.make_up(name, values is self.memory)
         elif callable(values[number]):
             values[number](value)
 
@@ -578,13 +578,16 @@ class Machine:
         finally:
             self._quiet -= 1
 
-    def make_up(self, name):
-        """Notes that a module used something that nobody described. What code before the module used is kept apart"""
+    def make_up(self, name, is_near=False):
+        """Notes that a module used something that nobody described. What code before the module used is kept apart.
+        `is_near` says that the instruction is the one at the place or one behind it, as the engine tells no more"""
+        if self._unlocked:
+            return  # The instruction runs again, and it was noted the first time
         table = self.made_up if self.is_own(self.place) else self.made_up_before
         if name not in table and len(table) >= MOST_NAMES:
             name = OTHERS
         if name not in table:
-            self.log('%s is made up, first used at %Xh' % (name, self.place))
+            self.log('%s is made up, first used %s %Xh' % (name, 'in the code from' if is_near else 'at', self.place))
         table[name] = table.get(name, 0) + 1
 
     def _on_in(self, _uc, port, size, _):
@@ -708,6 +711,11 @@ class Machine:
             self._ending = Ending(kind, value, self.place, reason)
         return PENDING
 
+    @property
+    def is_over(self):
+        """Whether stop() was called, and nothing of the module runs any more"""
+        return self._ending is not None
+
     def check_time(self):
         """For a handler that works for long: it ends here when the time of the call is over"""
         if time.monotonic() > self._end:
@@ -807,6 +815,8 @@ class Machine:
             self.uc.ctl_flush_tb()
 
     def _count_ignored(self):
+        if not self.is_own(self.place):
+            return
         self.ignored_writes += 1
         if self.ignored_writes == 1:
             self.log('writes to flash change nothing, the first one from %Xh' % self.place)

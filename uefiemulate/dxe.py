@@ -71,6 +71,7 @@ class Driver:
         self.name, self.entry, self.handle, self.file, self.phase = name, module.entry, handle, file, phase
         self.is_main, self.kinds = not name, IMAGE_KINDS.get(module.subsystem, DRIVER_KINDS)
         self.before = None  # How deep in others it runs, and the registers before it, if another one started it
+        self.is_running = False  # Whether that is so now
         self.unload = 0  # Where the address is of the function that unloads it
         self.start, self.end = module.base, module.base + len(module.content)
 
@@ -499,10 +500,15 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 address = self._stand_in_table(guid) if guid in self.options.stand_ins else self._provide(guid)
             if address is not None:
                 self._announce(self.handles.add(self._new_handle(), guid, address, None))
-        elif guid in self.stand_ins_before and self._is_own_call():
-            self.stand_ins_before.remove(guid)  # A stand-in that a driver before made is the module's once it asks
-            self.stand_ins.append(guid)
+        else:
+            self._note_stand_in(guid)
         return self.handles.of(guid)
+
+    def _note_stand_in(self, guid):
+        """One that a driver before the module asked for is the module's once it asks too"""
+        if guid in self.stand_ins_before and self._is_own_call():
+            self.stand_ins_before.remove(guid)
+            self.stand_ins.append(guid)
 
     def _add(self, handle, guid, address, owner):
         interface = self.handles.add(handle, guid, address, owner)
@@ -609,6 +615,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 self._note_missing(guid)
             return self._error(UNSUPPORTED)
         status = self._note_open(interface, agent, controller, attributes)
+        self._note_stand_in(guid)
         if status in (SUCCESS, ALREADY_STARTED) and not is_test:
             self.machine.put(result, interface.address)
             self._note_found(interface)
@@ -779,17 +786,25 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         for pointer in (size, text):
             if pointer:
                 self.machine.put(pointer, 0)
-        driver.before = self.machine.depth, self.machine.kept()
+
+        def after(value):
+            if value & self._error(0):
+                self._drop_image(handle)
+            return self._run_due(lambda: value)
+        return self._run_image(driver, driver.entry, (handle, self.system), after)
+
+    def _run_image(self, driver, function, arguments, then):
+        """For a service to return: a function of an image that a driver loaded runs, and Exit can end it"""
+        driver.before, driver.is_running = (self.machine.depth, self.machine.kept()), True
         before, depth = (self.level, self.chain, self.shown), len(self.running)
         self.running.append(driver)
 
         def after(value):
+            driver.is_running = False
             del self.running[depth:]
             self.level, self.chain, self.shown = before
-            if value & self._error(0):
-                self._drop_image(handle)
-            return self._run_due(lambda: value)
-        return self.machine.invoke(driver.entry, (handle, self.system), after)
+            return then(value)
+        return self.machine.invoke(function, arguments, after)
 
     def _unload_image(self, handle):
         """One that was started has to agree, by a function of its own"""
@@ -799,15 +814,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         function = self.machine.number(driver.unload)
         if not function:
             return self._error(UNSUPPORTED)
-        driver.before = self.machine.depth, self.machine.kept()
-        before, depth = (self.level, self.chain, self.shown), len(self.running)
-        self.running.append(driver)
-
-        def after(value):
-            del self.running[depth:]
-            self.level, self.chain, self.shown = before
-            return self._run_due(lambda: value if value & self._error(0) else self._drop_image(handle))
-        return self.machine.invoke(function, (handle,), after)
+        return self._run_image(driver, function, (handle,), lambda value: self._run_due(
+            lambda: value if value & self._error(0) else self._drop_image(handle)))
 
     def _drop_image(self, handle):
         if self.loaded.pop(handle, None) is None:
@@ -823,6 +831,8 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             return self._error(INVALID_PARAMETER)
         if driver.before is None:
             return self.machine.stop('returned', status)
+        if not driver.is_running:
+            return self._error(INVALID_PARAMETER)
         return self.machine.leave(*driver.before, status)
 
     def _count_up(self, result):

@@ -474,6 +474,30 @@ class Needed(drivers.Drivers):
         self.assertEqual(result.ending[:2], ('returned', 0))
         self.assertEqual((result.stand_ins, result.stand_ins_before), ([ONE], []))
 
+    def test_stand_in_that_the_module_finds_by_its_handle(self):
+        """The module asks for it when it opens it, though it never looked it up by its GUID"""
+        other = drivers.build('void* h = 0, *i = 0; boot->locate(&ONE, 0, &i);'
+                              ' return boot->install(&h, &TWO, 0, 0);', PORTS)
+        main = drivers.build('''
+    void **all = 0, *it = 0;
+    size count = 0, found = 0;
+    CHECK(boot->handle_buffer(ALL_HANDLES, 0, 0, &count, &all) == 0);
+    for (size i = 0; i < count; i++)
+        found += boot->get(all[i], &ONE, &it) == 0;
+    return found - 1;''', PORTS)
+        image = images.volume([file(ONE, main, push(TWO)), file(TWO, other)], 0x40000)
+        runner, result = self.run_one(main, image, stand_ins={ONE: 0})
+        self.assertEqual(result.ending[:2], ('returned', 0))
+        self.assertEqual((result.stand_ins, result.stand_ins_before), ([ONE], []))
+
+    def test_writes_to_flash_by_a_driver_before(self):
+        """They are not the module's"""
+        write = '*(volatile u32*)0xFFFFFFF0 = 1; '
+        for body, number in (('return 0;', 0), (write + 'return 0;', 1)):
+            for result in self.run_with(body, push(ONE), (TWO, write + INSTALL % 'ONE', None)):
+                self.assertEqual((result.ending[:2], len(result.drivers)), (('returned', 0), 1))
+                self.assertEqual(result.ignored_writes, number)
+
     def test_before_lists_are_in_utef_with_a_mark(self):
         """A stand-in that a driver before the module made is in UTEF too, marked with x-before as not the module's"""
         other = drivers.build('void* h = 0, *i = 0; boot->locate(&ONE, 0, &i);'
