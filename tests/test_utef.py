@@ -69,6 +69,11 @@ class Examples(Case):
         newer = utef.read(example('newer.utef'), self.data)
         self.assertEqual([one['path'] for one in items(newer)], [one['path'] for one in items(self.tree)])
 
+    def test_items_in_what_could_not_be_unpacked(self):
+        found = items(utef.read(example('packed_parent_with_children.utef')))
+        self.assertEqual([(one['path'], one['at']) for one in found],
+                         [('0', 0), ('0.0', 0x100), ('0.0.0', 0x100), ('0.0.1', 0x180)])
+
     def test_finding_inside_of_an_item(self):
         reference = [line for line in utef.read(example('findings.utef')).lines if line['level'] == 'info'][0]['item']
         found, is_exact = utef.find(items(self.tree), reference)
