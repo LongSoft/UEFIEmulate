@@ -237,6 +237,31 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('--uefiextract', errors)
 
+    def test_program_in_this_folder(self):
+        """A name alone is looked up in the folder that the user is in too, behind the path of programs"""
+        path, _ = self.file('image.bin', self.packed_image()), self.extractor()
+        before = os.getcwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(self.folder)
+        with unittest.mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
+            code, _, errors = self.run_it(ONE, '--image', path, '--uefiextract', 'UEFIExtract')
+        self.assertEqual((code, errors), (0, ''))
+
+    def test_image_of_an_odd_size(self):
+        """What of the image is at no address is told, also without --log"""
+        module = self.file('module.efi', self.module('return 0;'))
+        for size, text in ((0x4001000, 'only the last 64 MB'), (0x800, 'less than 4 KB'), (0x1000, '')):
+            with self.subTest(size=size):
+                image = self.file('image.bin', b'\xFF' * size)
+                code, _, errors = self.run_it(module, '--image', image)
+                self.assertEqual((code, bool(errors)), (0, bool(text)))
+                self.assertIn(text, errors)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    _, lines = self.stream(module, '--image', image)
+                found = [line['text'] for line in self.messages(lines) if line['code'] == 'image-problem']
+                self.assertEqual(len(found), bool(text))
+                self.assertTrue(all(text in one for one in found), found)
+
     def test_tree_that_is_there(self):
         image = self.packed_image()
         content, data = trees.tree(image)
@@ -682,6 +707,18 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         code, _, errors = self.run_it(path, '--smi', '42', '--register', 'NOPE=1', kind='smm')
         self.assertEqual(code, 1)
         self.assertEqual(len(errors.strip().splitlines()), 1, errors)
+
+    def test_buffer_that_is_none(self):
+        """A register can only have the address of a buffer that is there, and an empty file is none"""
+        more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \
+               ' { return 0; }'
+        path = self.file('smm.efi', test_smm.build(test_smm.NUMBER_HANDLER, more))
+        for arguments, text in ((['--register', 'RBX=buffer'], '--buffer'),
+                                (['--buffer', self.file('empty.bin', b'')], 'empty')):
+            with self.subTest(arguments=arguments):
+                code, out, errors = self.run_it(path, '--smi', '42', *arguments, kind='smm')
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(text, errors)
 
     def test_smi_with_an_error(self):
         more = 'static Smm* table;\nstatic size on_smi(void* handle, const void* context, void* buffer, size* bytes)' \

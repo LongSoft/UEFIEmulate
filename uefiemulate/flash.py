@@ -29,6 +29,11 @@ class Flash:
         self.image = image[end - size // PAGE * PAGE:end]
         self.base = FOUR_GB - len(self.image)
         self._start = end - len(self.image)  # Its place in the image
+        self.problem = ''  # What of the image nobody can read
+        if end > MAX_SIZE:
+            self.problem = 'only the last %d MB of the image are at an address' % (MAX_SIZE >> 20)
+        elif image and not self.image:
+            self.problem = 'an image of less than %d KB is at no address' % (PAGE >> 10)
         self.volumes = [v for v in volumes.volumes(self.image) if self._is_visible(v)]
         # The PEI core knows them in this order: the one that it starts from, and then the others
         self.order = sorted(self.volumes, key=lambda v: not self._starts_the_processor(v))

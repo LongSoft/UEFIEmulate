@@ -292,6 +292,10 @@ def run(arguments):
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')
     buffer = read(buffer_file) if buffer_file else b''
+    if buffer_file and not buffer:
+        raise Unusable('%s is empty: leave out --buffer to call the handlers without a buffer' % buffer_file)
+    if not buffer and smm.BUFFER in dict(registers).values():
+        raise Unusable('a register can only have the address of the buffer with --buffer')
     try:
         found = named(a)
     except tree.NoTree as error:
@@ -300,6 +304,9 @@ def run(arguments):
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except ValueError as error:
         raise Unusable(error) from None
+    if runner.flash.problem:
+        found.problems.append(runner.flash.problem)
+        show(found.problems[-1:], a.log)
     called = not_called = result = None
     try:
         with ended_by_interrupt():

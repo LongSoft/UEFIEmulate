@@ -191,11 +191,10 @@ def _problems(stream, items):
 
 
 def _program_path(program):
-    """What runs: a path made absolute, as the program runs in a folder of its own, or a name looked up on PATH"""
-    if os.path.dirname(program):
-        return os.path.abspath(program)
-    found = shutil.which(program)
-    return os.path.abspath(found) if found else program
+    """What runs: a path made absolute, as the program runs in a folder of its own. A name is looked up on PATH first,
+    and then in the current folder"""
+    found = None if os.path.dirname(program) else shutil.which(program)
+    return os.path.abspath(found or program) if found or os.path.exists(program) else program
 
 
 def extract(image, program):
