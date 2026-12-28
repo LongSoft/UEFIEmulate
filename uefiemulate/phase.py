@@ -314,26 +314,32 @@ class Phase:
 
     def _read_block(self, get, width, address, count, buffer, is_memory):
         """The numbers of a kind up to 3 are at one address after another. Those above repeat one of the two sides"""
-        size = WIDTHS[width & 3]
-        self._tell_of_block(width, count, size, address if is_memory else None, buffer, 'read', 'write')
-        for i in range(count):
-            self.machine.check_time()
-            source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
-            with self.machine.quietly():
-                self.machine.put(target, get(source, size), size)
+        size, done = WIDTHS[width & 3], 0
+        try:
+            for i in range(count):
+                self.machine.check_time()
+                done += 1
+                source, target = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
+                with self.machine.quietly():
+                    self.machine.put(target, get(source, size), size)
+        finally:
+            self._tell_of_block(width, done, size, address if is_memory else None, buffer, 'read', 'write')
 
     def _write_block(self, put, width, address, count, buffer, is_memory):
-        size = WIDTHS[width & 3]
-        self._tell_of_block(width, count, size, address if is_memory else None, buffer, 'write', 'read')
-        for i in range(count):
-            self.machine.check_time()
-            target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
-            with self.machine.quietly():
-                put(target, self.machine.number(source, size), size)
+        size, done = WIDTHS[width & 3], 0
+        try:
+            for i in range(count):
+                self.machine.check_time()
+                done += 1
+                target, source = address + (0 if width & 4 else i * size), buffer + (0 if width & 8 else i * size)
+                with self.machine.quietly():
+                    put(target, self.machine.number(source, size), size)
+        finally:
+            self._tell_of_block(width, done, size, address if is_memory else None, buffer, 'write', 'read')
 
     def _tell_of_block(self, width, count, size, address, buffer, address_kind, buffer_kind):
-        """A block service touches two places, and the listener of an SMI is told of each as one access. A port is no
-        place in memory, and has None for the address"""
+        """A block service touches two places, and the listener of an SMI is told of each as one access, as far as the
+        service came. A port is no place in memory, and has None for the address"""
         if count and address is not None:
             self.machine.announce(address_kind, address, size if width & 4 else count * size)
         if count:

@@ -612,6 +612,21 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
             with self.subTest(bits=bits):
                 self.assertEqual((smi.ending[:2], smi.outside), (('returned', 0), []))
 
+    def test_block_that_ends_in_the_middle(self):
+        """It is listed as far as the service came, up to the place that isn't there, and not with its count"""
+        for number, handler in enumerate((
+                'table->ports.read(&table->ports, 0, 0x80, *(size*)buffer, (void*)0x1FFFFF00);',
+                'table->memory.write(&table->memory, 0, 0x90000000, *(size*)buffer, (void*)0x1FFFFF00);',
+                'table->memory.read(&table->memory, 0, 0x90000000, *(size*)buffer, (void*)0x20FFFF00);')):
+            for bits, smi in self.calls(handler + ' return 0;', b'\xFF' * 8, seconds=5):
+                with self.subTest(handler=handler, bits=bits):
+                    self.assertEqual(smi.ending.kind, 'fault')
+                    found = {one.address: (one.kind, one.size) for one in smi.outside if one.place != smm.BUFFER}
+                    if number < 2:
+                        self.assertEqual(found.pop(0x1FFFFF00), ('read' if number else 'write', 1))
+                    size = found.pop(0x90000000)[1] if number else 1
+                    self.assertEqual((size, found), (0x101 if number == 2 else 1, {}))
+
     def test_pointer_to_the_stack_range(self):
         """Only what lies in the part of the stack that is in use is the handler's own"""
         body = 'u32** at = buffer; *(volatile u32*)at[0] = 1; *(volatile u32*)at[1] = 2; return 0;'
