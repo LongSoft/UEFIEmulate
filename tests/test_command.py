@@ -125,7 +125,7 @@ class Command(unittest.TestCase):
         code, lines = self.stream(path)
         self.assertEqual((code, sum(line['kind'] == 'code' for line in lines)), (0, 10000))
         found = self.messages(lines)
-        self.assertEqual([(line['code'], line['level']) for line in found], [('codes-left-out', 'warning')])
+        self.assertEqual([(line['code'], line['level']) for line in found], [('items-left-out', 'warning')])
         self.assertIn('2000 more', found[0]['text'])
 
     def test_utef_of_notifications_without_a_guid(self):

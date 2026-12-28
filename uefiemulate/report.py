@@ -301,7 +301,7 @@ def _code_lines(status_codes, times, ports, left, module_of=lambda _field, _entr
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value), **shown('codes', (port, value))}
               for port, value in ports]
     if left:
-        lines.append(_message('codes-left-out', 'Port 80h: %d more codes are not listed' % left, 'warning'))
+        lines.append(_message(utef.LEFT_OUT, 'Port 80h: %d more codes are not listed' % left, 'warning'))
     return lines
 
 
@@ -324,7 +324,7 @@ def _smi_lines(called, which, given, result):
     lines = [_call('handler', called.ending, bits, numbers.get(called.owner, MAIN), **name)]
     lines += [_access(one, called.span, numbers) for one in called.outside]
     if called.left_out:
-        lines.append(_message('accesses-left-out', '%d more accesses of the handler are not listed' % called.left_out,
+        lines.append(_message(utef.LEFT_OUT, '%d more accesses of the handler are not listed' % called.left_out,
                               'warning'))
     if given and not called.read_buffer:
         lines.append(_message('buffer-not-read', 'The handler never read the buffer'))
@@ -338,7 +338,7 @@ def _smi_lines(called, which, given, result):
     more += [_variable(*one, module_of('variables', one)) for one in called.variables]
     more += _code_lines(called.statuses, called.status_times, called.codes, called.codes_left, module_of)
     more += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in called.made_up.items()]
-    more += [_message('left-out', text, 'warning') for text in _left_text(called.lists_left)]
+    more += [_message(utef.LEFT_OUT, text, 'warning') for text in _left_text(called.lists_left)]
     return lines + [{**line, 'x-handler': True} for line in more]
 
 
@@ -350,7 +350,7 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
-    lines += [_message('left-out', text, 'warning') for text in _left_text(result.left_out)]
+    lines += [_message(utef.LEFT_OUT, text, 'warning') for text in _left_text(result.left_out)]
     lines += _code_lines(result.statuses, result.status_times, result.ports, result.codes_left)
     if is_pei:
         lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex()} for kind, content in result.hobs]

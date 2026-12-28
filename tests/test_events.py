@@ -97,7 +97,8 @@ static void show(void* event, void* context)
                 self.assertEqual(result.left_out, dict.fromkeys(kept, 400))
                 self.assertIn('Not listed: 400 more notifications', report.as_text(result).splitlines())
                 lines = utef.read(report.as_stream(result, 0, {}, None, ())).lines
-                self.assertEqual([line['level'] for line in lines if line.get('code') == 'left-out'], ['warning'] * 4)
+                self.assertEqual([line['level'] for line in lines if line.get('code') == 'items-left-out'],
+                                 ['warning'] * 4)
         self.assertLessEqual(len(self.log), 102)
         self.assertIn('more lines are left out', self.log[-1])
 

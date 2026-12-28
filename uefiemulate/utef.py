@@ -190,8 +190,11 @@ def _bytes(line):
     return json.dumps(_cut(_clean(line)), ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+LEFT_OUT = 'items-left-out'  # In every stream, whatever is missing there
+
+
 def _left_out(number):
-    return _bytes({'kind': 'message', 'level': 'warning', 'code': 'lines-left-out',
+    return _bytes({'kind': 'message', 'level': 'warning', 'code': LEFT_OUT,
                    'text': 'The last %d lines are left out, as the stream or a line would be too long' % number})
 
 

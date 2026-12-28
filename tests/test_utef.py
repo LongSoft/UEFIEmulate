@@ -619,7 +619,7 @@ class Writing(unittest.TestCase):
         found = self.written(good, long, good)
         self.assertEqual((found[0], len(found)), (good, 2))
         self.assertEqual([found[1][name] for name in ('kind', 'level', 'code')],
-                         ['message', 'warning', 'lines-left-out'])
+                         ['message', 'warning', 'items-left-out'])
         self.assertIn('2 lines', found[1]['text'])
 
     def test_too_many_lines(self):
