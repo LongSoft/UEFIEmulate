@@ -350,6 +350,8 @@ class Machine:
             self.uc.mem_write(address, bytes(data))
         except unicorn.UcError:
             raise BadPointer(address, len(data)) from None
+        if data:  # The engine would go on with the code that it translated there before
+            self.uc.ctl_remove_cache(address, address + len(data))
 
     def number(self, address, size=None):
         """The number at an address, by default one as large as a pointer"""

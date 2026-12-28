@@ -41,6 +41,22 @@ class Memory(drivers.Drivers):
     CHECK(boot->pages(AT, DATA, 2, &second) == 0 && *(volatile u32*)(size)second == 0);
     return 0;''')
 
+    def test_code_replaced_by_a_service(self):
+        """Code that a service writes over other code is what runs from then on, as with an unpacked module"""
+        self.check('''
+    static const u8 eleven[] = { 0xB8, 11, 0, 0, 0, 0xC3 }, twelve[] = { 0xB8, 12, 0, 0, 0, 0xC3 };
+    void* it = 0;
+    int (*code)(void);
+    CHECK(boot->pool(DATA, 100, &it) == 0);
+    code = (int (*)(void))it;
+    boot->copy(it, eleven, 6);
+    CHECK(code() == 11);
+    boot->copy(it, twelve, 6);
+    CHECK(code() == 12);
+    boot->copy(it, eleven, 2);
+    CHECK(code() == 11);
+    return 0;''')
+
     def test_pool(self):
         """There is always enough if everything is given back"""
         self.check('''
