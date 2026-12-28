@@ -877,6 +877,33 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                 self.assertEqual([ending.kind for ending in endings], ['returned', 'fault', 'returned'])
                 self.assertEqual((endings[0].value, endings[2].value), (1, 2))
 
+    CHAIN = '''
+static Smm* table;
+static System* all;
+static void *event, *timer;
+static void on_signal(void* event, void* context) { (void)context; all->boot->signal(event); }
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    size number = 0;
+    (void)handle; (void)context; (void)bytes;
+    if (*(u8*)buffer) return all->boot->signal(event);
+    return all->boot->wait(1, &timer, &number);
+}'''
+
+    def test_chain_without_end(self):
+        """The call ends at the limit, as an entry does, and the next one is as on a new runner"""
+        body = '''
+    all = system;
+    CHECK(boot->event(0x200, 8, on_signal, 0, &event) == 0);
+    CHECK(boot->event(0x80000000, 0, 0, 0, &timer) == 0 && boot->set_timer(timer, 1, 5) == 0);''' + GUID_HANDLER
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(body, self.CHAIN, bits)
+                first, second, third = (runner.smi(ONE, content) for content in (b'\0', b'\1', b'\0'))
+                self.assertEqual((first.ending[:2], second.ending.kind), (('returned', 0), 'limit'))
+                self.assertIn('one notification after another', second.ending.reason)
+                self.assertEqual((third.ending, report.smi_code(second, bits)), (first.ending, 2))
+
     def test_flags_after_a_faulted_call(self):
         """A call has the same result before and after one that faulted with the flag for strings set"""
         more = '''

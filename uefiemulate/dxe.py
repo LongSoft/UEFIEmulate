@@ -199,8 +199,14 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         """An earlier call can have ended in the middle of a notification, with others due behind it"""
         self.level, self.chain, self.running = events.APPLICATION, 0, [self.main]
         self._forget_due()
+        self.too_many = False
         with super()._each_call():
             yield
+
+    def _call_code(self, function, *arguments):
+        """The Ending of a function in a call, which is over with a chain of notifications that has no end"""
+        ending = self.machine.call(function, *arguments)
+        return self._past_limit() or ending if ending.kind == 'returned' else ending
 
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
@@ -215,7 +221,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         if not self._in_main(address):
             raise ValueError('the module has no function %d in the protocol %s' % (number, guid))
         with self._each_call():
-            return self.machine.call(address, *arguments)
+            return self._call_code(address, *arguments)
 
     # What is where
 

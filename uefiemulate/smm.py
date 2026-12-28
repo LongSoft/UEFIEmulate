@@ -526,7 +526,7 @@ class Smm(dxe.Dxe):
                 arguments = (handle, 0, data, base)
             self._last_owner = self.owners[handle].name
             with self._running(self.owners[handle]):
-                ending = self.machine.call(one.function, *arguments)
+                ending = self._call_code(one.function, *arguments)
             if ending.kind != 'returned':
                 break
             if ending.value == SUCCESS or statuses.is_error(ending.value, self.machine.bits):

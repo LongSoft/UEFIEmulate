@@ -580,6 +580,18 @@ class Calls(drivers.Drivers):
                 self.assertEqual(result.ending.value, 0)
                 self.assertEqual(runner.call('2a6f8c10-b1d4-4e2b-9c7f-112233445566', 1, 40, 2)[:2], ('returned', 42))
 
+    def test_call_with_a_chain_without_end(self):
+        more = 'static Boot* all; static void* event;\n' \
+               'static void on_signal(void* event, void* context) { all->signal(event); }\n' \
+               'static size start(void) { return all->signal(event); }\nstatic void* mine[] = { (void*)start };'
+        body = 'void* handle = 0; all = boot; CHECK(boot->event(0x200, 8, on_signal, 0, &event) == 0);' \
+               'return boot->install(&handle, &ONE, 0, mine);'
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner, result = self.run_one(drivers.build(body, more, bits))
+                self.assertEqual(result.ending[:2], ('returned', 0))
+                self.assertEqual([runner.call(ONE, 0).kind for _ in range(2)], ['limit', 'limit'])
+
     def test_counted_calls(self):
         """Only those of the module count, and each by the GUID and the number of the function"""
         provider = 'void* handle = 0; It* it; CHECK(boot->install(&handle, &ONE, 0, &mine) == 0);' \

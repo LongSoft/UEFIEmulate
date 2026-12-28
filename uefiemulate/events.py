@@ -75,7 +75,7 @@ class Events:
         self.chain = 0  # The length of the chain that the notification ends which runs now, or 0 while none runs
         self.told = 0  # How many notifications came in this run
         self.endings_before = phase.Kept()  # The (cause, Ending, GUID) of each failed one of a driver before the module
-        self.too_many = False  # Whether a chain of the module had too many, and the run has to end with that
+        self.too_many = False  # Whether a chain of the module had too many, and the run or call has to end with that
 
     # Notifications
 
@@ -89,7 +89,7 @@ class Events:
             event, cause, length = best
             if length > MOST_NOTIFICATIONS and event.owner.is_main:
                 self.too_many = True
-                self._forget_due()  # `_call_due` ends the run with this
+                self._forget_due()
                 return None
             self.due.remove(best)
             if event.kind & ON_SIGNAL:
@@ -126,6 +126,10 @@ class Events:
             return self._run_due(then)
         return self.machine.invoke(event.function, event.arguments, after)
 
+    def _past_limit(self):
+        """The Ending of a run or a call that had too many notifications, or None"""
+        return Ending('limit', 0, 0, ENDLESS) if self.too_many else None
+
     def _call_due(self):
         """Runs what is due while no code of a driver runs. Returns the Ending of one of the module's that didn't
         return, or None"""
@@ -133,7 +137,7 @@ class Events:
         while True:
             due = self._next_due()
             if due is None:
-                return Ending('limit', 0, 0, ENDLESS) if self.too_many else None
+                return self._past_limit()
             event, cause, self.chain = due
             self.level, self.shown = event.running_level, {}
             ending = self._call_notification(event)
@@ -311,7 +315,7 @@ class Events:
             wait.told = told
             for number in range(first, wait.count):
                 if self.too_many:
-                    return self._error(UNSUPPORTED)  # The run ends with the limit, which `_call_due` gives
+                    return self._error(UNSUPPORTED)  # It ends with the limit, see `_past_limit`
                 self.machine.check_time()
                 event = self.events.get(self.machine.number(wait.addresses + number * self.machine.registers.size))
                 if event is None or event.kind & ON_SIGNAL:
