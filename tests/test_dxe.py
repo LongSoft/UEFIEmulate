@@ -102,6 +102,16 @@ class Memory(drivers.Drivers):
                 self.assertEqual(result.ending.kind, 'fault')
                 self.assertIn('places in copied code', result.ending.reason)
 
+    def test_register_of_8_bytes(self):
+        """The engine reads it in two halves"""
+        for result in self.check('''
+    volatile u64* both = (volatile u64*)0x90000000;
+    CHECK(*both == 0x1122334455667788 && *(volatile u32*)0x90000004 == 0x11223344);
+    *both = 1;
+    CHECK(*both == 0x1122334455667788 && *(volatile u32*)0x90000008 == 5);
+    return 0;''', memory={0x90000000: 0x1122334455667788, 0x90000008: 5}):
+            self.assertEqual(result.made_up, {})
+
     def test_pool(self):
         """There is always enough if everything is given back"""
         self.check('''

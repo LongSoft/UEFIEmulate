@@ -308,11 +308,19 @@ class Machine:
 
     def device(self, name, start, end):
         """Says that registers are in this part of the memory. Their values are in `memory`"""
+        def register(address):
+            """(address of the register, and the bit in it). The engine takes one of 8 bytes as two of 4"""
+            whole = self.memory.get(address - 4)
+            is_half = address not in self.memory and isinstance(whole, int) and whole >> 32
+            return (address - 4, 32) if is_half else (address, 0)
+
         def read(_uc, offset, size, _):
-            return self._get(self.memory, start + offset, 'memory at %Xh' % (start + offset), size)
+            address, bit = register(start + offset)
+            return self._get(self.memory, address, 'memory at %Xh' % address) >> bit & (1 << 8 * size) - 1
 
         def write(_uc, offset, _size, value, _):
-            self._set(self.memory, start + offset, 'memory at %Xh' % (start + offset), value)
+            address, _ = register(start + offset)
+            self._set(self.memory, address, 'memory at %Xh' % address, value)
         self._claim(name, start, end - start, lambda: self.uc.mmio_map(start, end - start, read, None, write, None))
         self._devices.append((start, end))
         self.log('%s at %Xh to %Xh' % (name, start, end))
