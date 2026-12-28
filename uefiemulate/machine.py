@@ -311,7 +311,8 @@ class Machine:
         self.uc.reg_write(x86.UC_X86_REG_FPCW, FPU_CONTROL[bits])
         self.uc.reg_write(x86.UC_X86_REG_MXCSR, SSE_CONTROL)
         self._before = None  # The state of the processor before a call that did not return
-        self._watched, self._copied = [], set()  # The (start, end) of the code of modules, and the places in other code
+        self._hooked = set()  # The (address, whether it is a jump) of each instruction that has a hook
+        self._copied = 0  # How many of them are not in a module as it was loaded
         self._starts_anew = False  # Whether the engine only stopped to get hooks for such code
         self.uc.hook_add(unicorn.UC_HOOK_EDGE_GENERATED, self._on_new_block)
 
@@ -489,8 +490,13 @@ class Machine:
             raise TooManyPlaces('it has %d places in its code that would each get a hook, more than the %d '
                                 'the engine takes' % (len(places), MOST_PLACES))
         for at, handler, data in places:
-            self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, address + at, address + at)
-        bisect.insort(self._watched, (address, address + size))
+            self._hook(address + at, handler, data)
+
+    def _hook(self, address, handler, data):
+        """A jump is looked at where it is, and for all others _on_place looks at what is there when it runs"""
+        is_jump = handler == self._on_jump
+        self._hooked.add((address, is_jump))
+        self.uc.hook_add(unicorn.UC_HOOK_CODE, handler if is_jump else self._on_place, data, address, address)
 
     def _places(self, content):
         """[(place, handler, data)] of what watch() looks for in this code"""
@@ -501,29 +507,27 @@ class Machine:
         return found + [(at, self._on_jump, content[at]) for at in _idle_loops(content, self.bits)]
 
     def _on_new_block(self, uc, block, _before, _):
-        """The engine is about to run code that it didn't know, or that changed. A module can put code into other
-        memory by itself, so what watch() did not see is looked at here. The engine then has to start at this block
-        anew, as it asks for hooks only while it translates"""
+        """The engine is about to run code that it didn't know, or that changed. A module can write code by itself, into
+        other memory or into its own data, so what watch() did not see is looked at here. The engine then has to start
+        at this block anew, as it asks for hooks only while it translates"""
         address = block.pc
-        number = bisect.bisect_left(self._watched, (address + 1,))  # Of those that start up to here
-        if number and address < self._watched[number - 1][1] or FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
             return
         places = [(address + at, handler, data) for at, handler, data in self._places(self._peek(address, block.size))
-                  if address + at not in self._copied]
+                  if (address + at, handler == self._on_jump) not in self._hooked]
         if not places:
             return
-        if len(self._copied) + len(places) > MOST_PLACES:
+        self._copied += len(places)
+        if self._copied > MOST_PLACES:
             self.stop('fault', 0, 'it has more than %d places in copied code that would each get a hook' % MOST_PLACES)
         else:
-            self._copied.update(at for at, *_ in places)
-            for at, handler, data in places:
-                handler = handler if handler == self._on_jump else self._on_copied
-                self.uc.hook_add(unicorn.UC_HOOK_CODE, handler, data, at, at)
+            for place in places:
+                self._hook(*place)
             self._starts_anew = True
         uc.emu_stop()
 
-    def _on_copied(self, uc, address, size, _):
-        """An instruction of copied code that needs help, if it is still there"""
+    def _on_place(self, uc, address, size, _):
+        """An instruction that needs help, if it is still there"""
         for at, handler, data in self._places(self._peek(address, size)):
             if at == 0 and handler != self._on_jump:
                 handler(uc, address, size, data)

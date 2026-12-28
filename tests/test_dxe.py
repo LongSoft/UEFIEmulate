@@ -89,6 +89,24 @@ class Memory(drivers.Drivers):
         for result in self.check(body):
             self.assertEqual(result.made_up, {'time stamp counter': 1})
 
+    OWN = '''
+    static volatile u8 own[16] = { 0x0F, 0x31, 0xC3 };  /* rdtsc; ret */
+    static const u8 code[] = { %s };
+    size (*run)(void) = (size (*)(void))own;
+    run();
+    for (size i = 0; i < sizeof(code); i++) own[i] = code[i];
+    %s'''
+
+    def test_code_in_the_image_that_is_replaced(self):
+        """A module can write code into its own data too, over other code that needed help or not"""
+        read_msr = '0xB9, 0x77, 2, 0, 0, 0x0F, 0x32, 0xC3'  # mov ecx, 277h; rdmsr; ret
+        for result in self.check(self.OWN % (read_msr, 'return (u32)run() == 0x1234 ? 0 : 1;'), msrs={0x277: 0x1234}):
+            self.assertEqual(result.made_up, {'time stamp counter': 1})
+        for result in self.check(self.OWN % ('0xB0, 0x31, 0xC3', 'return (run() & 0xFF) == 0x31 ? 0 : 1;')):
+            self.assertEqual(result.made_up, {'time stamp counter': 1})
+        for result in self.check(self.OWN % ('0x90, 0x0F, 0x31, 0xC3', 'run(); return 0;')):
+            self.assertEqual(result.made_up, {'time stamp counter': 2})
+
     def test_endless_loop_in_copied_code(self):
         """It is seen at once, as one in a module is"""
         for result in self.results(self.COPIED % ('0xF3, 0x90, 0xEB, 0xFC', '((void (*)(void))it)(); return 0;')):
