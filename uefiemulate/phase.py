@@ -290,9 +290,7 @@ class Phase:
         self.machine.write(target, self.machine.read(source, size))
 
     def _set(self, target, size, value):
-        with self.machine.quietly():
-            size = len(self.machine.read(target, size))  # Whether there is so much memory at all
-        self.machine.write(target, bytes([value]) * size)
+        self.machine.fill(target, size, value)
 
     def _reset(self, *_):
         return self.machine.stop('reset', 0, 'it asked for a reset')

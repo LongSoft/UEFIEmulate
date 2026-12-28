@@ -41,7 +41,7 @@ Data that UEFIExtract can't unpack is named on stderr, as the module may be in i
 | `--msr N=VALUE`, `--port N=VALUE`, `--memory ADDRESS=VALUE` | the value of a register. One in memory can be anywhere that isn't taken |
 | `--stand-in GUID[=STATUS]` | gives the module a PPI or protocol whose functions only return the status |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
-| `--seconds N` | how long the entry and each notification may take |
+| `--seconds N` | how long the entry and each notification may take, a day (86400) at most |
 | `--log` | prints on stderr what happens on the way |
 | `--uefiextract PROGRAM` | where UEFIExtract is |
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |

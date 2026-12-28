@@ -24,6 +24,7 @@ HEAP, HEAP_SIZE = 0x4000000, 0x10000000
 KIND = 4  # Of memory that nobody said more about, by the numbers of the UEFI specification
 MOST_KINDS = 255
 LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
+DEVICE_PIECE = 256  # Bytes of registers between two looks at the clock
 END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
 RETURN = b'\xc3'
 # The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED. The engine gives the values of
@@ -246,7 +247,7 @@ class Machine:
         self._is_suspect = False  # Whether to look at a loop now
         self._touched = {}  # {place of the hardware: whether its value is always the same}
         self.heap = Region(HEAP, HEAP_SIZE)
-        self._end = 0  # When the time of the call is over
+        self._end = float('inf')  # When the time of the call is over, while one runs
         self.uc = unicorn.Uc(unicorn.UC_ARCH_X86, self.registers.mode)
         self._mapped = FUNCTIONS  # The function area is mapped as far as the functions made are, and no further
         self._map_functions(CONTINUE)
@@ -342,9 +343,22 @@ class Machine:
         if size > LARGEST:
             raise BadPointer(address, size)
         try:
-            return bytes(self.uc.mem_read(address, size))
+            return b''.join(self.uc.mem_read(start, length) for start, length in self._pieces(address, size))
         except unicorn.UcError:
             raise BadPointer(address, size) from None
+
+    def _pieces(self, address, size):
+        """[(address, size)] for the engine. It asks the emulator for each register, so many of them take long, and
+        those are done in parts, for as long as the call has time. Other memory takes no time worth a look"""
+        if not any(start < address + size and address < end for start, end in self._devices):
+            yield address, size
+            return
+        end = address + size
+        while address < end:
+            self.check_time()
+            length = min(end, (address // DEVICE_PIECE + 1) * DEVICE_PIECE) - address
+            yield address, length
+            address += length
 
     def write(self, address, data):
         self._poke(address, data)
@@ -354,12 +368,20 @@ class Machine:
         if any(start < address + len(data) and address < start + size for start, size in self._flash):
             self._count_ignored()
             return
+        data, first = bytes(data), address
         try:
-            self.uc.mem_write(address, bytes(data))
+            for start, length in self._pieces(address, len(data)):
+                self.uc.mem_write(start, data[start - first:start - first + length])
         except unicorn.UcError:
             raise BadPointer(address, len(data)) from None
         if data:  # The engine would go on with the code that it translated there before
             self.uc.ctl_remove_cache(address, address + len(data))
+
+    def fill(self, address, size, value):
+        """Writes the same byte again and again"""
+        if size > LARGEST:
+            raise BadPointer(address, size)
+        self.write(address, bytes([value]) * size)
 
     def number(self, address, size=None):
         """The number at an address, by default one as large as a pointer"""
@@ -643,7 +665,10 @@ class Machine:
             self.uc.context_restore(self._before)
         self._before = self.uc.context_save()
         self.uc.reg_write(x86.UC_X86_REG_EFLAGS, FLAGS)
-        ending = self._call(address, *arguments)
+        try:
+            ending = self._call(address, *arguments)
+        finally:
+            self._end = float('inf')
         if ending.kind == 'returned':
             self._before = None
         return ending

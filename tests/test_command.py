@@ -3,10 +3,12 @@ import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 import uuid
@@ -741,6 +743,35 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         code, _, errors = self.run_it(path, '--log')
         self.assertEqual(code, 0)
         self.assertIn('the boot mode becomes 11h', errors)
+
+    def test_too_many_seconds(self):
+        path = self.file('module.efi', self.module('return 0;'))
+        for text in ('1e10', '86401', 'nan', '-1', '0'):
+            with self.subTest(text=text):
+                code, _, errors = self.run_it(path, '--seconds', text)
+                self.assertEqual(code, 1)
+                self.assertIn('is no time', errors)
+        self.assertEqual(self.run_it(path, '--seconds', '86400')[0], 0)
+
+    def test_interrupt(self):
+        """Ctrl-C ends the program at once and quietly. A shell gives 130 for one that this signal ended"""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(command.__file__)))
+        paths = os.pathsep.join(filter(None, (root, os.environ.get('PYTHONPATH'))))
+        for body in ('u32 n = 0; for (;;) if (++n == 0x7FFFFFFF) post(1);',
+                     'for (;;) (*pei)->set_boot_mode(pei, 0x11);'):
+            with self.subTest(body=body):
+                path = self.file('module.efi', self.module(body))
+                running = subprocess.Popen([sys.executable, '-m', 'uefiemulate', 'pei', path], text=True,
+                                           cwd=self.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           env=dict(os.environ, PYTHONPATH=paths))
+                self.addCleanup(running.kill)
+                time.sleep(1.5)
+                started = time.monotonic()
+                running.send_signal(signal.SIGINT)
+                out, errors = running.communicate(timeout=10)
+                self.assertIn(running.returncode, (130, -signal.SIGINT))
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertEqual((out, errors), ('', ''))
 
     def test_as_a_program(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(command.__file__)))

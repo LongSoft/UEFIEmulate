@@ -2,10 +2,13 @@
 """The command line: runs a module and prints what it did"""
 import argparse
 import collections
+import contextlib
 import os
 import re
 import shutil
+import signal
 import sys
+import threading
 import uuid
 
 from uefiemulate import dxe, events, pei, report, smm, tree, utef_lines, volumes
@@ -18,6 +21,8 @@ HOB = re.compile(r'(%s)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'
 VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'), re.DOTALL)
 KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
+MOST_SECONDS = 24 * 60 * 60
+INTERRUPTED = 130  # The exit code after Ctrl-C, as a shell has it
 
 # What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
 # about data of the image that nobody could read. files is the Tree, or None if nobody needs it
@@ -100,12 +105,26 @@ def register_setting(text):
     return name.upper(), (smm.BUFFER if value.lower() == smm.BUFFER else number(value))
 
 
+@contextlib.contextmanager
+def ended_by_interrupt():
+    """While a module runs, Ctrl-C ends the program as if it were none of Python's, as Python hears of it only when the
+    engine comes back. A shell gives 130 as the exit code then"""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    before = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
 def seconds(text):
     try:
         value = float(text)
     except ValueError:
         value = 0
-    if not 0 < value < float('inf'):
+    if not 0 < value <= MOST_SECONDS:
         raise argparse.ArgumentTypeError('%r is no time' % text)
     return value
 
@@ -285,8 +304,9 @@ def run(arguments):
         raise Unusable(error) from None
     called = not_called = result = None
     try:
-        result = runner.run(found.module)
-        called = runner.smi(smi, buffer, dict(registers)) if smi is not None else None
+        with ended_by_interrupt():
+            result = runner.run(found.module)
+            called = runner.smi(smi, buffer, dict(registers)) if smi is not None else None
     except ValueError as error:
         if result is None or report.exit_code(result) == report.RETURNED:
             word = report.WRONG_ARGUMENTS if result else report.WRONG_FILE
@@ -315,6 +335,8 @@ def main(arguments=None):
             stream.reconfigure(errors='backslashreplace')
     try:
         return run(arguments)
+    except KeyboardInterrupt:
+        return INTERRUPTED
     except Unusable as error:
         print('uefiemulate: %s' % error, file=sys.stderr)
         if '--utef' in (sys.argv[1:] if arguments is None else arguments):

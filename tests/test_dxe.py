@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
+import time
 import unittest.mock
 
 import drivers
@@ -116,6 +117,36 @@ class Memory(drivers.Drivers):
         CHECK(boot->pool(DATA, 0x100000, (void**)&one) == 0 && boot->free_pool(one) == 0);
     CHECK(boot->pool(DATA, (size)1 << 30, (void**)&one) == ERROR(RESOURCES));
     return 0;''')
+
+    def test_services_on_registers_keep_the_time(self):
+        """The emulator is asked for each register, which takes minutes for many MB"""
+        for body in ('boot->copy((void*)0x92000000, (void*)0x90000000, 0x2000000);',
+                     'boot->set((void*)0x90000000, 0x2000000, 1);',
+                     'u32 crc; boot->crc((void*)0x90000000, 0x2000000, &crc);'):
+            with self.subTest(body=body):
+                started = time.monotonic()
+                for result in self.results(body + ' return 0;', seconds=1):
+                    self.assertEqual(result.ending.kind, 'limit')
+                self.assertLess(time.monotonic() - started, 8)
+
+    def test_set_mem_does_not_read(self):
+        """A register is used once by it, as it is by a write of the module's own"""
+        for body in ('boot->set((void*)0x90000000, 4, 1);', '*(volatile u32*)0x90000000 = 0x01010101;'):
+            for result in self.results(body + ' return 0;'):
+                self.assertEqual((result.ending[:2], result.made_up), (('returned', 0), {'memory at 90000000h': 1}))
+
+    def test_copy_that_overlaps(self):
+        """Forwards and backwards, by less than what is copied"""
+        for source, target in ((0, 0x101), (0x101, 0)):
+            with self.subTest(source=source):
+                self.check('''
+    u64 pages = 0;
+    CHECK(boot->pages(ANYWHERE, DATA, 0x30, &pages) == 0);
+    u8* at = (u8*)(size)pages;
+    for (u32 i = 0; i < 0x30000; i++) at[i] = (u8)(i * 7 + i / 251);
+    boot->copy(at + %d, at + %d, 0x20001);
+    for (u32 i = 0, old = %d; i < 0x20001; i++, old++) CHECK(at[%d + i] == (u8)(old * 7 + old / 251));
+    return 0;''' % (target, source, source, target))
 
     def test_sizes_no_memory_is_that_big(self):
         """Sizes that are no sizes of memory are refused, and nothing is given"""
