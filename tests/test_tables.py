@@ -5,8 +5,9 @@ import uuid
 
 import drivers
 import images
+import schema
 from drivers import FOUR, ONE, THREE, TWO
-from uefiemulate import report
+from uefiemulate import report, utef
 
 SETTINGS = '3C7D193C-682C-4C14-A68F-552DEA4F437E'
 
@@ -79,6 +80,44 @@ class Variables(drivers.Drivers):
     CHECK(run->next_variable(0, name, &guid) == ERROR(INVALID));
     return 0;''', self.MORE,
                    variables={(ONE, 'One'): (3, b'1'), (TWO, 'Second'): (3, b'2')})
+
+    def test_names_that_are_almost_the_same(self):
+        """Each letter counts, also half of a pair, which is no text"""
+        for result in self.check('''
+    Runtime* run = system->runtime;
+    static const u16 first[] = { 0xD800, 0 }, second[] = { 0xD801, 0 }, third[] = { 0xFFFD, 0 };
+    static u16 name[8];
+    Guid guid;
+    CHECK(run->set_variable(first, &ONE, BOOT, 1, "a") == 0);
+    bytes = sizeof(data);
+    CHECK(run->variable(second, &ONE, 0, &bytes, data) == ERROR(NOT_FOUND));
+    CHECK(run->variable(third, &ONE, 0, &bytes, data) == ERROR(NOT_FOUND));
+    CHECK(run->variable(first, &ONE, 0, &bytes, data) == 0 && bytes == 1 && data[0] == 'a');
+    bytes = sizeof(name);
+    CHECK(run->next_variable(&bytes, name, &guid) == 0 && name[0] == 0xD800);
+    return 0;''', self.MORE):
+            self.assertIn(r'Variable: read \ud800 of ' + ONE, report.as_text(result))
+            content = report.as_stream(result, 0, {}, None, [])
+            self.assertEqual(schema.faults(content), [])
+            lines = utef.read(content).lines
+            self.assertIn(r'Variable: read \ud800 of ' + ONE, [line.get('text') for line in lines])
+            self.assertIn({'kind': 'variable', 'module': 1, 'guid': ONE, 'name': '\ufffd', 'change': 'missing'}, lines)
+
+    def test_long_names(self):
+        """One that is longer than any that can be kept isn't taken for another one with the same beginning"""
+        self.check('''
+    Runtime* run = system->runtime;
+    static u16 name[1200];
+    for (int i = 0; i < 1024; i++)
+        name[i] = 'x';
+    CHECK(run->set_variable(name, &ONE, BOOT, 1, "a") == 0);
+    bytes = sizeof(data);
+    CHECK(run->variable(name, &ONE, 0, &bytes, data) == 0);
+    for (int i = 1024; i < 1100; i++)
+        name[i] = 'x';
+    CHECK(run->variable(name, &ONE, 0, &bytes, data) == ERROR(NOT_FOUND));
+    CHECK(run->set_variable(name, &ONE, BOOT, 1, "b") == ERROR(INVALID));
+    return 0;''', self.MORE)
 
     def test_room(self):
         self.check('''

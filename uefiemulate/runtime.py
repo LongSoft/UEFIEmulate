@@ -10,16 +10,20 @@ from uefiemulate.phase import (INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, S
 AT_BOOT, AT_RUNTIME, COUNTED, SIGNED, APPEND, NEWLY_SIGNED = 0x02, 0x04, 0x10, 0x20, 0x40, 0x80
 TIME_SIZE, MIN_CERTIFICATE = 16, 24  # In front of the data of a signed variable
 STORAGE, LARGEST_VARIABLE, VARIABLE_HEADER = 0x40000, 0x10000, 60
-MOST_LETTERS = 1024  # Of a name
+MOST_LETTERS, TEXT = 1024, 'utf-16-le'  # Of a name
 # When it is, always: 2020-01-01, noon, in no time zone. A clock shows whole seconds
 NOW = struct.pack('<H6BIh2B', 2020, 1, 1, 12, 0, 0, 0, 0, 0x7FF, 0, 0)
 CLOCK = struct.pack('<2IB', 1, 50000000, 0)
 READ, MISSING, WRITTEN, DELETED = 'read', 'missing', 'written', 'deleted'
 
 
+def _bytes_of(name):
+    return name.encode(TEXT, 'surrogatepass')
+
+
 def _size_of(name, data):
     """What a variable takes of the storage, with its header and its name"""
-    return VARIABLE_HEADER + 2 * len(name) + len(data)
+    return VARIABLE_HEADER + len(_bytes_of(name)) + len(data)
 
 
 class Runtime:
@@ -28,14 +32,15 @@ class Runtime:
         self.variables = {key: (attributes, bytes(data)) for key, (attributes, data) in self.options.variables.items()}
 
     def _text(self, address):
-        """The text up to a 0, which gets lost if nothing ends it"""
+        """The text up to a 0, which gets lost if nothing ends it. One letter more than a name can have is enough to see
+        that it is too long. Half of a pair stays, so two names never become the same"""
         found = b''
-        while len(found) < 2 * MOST_LETTERS:
+        while len(found) <= 2 * MOST_LETTERS:
             letter = self.machine.read(address + len(found), 2)
             if letter == b'\0\0':
                 break
             found += letter
-        return found.decode('utf-16-le', 'replace')
+        return found.decode(TEXT, 'surrogatepass')
 
     def _note_variable(self, key, what):
         if self._is_listed('variables', (*key, what), self._who_asks()):
@@ -65,14 +70,15 @@ class Runtime:
         if number == len(keys):
             return self._error(NOT_FOUND)
         next_guid, next_name = keys[number]
-        status = self._fill(size, name, next_name.encode('utf-16-le') + b'\0\0')
+        status = self._fill(size, name, _bytes_of(next_name) + b'\0\0')
         if status == SUCCESS:
             self.machine.write(guid, uuid.UUID(next_guid).bytes_le)
         return status
 
     def _set_variable(self, name, guid, attributes, size, address):
         key = (self._guid(guid), self._text(name)) if name and guid else ('', '')
-        if not key[1] or attributes & AT_RUNTIME and not attributes & AT_BOOT or size and not address or (
+        is_name = 0 < len(_bytes_of(key[1])) <= 2 * MOST_LETTERS
+        if not is_name or attributes & AT_RUNTIME and not attributes & AT_BOOT or size and not address or (
                 _size_of(key[1], b'') + size > LARGEST_VARIABLE):
             return self._error(INVALID_PARAMETER)
         if attributes & (COUNTED | NEWLY_SIGNED):

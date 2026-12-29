@@ -318,6 +318,8 @@ def _dxe_lines(result, module):
 def _variable(guid, name, change, module=MAIN):
     if not name:
         return _message('variable-without-name', 'Variable: %s one with no name of %s' % (change, guid), module=module)
+    if any('\ud800' <= letter <= '\udfff' for letter in name):  # Half of a pair is no text
+        return _message('variable-without-text', _variable_text(guid, name, change), module=module)
     return {'kind': 'variable', 'module': module, 'guid': guid, 'name': name, 'change': change}
 
 
