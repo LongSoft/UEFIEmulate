@@ -45,10 +45,13 @@ class Options(phase.Options):
     boot_mode: int = 0
     # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
     named: str = ''
+    installed_only: bool = False  # No notification gets a stand-in for a PPI that nobody installs
 
-    def __init__(self, boot_mode=0, *options, named='', **others):  # The boot mode is first, so Options(0x11) sets it
+    # The boot mode is first, so Options(0x11) sets it
+    def __init__(self, boot_mode=0, *options, named='', installed_only=False, **others):
         super().__init__(*options, **others)  # Then the others, in the order of the fields of the phase
         self.boot_mode, self.named = boot_mode, phase.canonical_guid(named) if named else ''
+        self.installed_only = installed_only
 
 
 class Pei(phase.Phase):
@@ -168,7 +171,7 @@ class Pei(phase.Phase):
         """The (notification, PPI) to run next. The ones whose PPI nobody installed come last, with a stand-in for it"""
         due = self._next_waiting()
         if due is None:
-            others = [n for n in self.notifications if n.descriptor not in self.told]
+            others = [n for n in self.notifications if n.descriptor not in self.told and self._comes_at_the_end(n.guid)]
             if not others:
                 return None
             guid = others[0].guid
@@ -179,6 +182,14 @@ class Pei(phase.Phase):
             self.waiting.append((n, ppi) for n in others if n.guid == guid for ppi in ppis)
             due = self._next_waiting()
         return due
+
+    def _comes_at_the_end(self, guid):
+        """Whether a notification runs although nobody installed its PPI. If not, the PPI is one that isn't there"""
+        is_volume = guid in VOLUME_PPIS and bool(self.flash.volumes)
+        if not self.options.installed_only or guid in self.options.stand_ins or is_volume:
+            return True
+        self.missing.append(guid)
+        return False
 
     def _next_waiting(self):
         """The first (notification, PPI) of those that wait, or None"""

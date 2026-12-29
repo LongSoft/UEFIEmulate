@@ -61,6 +61,7 @@ Only for `pei`:
 | Option | What it does |
 |---|---|
 | `--boot-mode N` | the boot mode, 0 if not given |
+| `--installed-only` | runs no notification whose PPI nobody installs. Without this option it runs at the end, with a stand-in. The PPI is then "Not found", if `--stand-in` doesn't give it |
 
 Only for `dxe` and `smm`:
 
@@ -227,7 +228,8 @@ Some things are different from a board without a line in the output:
 - **The list of HOBs** of a PEI module has only its first one, for the handoff. HOBs about memory, the processor or
   volumes are missing.
 - **Control registers** and the descriptor tables are the ones of the engine.
-- **Notifications** run as the PEI core runs them. One whose PPI nobody installs runs at the end, with a stand-in.
+- **Notifications** run as the PEI core runs them. One whose PPI nobody installs runs at the end, with a stand-in,
+  or with `--installed-only` not at all.
 - **Volumes** come in the order of the PEI core: first the one that the processor starts from, then the others.
 - **Writes to flash** change nothing, as on a board, and are counted.
 - **PCI registers** are always 0.

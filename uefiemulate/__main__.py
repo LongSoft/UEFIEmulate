@@ -154,6 +154,8 @@ def parser():
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
     add_options(one, 'PPI')
     one.add_argument('--boot-mode', type=number, default=0, metavar='N')
+    one.add_argument('--installed-only', action='store_true', help='run no notification whose PPI nobody installs, '
+                     'instead of giving it a stand-in')
     for kind, name, more in (('dxe', 'DXE driver', ''), ('smm', 'SMM driver', '''
 The handlers that it registers are listed. None of them is called unless --smi asks for one.''')):
         one = kinds.add_parser(kind, help='run a %s' % name, epilog=EPILOG, description=DESCRIPTION % (
@@ -321,7 +323,8 @@ def runner_of(a, found, log):
     options = {'ports': dict(a.port), 'msrs': dict(a.msr), 'memory': dict(a.memory), 'stand_ins': dict(a.stand_in),
                'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'address': a.at}
     if a.kind == 'pei':
-        return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid, **options), log)
+        return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid,
+                                                installed_only=a.installed_only, **options), log)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
                    hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid)
     runner = smm.Smm if a.kind == 'smm' else dxe.Dxe

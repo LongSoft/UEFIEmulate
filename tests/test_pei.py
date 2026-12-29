@@ -540,6 +540,14 @@ static const Descriptor later[] = { { DISPATCH | LAST, &ONE, (void*)on_one } };
             self.assertEqual(result.statuses, [(1, 0x22)])
             self.assertEqual(result.stand_ins, [TWO])
 
+    def test_only_installed_ppis(self):
+        """Then the other PPI is missing, unless the user has a stand-in for it"""
+        body = '(*pei)->install(pei, ppi); (*pei)->notify(pei, calls); return 6;'
+        for stand_ins, codes, missing in (({}, [1], [TWO]), ({TWO: 0}, [1, 2], [])):
+            for result in self.results(body, self.MORE, installed_only=True, stand_ins=stand_ins):
+                self.assertEqual(([value for _, value in result.ports], result.missing), (codes, missing))
+                self.assertEqual(result.stand_ins, list(stand_ins))
+
     def test_ppi_that_comes_later(self):
         body = '(*pei)->notify(pei, calls); post(8); (*pei)->install(pei, ppi); post(9); return 6;'
         for result in self.results(body, self.MORE):
