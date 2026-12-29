@@ -436,11 +436,11 @@ class Hardware(MachineTest):
         for body, name in (('mov $7, %%eax; cpuid', 'CPUID function 7h'), ('rdtsc', 'time stamp counter'),
                            ('rdtscp', 'time stamp counter'), ('rdrand %%ecx', 'random numbers'),
                            ('rdseed %%edx', 'random numbers'), ('rdrand %%cx', 'random numbers'),
-                           ('rdrand %%rcx', 'random numbers')):
+                           ('rdrand %%rcx', 'random numbers'), ('rdrand %%r8d', 'random numbers')):
             for bits in (32, 64) if '%%r' not in body else (64,):
                 with self.subTest(body=body, bits=bits):
-                    machine, entry = self.machine('__asm__ volatile("%s" : : : "eax", "ebx", "ecx", "edx"); return 7;'
-                                                  % body, bits)
+                    machine, entry = self.machine('__asm__ volatile("%s" : : : "eax", "ebx", "ecx", "edx"%s);'
+                                                  'return 7;' % (body, ', "r8"' if bits == 64 else ''), bits)
                     self.assertEqual(machine.call(entry).value, 7)
                     self.assertEqual(list(machine.made_up), [name])
 

@@ -31,7 +31,7 @@ RETURN = b'\xc3'
 # The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED. The engine gives the values of
 # the second two
 MOST_PLACES = 4096  # Of one module's code, the places that get a hook: each hook is checked for every block translated
-PREFIXES = {32: rb'\x66{0,2}', 64: rb'[\x66\x48-\x4F]{0,2}'}  # In 32-bit code, 40h to 4Fh are INC and DEC
+PREFIXES = {32: rb'\x66{0,2}', 64: rb'[\x66\x40-\x4F]{0,2}'}  # In 32-bit code, 40h to 4Fh are INC and DEC
 MOVING = {bits: re.compile(rb'(?=' + some + rb'\x0F(?:(\x31|\x01\xF9)|\xC7[\xF0-\xFF]))', re.DOTALL)
           for bits, some in PREFIXES.items()}
 RDTSCP_LENGTH = 2  # Of what MOVING finds for it behind 0Fh
