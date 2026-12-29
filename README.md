@@ -12,13 +12,14 @@ operating system. QEMU does that.
 
 ## Installing
 
-It needs Python 3.9 or later and the package `unicorn`, the engine that emulates the processor:
+It needs Python 3.9 or later and the package `unicorn`, the engine that emulates the processor. `requirements.txt` names
+the version that the tests run with, as another one can give other results:
 
 ```
 git clone https://github.com/LongSoft/UEFIEmulate
 cd UEFIEmulate
 python3 -m venv .venv
-.venv/bin/pip install unicorn
+.venv/bin/pip install -r requirements.txt
 ```
 
 Then run it in this folder with `.venv/bin/python -m uefiemulate`. On Windows the first command for Python is
@@ -28,10 +29,10 @@ Python for x64, as there is no package of `unicorn` for ARM.
 ## Running a module
 
 ```
-python3 -m uefiemulate pei Module.efi
-python3 -m uefiemulate pei 11110000-0000-4000-8000-000000000000 --image bios.bin
-python3 -m uefiemulate dxe 22220000-0000-4000-8000-000000000000 --image bios.bin
-python3 -m uefiemulate smm 33330000-0000-4000-8000-000000000000 --image bios.bin
+.venv/bin/python -m uefiemulate pei Module.efi
+.venv/bin/python -m uefiemulate pei 11110000-0000-4000-8000-000000000000 --image bios.bin
+.venv/bin/python -m uefiemulate dxe 22220000-0000-4000-8000-000000000000 --image bios.bin
+.venv/bin/python -m uefiemulate smm 33330000-0000-4000-8000-000000000000 --image bios.bin
 ```
 
 The module is a PE32 or TE file, or the GUID of a file in the image. The image is where the module
@@ -63,7 +64,7 @@ For `pei` and `dxe`:
 | Option | What it does |
 |---|---|
 | `--reads` | lists what was read of the image, by places in the file, and by which module. What a service of the emulator looks at to find a file isn't in it. A module that hashes much takes far longer with it, so `--seconds` may have to give it more time |
-| `--changed IMAGE` | runs the same with a changed copy of the image, of the same size, and [compares](#changed-images). Can be given more than once |
+| `--changed IMAGE` | runs the same with a changed copy of the image, of the same size, and [compares](#comparing-images). Can be given more than once |
 
 Only for `pei`:
 
@@ -167,27 +168,52 @@ image, the output says "Depends on: unknown" instead.
 
 ## Comparing images
 
+The firmware itself can say whether it takes a changed image, before that is on a board. Its own PEI core can run with
+both images, or a single module that checks something:
+
 ```
-python3 -m uefiemulate pei-core original.bin --changed new.bin
+.venv/bin/python -m uefiemulate pei-core original.bin --changed new.bin
+.venv/bin/python -m uefiemulate pei GUID --image original.bin --changed new.bin
 ```
 
-This runs the PEI core of the original image, and then that of each changed one in the same way. So the firmware itself
-says whether it takes a change, before the image is on a board. The answer for each changed image is one of these:
+The answer for each changed image is one of these:
 
-- **DIFFERENT:** other modules start, or in another order, the boot mode or a code on port 80h is another one, or the
-  run ends in another way. Many firmwares go to recovery, boot mode 20h, when a hash doesn't fit.
-- **SAME:** nothing of that, and modules of the image read each changed byte. The same code ran, the modules returned
-  the same, and the same values went to ports, MSRs and registers and into the HOBs. So nothing shows that a module
-  found something else in the changed bytes.
-- **NO ANSWER:** everything else, with the reason. Mostly no module read the changed bytes. What only the core reads
-  doesn't count, as it can copy a whole volume without a check. If other code ran, or something else was written, that
-  can be a verdict, but it can also just come from the other data. There is no answer either if a run took too long.
+- **DIFFERENT:** the firmware took another way. Many go to recovery, boot mode 20h, when a hash doesn't fit.
+- **SAME:** nothing is different, and each changed byte was read. So nothing shows that somebody found something else in
+  the changed bytes.
+- **NO ANSWER:** everything else, with the reason. Mostly nobody read the changed bytes. If only something else was
+  written, or left in a HOB, that can be a verdict, but it can also just come from the other data. There is no answer
+  either if a run took too long.
 
-Below the answer are the changed bytes, by their places in the image, and what read them.
+Below the answer are the changed bytes, by their places in the image, and what read them. The exit code is 2 if an image
+is different, 3 if none is and one has no answer, 0 if all are the same, and 1 for wrong arguments and files that can't
+be used.
 
-SAME doesn't say that the image starts on a board, only that its PEI phase took the same way here. The checks that come
-before PEI, by the processor or a security processor, and those of the DXE phase are not part of it. A module can also
-only note in memory what it found, for a later phase, and that isn't seen.
+The two commands don't look at the same things, so SAME says more with `pei-core`:
+
+| | `pei-core` | `pei` and `dxe` |
+|---|---|---|
+| another way | other modules start, or in another order, the boot mode or a code on port 80h is another one, or the run ends in another way | the module, or one before it, has another ending, notification, status code, boot mode, or value on a port, or installs something else |
+| what else has to be the same | the code that ran, what the modules returned, and what went to ports, MSRs and registers and into the HOBs | all other lines of the result, but for how often it looked at a register. Other code can have run |
+| who has to read the changed bytes | modules of the image. The core doesn't count, as it can copy a whole volume without a check | the module, or one before it |
+
+SAME doesn't say that the image starts on a board, only that this part of the firmware took the same way here. The
+checks that come before PEI, by the processor or a security processor, are not part of it, and with `pei-core` those of
+the DXE phase aren't either. A module can also only note in memory what it found, for a later phase, and that isn't
+seen.
+
+### A single module
+
+A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
+mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, change a byte of what it checks. `--reads`
+lists what is read of the image, and so where a changed byte can make a difference.
+
+The answers come behind the result for the original, with the lines of the result that aren't the same. A module that is
+named by its GUID, and the modules that run before it, are those of the changed image. SAME is no proof that nobody
+checks the bytes: a module that runs without the others can read something and never come to a verdict, for which
+`pei-core` is better.
+
+### The PEI core
 
 A core can't run without a board as it is, so the original is tried first until most of its modules start:
 
@@ -212,9 +238,8 @@ take some minutes.
 Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
 
 The core has to be in a volume that isn't packed. The registers with values that fit a board are those of DXE drivers,
-see below. The exit code is 2 if an image is different, 3 if none is and one has no answer, 0 if all are the same, and 1
-for wrong arguments and files that can't be used. Without `--changed` it is 0 if the core got its memory, and 3 if not.
-There is no output in UTEF yet.
+see below. Without `--changed` the exit code is 0 if the core got its memory, and 3 if not. There is no output in UTEF
+yet.
 
 ## What the result means
 
@@ -271,26 +296,6 @@ SMM drivers have all of that, and besides:
 - **Handlers** are in the output with what they are for and where their function is. With `--smi` one of them is called,
   with a buffer from outside of SMRAM. An SMI that the driver triggers is "Made up", and calls none of them.
 - **The boot services** are gone after the event `ready-to-lock`. A driver that calls one later ends with a fault.
-
-## Changed images
-
-A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
-mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, change a byte of what it checks:
-
-    .venv/bin/python -m uefiemulate pei GUID --image original.bin --reads
-    .venv/bin/python -m uefiemulate pei GUID --image original.bin --changed changed.bin
-
-`--reads` says where a changed byte can make a difference. Behind the result for the original there is an answer for each
-changed image, as `pei-core` gives it:
-
-- **DIFFERENT** if the module took another way: another ending, notification, status code, boot mode or PPI.
-- **SAME** if the result is the same, and all of the changed bytes were read. That is no proof that nobody checks them: a
-  module that runs without the others can read something and never come to a verdict, for which `pei-core` is better.
-- **NO ANSWER** in all other cases, such as a HOB with another content, or changed bytes that nobody read.
-
-Below it are the lines of the result that aren't the same, the changed bytes, and what read them. A module that is named
-by its GUID, and the modules that run before it, are those of the changed image. The exit code is 2 if an image is
-different, 3 if none is and one has no answer, and 0 if all are the same.
 
 ## Using it from Python
 

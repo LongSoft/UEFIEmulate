@@ -39,7 +39,7 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install lld
       - name: Install Unicorn
-        run: python -m pip install unicorn
+        run: python -m pip install -r requirements.txt
       # Without them most tests are skipped, and that would look like a success
       - name: Check that the tests find Clang and LLD
         run: python -c "import sys; sys.path.insert(0, 'tests'); import modules; sys.exit(None if modules.can_build() else 'no clang or lld-link')"
