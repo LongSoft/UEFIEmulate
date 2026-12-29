@@ -267,6 +267,7 @@ don't count.
 
 `.venv/bin/python -m unittest discover -s tests` runs them in this folder. Most of them build their modules with Clang
 and `lld-link`, and are skipped without these. `tests/utef` holds copies of the examples of the UTEF repository.
+GitHub runs them on Linux, macOS and Windows after each push, with Python 3.9 and with a new one.
 
 ## Licence
 

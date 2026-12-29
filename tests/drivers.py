@@ -10,7 +10,9 @@ from uefiemulate import dxe, tree, volumes
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dxe.h')) as header:
     HEADER = header.read()
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
-QUIET = ['-Wno-unused-' + what for what in ('const-variable', 'function', 'variable', 'parameter')]
+# The first one is for older versions of Clang, which don't know the last one
+QUIET = ['-Wno-unknown-warning-option', *('-Wno-unused-' + what for what in (
+    'const-variable', 'function', 'variable', 'parameter', 'but-set-global'))]
 FAILED = 1000  # What CHECK returns, with the number of its line behind it
 
 
