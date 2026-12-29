@@ -6,7 +6,8 @@ import uefiemulate
 from uefiemulate import dxe, events, guids, pei, smm, statuses, utef
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
-WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
+NO_ANSWER = 3  # If no changed image is different, and one has no answer
+WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise', NO_ANSWER: 'ended-otherwise'}  # The same in UTEF
 WRONG_ARGUMENTS, WRONG_FILE = 'wrong-arguments', 'wrong-file'  # The words for WRONG
 MAIN = 1  # The number of the module that the user named
 # What the lists of a result are, by the names of its fields

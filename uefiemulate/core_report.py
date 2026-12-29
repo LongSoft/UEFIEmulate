@@ -1,37 +1,49 @@
 # SPDX-License-Identifier: BSD-2-Clause
-"""What pei-core prints for programs: a stream in UTEF for the original, and one for each changed image"""
+"""What pei-core tells about the PEI core of an image, as text for people and as a stream in UTEF for programs"""
 import collections
 
-from uefiemulate import compare, core, report, utef
+from uefiemulate import compare, core, guids, report, utef
 from uefiemulate.core import IN_FLASH, IN_MEMORY
-from uefiemulate.guids import MOST_LETTERS
 from uefiemulate.machine import Ending
 from uefiemulate.report import MAIN
 
-EXITS = {report.RETURNED: 'done'}  # Any other end is another word
-CODES = {compare.SAME: 'same', compare.DIFFERENT: 'different', compare.NO_ANSWER: 'no-answer'}
+
+def as_text(run, setup):
+    """What the core of the original did, and what was not its own work"""
+    lines = ['Original: %d modules started, %s, %s, ended: %s' % (
+        len({guid for guid, _ in run.started}), 'memory installed' if run.has_memory else 'no memory',
+        compare.boot_mode_text(run.boot_mode), compare.ending_text(run))]
+    lines += [text for _, text, _ in _changes(run, setup)]
+    if run.made_up:
+        lines.append('Made up: %d registers and other things, which --log names' % len(run.made_up))
+    return '\n'.join(lines)
 
 
-def stream(image, exit_code, ran, messages):
-    """`ran` is the (Run, Flash) of the core, or None if it didn't come to an end. `messages` has the (code, text, GUID)
-    of what else there is to say, with '' if it is about no module. They come before all that the run left, as the end
-    of a stream that is too long is cut off"""
-    lines, numbers, rest = _lines(*ran) if ran else ([], {}, [])
-    for code, text, guid in messages:
-        level = 'warning' if code == CODES[compare.NO_ANSWER] else 'info'
-        lines += [report.message(code, text, level, **about) for about in
-                  [{'module': number} for number in numbers.get(guid, [])] or [{}]]
-    lines += rest
-    end = {'kind': 'end', 'exit': EXITS.get(exit_code, report.WORDS[report.ENDED_OTHERWISE]), 'exit_code': exit_code}
+def as_stream(image, exit_code, ran, said=()):
+    """`ran` is the (Run, Flash, Setup) of the core, or None if it didn't come to an end. `said` has the messages about
+    the whole image. They come before all that the run left, as the end of a stream that is too long is cut off"""
+    lines = list(said)
+    if ran:
+        run, flash, setup = ran
+        modules, numbers, rest = _lines(run, flash)
+        about = [report.message(code, text, **more) for code, text, guid in _changes(run, setup) for more in
+                 [{'module': number} for number in numbers.get(guid, [])] or [{}]]
+        lines = [*modules, *lines, *about, *rest]
+    end = {'kind': 'end', 'exit': report.WORDS[exit_code], 'exit_code': exit_code}
     return utef.write(report.start_line(report.described(image)), lines, end)
 
 
-def about_answer(name, answer):
-    """The messages about a changed image"""
-    name = name.encode('utf-8', 'backslashreplace').decode('utf-8')  # A path can have bytes that are no text
-    return [(CODES[answer.word], '%s: %s' % (name, answer.word.upper()), ''),
-            *(('reason', text, '') for text in answer.reasons),
-            *(('changed-bytes', text, '') for text in answer.places)]
+def _changes(run, setup):
+    """The (code, text, GUID) for each module that did not run as it is"""
+    def named(guid):
+        name = run.names.get(guid)
+        return '%s %s' % (guids.title(name), guid) if name else guids.named(guid)
+    if setup.training:
+        text = 'Replaced: %s, by a stand-in that installs memory' % named(setup.training)
+        yield 'replaced', text, setup.training
+    reasons = dict(setup.reasons)
+    for guid in setup.left_out:
+        yield 'left-out', 'Left out: %s, as %s' % (named(guid), reasons.get(guid, 'the user wants it')), guid
 
 
 def _lines(run, flash):
@@ -72,7 +84,7 @@ def _module(names, flash, number, guid, source):
     name = names.get(guid)
     if not name and source is not None:
         name = core.file_name(flash.image, flash.file(source), flash.system(source))
-    return {**line, 'text': name[:MOST_LETTERS]} if name else line
+    return {**line, 'text': name[:guids.MOST_LETTERS]} if name else line
 
 
 def _returns(run, ids):

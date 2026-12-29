@@ -772,6 +772,17 @@ class Command(unittest.TestCase):
             self.assertEqual(code, 3, out)
             self.assertIn('%s: NO ANSWER\n  %s' % (changed, reason), out)
 
+    def test_unusable_copy_and_the_original(self):
+        """Nothing runs before it is known that all copies can be used"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        arguments = [self.file('module.efi', self.module('return 0;')), '--image', self.file('image.bin', image),
+                     '--changed', self.changed(image, 0x18003)]
+        for more, text in ((['--changed', self.file('short.bin', image[:-1])], 'another size'),
+                           (['--flip', '20000'], 'no byte at 20000h')):
+            code, out, errors = self.run_it(*arguments, *more)
+            self.assertEqual((code, out), (1, ''))
+            self.assertIn(text, errors)
+
     def test_who_read_a_changed_byte(self):
         """Not one that read only other bytes near it"""
         look = 'return *(volatile u8*)(size)0xFFFF8010u & 0;'

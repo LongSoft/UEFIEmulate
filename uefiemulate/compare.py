@@ -79,8 +79,6 @@ def answer(original, again, changed, where):
 
 def answer_of_module(original, again, changed, flash, where):
     """The same for the results of a module that ran alone. `flash` is that of the changed image"""
-    if not where:
-        return Answer(SAME, ['it is the same as the original'], [])
     names = {'': 'the module', **{one.guid: one.name for one in changed.drivers}}
     about, all_read = _about_places(Readers([_read_of(place, changed.reads, flash) for place in where], MODULE, names),
                                     where)

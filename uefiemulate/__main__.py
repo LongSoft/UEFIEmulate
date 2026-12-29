@@ -3,7 +3,6 @@
 import argparse
 import collections
 import contextlib
-import dataclasses
 import itertools
 import os
 import re
@@ -17,7 +16,7 @@ import uuid
 import unicorn
 
 import uefiemulate
-from uefiemulate import (compare, core, core_stream, dxe, events, guids, loader, pei, phase, report, smm, tree,
+from uefiemulate import (changed, compare, core, core_report, dxe, events, loader, pei, phase, report, smm, tree,
                          utef_lines, volumes)
 from uefiemulate.machine import AllOver
 from uefiemulate.report import WRONG
@@ -32,11 +31,8 @@ MOST_SECONDS = 24 * 60 * 60
 MOST_COMPARED = 10  # Files with other code under the same GUID. Each can take 128 MB of memory
 # For all runs of an image if the user has no limit for them, and so many times --seconds if that is more
 TOTAL_SECONDS, TOTAL_CALLS = 60 * 60, 10
-TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
-                          [])
 NOTHING_CHANGED = '--control needs a changed image, with --changed or --flip'
 CORE_SECONDS = 300  # For a run of a PEI core, if the user wants no other time. Some hash the whole flash more than once
-NO_ANSWER = 3  # The exit code of pei-core if no image is different, and one has no answer
 INTERRUPTED = 130  # The exit code after Ctrl-C, as a shell has it
 
 # What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
@@ -348,21 +344,16 @@ def copy_of(path, original):
     return content
 
 
-def controlled(a, original, content, where, ask):
-    """The Answer that `ask` gives for a changed image, after a control if the user wants one"""
-    answer = ask(content, where)
-    if a.control and (answer.word == compare.SAME or answer.differs and answer.word == compare.NO_ANSWER):
-        return compare.with_control(answer, original, content, where, ask)
-    return answer
-
-
-def flipped(original, path, places):
-    """(name, content) of a copy for each place, made only when it is asked for, as an image can be large"""
-    for place in places:
+def copies_of(a, original, path):
+    """(name, content) of each changed copy that the user wants. Those with one other byte are only made when they are
+    asked for, as an image can be large"""
+    for place in a.flip:
         if place >= len(original):
             raise Unusable('%s has no byte at %Xh' % (path, place))
-    return (('Byte %Xh flipped' % place, original[:place] + bytes([original[place] ^ 0xFF]) + original[place + 1:])
-            for place in places)
+    copies = [(path, copy_of(path, original)) for path in a.changed]
+    return itertools.chain(copies, (
+        ('Byte %Xh flipped' % place, original[:place] + bytes([original[place] ^ 0xFF]) + original[place + 1:])
+        for place in a.flip))
 
 
 def packed(image, a):
@@ -441,162 +432,80 @@ def compare_images(a):
     if a.control and not (a.changed or a.flip):
         raise Unusable(NOTHING_CHANGED)
     original = read(a.original)
-    changed = [(path, copy_of(path, original)) for path in a.changed]
-    others = itertools.chain(changed, flipped(original, a.original, a.flip))
+    copies = copies_of(a, original, a.original)
+    options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
+                            seconds=a.seconds, until=end_of(a))
+    runs = changed.CoreRuns(original, options, lambda line: print(line, file=sys.stderr) if a.log else None,
+                            limit_of(a))
 
-    def log(line):
-        if a.log:
-            print(line, file=sys.stderr)
-
-    def run_core(image, setup, places=()):
-        runner = core.Core(image, options, log, setup, places)
-        try:
-            return runner.run(), runner.flash
-        finally:
-            runner.close()
-    tell = ForPrograms if a.utef else ForPeople
+    def stream(content, answer, ran, said):
+        return core_report.as_stream(content, code_of([answer.word]), ran and (*ran, runs.setup), said)
     try:
-        options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
-                                seconds=a.seconds, until=end_of(a))
-        known = core.Core(original, options, log).modules()
         with ended_by_interrupt():
-            setup = core.find_setup(original, options, log, a.leave_out, a.memory_at)
-            ran = run_core(original, setup)
-            first = ran[0]
-            known |= {guid for guid, _ in first.started}  # Also those in packed volumes
-            for guid in (*a.leave_out, *([a.memory_at] if a.memory_at else [])):
-                if guid not in known:
-                    raise Unusable("%s isn't a module that the core finds in the image" % guid)
-            tell.original(original, ran, setup)
-            again, words = None, []
-
-            def ask(content, where):
-                nonlocal again, setup
-                ran.append(None)
-                try:
-                    again = again or run_core(original, setup)[0]
-                    found = run_core(content, setup, where)
-                except (core.NoCore, volumes.DamagedImage) as error:
-                    return compare.Answer(compare.NO_ANSWER, [str(error)], [])
-                except AllOver:
-                    return TOO_LATE
-                if len(ran) == 1:  # All others are about copies for the control, and each has a whole image
-                    ran[0] = found
-                setup = core.learned(setup, found[0])._replace(seconds=setup.seconds)
-                return compare.answer(first, again, found[0], where)
-            for path, content in others:
-                ran = []  # A (Run, Flash) for each question, or None. The first one is about the image itself
-                options = options if a.total_seconds else dataclasses.replace(options, until=end_of(a))
-                where = compare.places(original, content)
-                if not where:
-                    answer = compare.Answer(compare.SAME, ['it is the same as the original'], [])
-                else:
-                    answer = controlled(a, original, content, where, ask)
-                words.append(answer.word)
-                tell.changed(path, content, ran[0] if ran else None, answer, setup)
+            first, flash = runs.start(a.leave_out, a.memory_at)
+            code = report.RETURNED if first.has_memory else report.NO_ANSWER
+            if a.utef:
+                put(core_report.as_stream(original, code, (first, flash, runs.setup)))
+            else:
+                print(core_report.as_text(first, runs.setup), flush=True)
+            found = show_answers(a, changed.answers(runs, copies, a.control), stream)
+            return code if found is None else found
     except AllOver:
-        tell.original(original, None, None)
-        for path, content in others:
-            tell.changed(path, content, None, TOO_LATE, None)
-        return NO_ANSWER
+        if a.utef:
+            put(core_report.as_stream(original, report.NO_ANSWER, None, [
+                report.message('no-answer', changed.NOTHING_KNOWN, 'warning')]))
+        else:
+            print(changed.NOTHING_KNOWN, flush=True)
+        show_answers(a, ((name, content, changed.TOO_LATE, None) for name, content in copies), stream)
+        return report.NO_ANSWER
     except (core.NoCore, volumes.DamagedImage) as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
         raise Unusable(error) from None
-    return NO_ANSWER if not words and not first.has_memory else code_of(words)
 
 
-def compare_runs(a, found, first):
+def compare_runs(a, found, first, copies):
     """Runs the module with each changed image, and prints what is different. `first` is the result of the original"""
-    def run_with(found, reads):
-        runner = runner_of(argparse.Namespace(**{**vars(a), 'reads': reads}), found, lambda line: None)
+    def find(content):
+        try:
+            return named(argparse.Namespace(**{**vars(a), 'content': content}))
+        except Unusable as error:
+            raise ValueError(error) from None
+
+    def run_with(found, reads, until):
+        runner = runner_of(argparse.Namespace(**{**vars(a), 'reads': reads, 'until': until}), found, lambda line: None)
         try:
             with ended_by_interrupt():
                 return runner.run(found.module), runner.flash
         finally:
             runner.close()
-    again, words = None, []
+    runs = changed.ModuleRuns(found, first, find, run_with, a.until, limit_of(a))
+    return show_answers(a, changed.answers(runs, copies, a.control))
 
-    def ask(content, where):
-        nonlocal again
-        began = time.monotonic()
-        try:
-            other = named(argparse.Namespace(**{**vars(a), 'image': path, 'content': content}))
-            a.until += time.monotonic() - began  # What UEFIExtract takes does not count
-            again = again or run_with(found, False)[0]
-            return compare.answer_of_module(first, again, *run_with(other, [place[:2] for place in where]), where)
-        except (Unusable, tree.NoTree, ValueError) as error:
-            return compare.Answer(compare.NO_ANSWER, [str(error)], [])
-    copies = ((path, copy_of(path, found.image)) for path in a.changed)
-    for path, content in itertools.chain(copies, flipped(found.image, a.image, a.flip)):
-        a.until = a.until if a.total_seconds else end_of(a)
-        answer = controlled(a, found.image, content, compare.places(found.image, content), ask)
-        words.append(answer.word)
-        show_answer(path, answer)
-    return code_of(words)
+
+def limit_of(a):
+    """What gives each changed image its own limit, or None if the user has one for all"""
+    return None if a.total_seconds else lambda: end_of(a)
 
 
 def code_of(words):
     """The exit code for the answers about changed images"""
     if compare.DIFFERENT in words:
         return report.ENDED_OTHERWISE
-    return NO_ANSWER if compare.NO_ANSWER in words else report.RETURNED
+    return report.NO_ANSWER if compare.NO_ANSWER in words else report.RETURNED
 
 
-def show_answer(path, answer):
-    print('\n  '.join(['%s: %s' % (path, answer.word.upper()), *answer.reasons, *answer.places]), flush=True)
-
-
-def core_lines(run, setup):
-    """What the core of the original did, and what was not its own work"""
-    lines = ['Original: %d modules started, %s, %s, ended: %s' % (
-        len({guid for guid, _ in run.started}), 'memory installed' if run.has_memory else 'no memory',
-        compare.boot_mode_text(run.boot_mode), compare.ending_text(run))]
-    lines += [text for _, text, _ in changes_of(run, setup)]
-    if run.made_up:
-        lines.append('Made up: %d registers and other things, which --log names' % len(run.made_up))
-    return lines
-
-
-def changes_of(run, setup):
-    """The (code, text, GUID) for each module that did not run as it is"""
-    def named(guid):
-        name = run.names.get(guid)
-        return '%s %s' % (guids.title(name), guid) if name else guids.named(guid)
-    if setup.training:
-        text = 'Replaced: %s, by a stand-in that installs memory' % named(setup.training)
-        yield 'replaced', text, setup.training
-    reasons = dict(setup.reasons)
-    for guid in setup.left_out:
-        yield 'left-out', 'Left out: %s, as %s' % (named(guid), reasons.get(guid, 'the user wants it')), guid
-
-
-NOTHING_KNOWN = 'Original: nothing is known, as %s' % TOO_LATE.reasons[0]
-
-
-class ForPeople:
-    """Prints what pei-core has to say as text. `ran` is a (Run, Flash), or None if the time was over before"""
-    @staticmethod
-    def original(_image, ran, setup):
-        print('\n'.join(core_lines(ran[0], setup)) if ran else NOTHING_KNOWN, flush=True)
-
-    @staticmethod
-    def changed(path, _image, _ran, answer, _setup):
-        show_answer(path, answer)
-
-
-class ForPrograms:
-    """The same, but a stream for each image. Its exit code is the one that it would have alone"""
-    @staticmethod
-    def original(image, ran, setup):
-        said = changes_of(ran[0], setup) if ran else [(core_stream.CODES[compare.NO_ANSWER], NOTHING_KNOWN, '')]
-        code = report.RETURNED if ran and ran[0].has_memory else NO_ANSWER
-        put(core_stream.stream(image, code, ran, said))
-
-    @staticmethod
-    def changed(path, image, ran, answer, setup):
-        said = [*core_stream.about_answer(path, answer), *(changes_of(ran[0], setup) if ran else [])]
-        put(core_stream.stream(image, code_of([answer.word]), ran, said))
+def show_answers(a, answers, stream=None):
+    """Prints each answer as soon as it is there, as text or as the stream that `stream` makes. Returns the exit code
+    for all of them, or None without any"""
+    words = []
+    for name, content, answer, ran in answers:
+        words.append(answer.word)
+        if a.utef:
+            put(stream(content, answer, ran, changed.messages(name, answer)))
+        else:
+            print('\n  '.join(['%s: %s' % (name, answer.word.upper()), *answer.reasons, *answer.places]), flush=True)
+    return code_of(words) if words else None
 
 
 def put(stream):
@@ -609,10 +518,10 @@ def run(arguments):
     if a.kind == 'pei-core':
         return compare_images(a)
     a.until = a.content = None
-    changed = '--changed' if getattr(a, 'changed', []) else '--flip' if getattr(a, 'flip', []) else ''
-    if changed and (a.utef or a.tree or not a.image):
-        raise Unusable('%s needs the original as --image, and does not go with --utef or --tree' % changed)
-    if getattr(a, 'control', False) and not changed:
+    wanted = '--changed' if getattr(a, 'changed', []) else '--flip' if getattr(a, 'flip', []) else ''
+    if wanted and (a.utef or a.tree or not a.image):
+        raise Unusable('%s needs the original as --image, and does not go with --utef or --tree' % wanted)
+    if getattr(a, 'control', False) and not wanted:
         raise Unusable(NOTHING_CHANGED)
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
     if smi is None and (buffer_file or registers):
@@ -631,6 +540,7 @@ def run(arguments):
     if found.doubt:
         found.problems.append(found.doubt)
         show([found.doubt], a.log)
+    copies = copies_of(a, found.image, a.image) if wanted else []
     try:
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except volumes.DamagedImage as error:
@@ -667,7 +577,7 @@ def run(arguments):
             print('\n'.join(report.smi_lines(called, smi, result.bits, bool(buffer))))
         if not_called:
             print('Not called: %s' % not_called)
-    return compare_runs(a, found, result) if changed else code
+    return compare_runs(a, found, result, copies) if wanted else code
 
 
 def main(arguments=None):
