@@ -4,6 +4,8 @@ import collections
 import contextlib
 import copy
 import dataclasses
+import functools
+import re
 import uuid
 
 from uefiemulate import loader
@@ -27,6 +29,8 @@ MOST_LOGGED_CALLS = 100  # Calls of one stand-in function that are logged. The o
 RESET = 'reset'  # What the functions of a stand-in do, instead of a status: they ask for a reset
 WIDTHS = (1, 2, 4, 8)
 GUID_SIZE = 16
+MOST_READS = 100000  # Places of the image in the list of those that were read
+READ, ONES = re.compile(b'\1+'), [bytes([1]) * size for size in range(9)]
 LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32, 'cpuid': 1 << 32}  # The numbers of registers end there
 
 # kinds are those of Arguments.take(), or None for a function that takes any number of arguments. work is None for what
@@ -52,6 +56,9 @@ class Options:
     until: float = float('inf')  # When everything is over, as time.monotonic() tells it
     address: int = None  # Where the module is, if not where the emulator puts it
     cpuid: dict = dataclasses.field(default_factory=dict)  # {function: values of EAX, EBX, ECX and EDX, or fewer}
+    # Whether the result says what was read of the image: True, or the (start, end) of the places in it that matter,
+    # which takes less time. It is an option of some phases
+    reads = False
 
     def __post_init__(self):
         self.stand_ins = {canonical_guid(guid): answer for guid, answer in self.stand_ins.items()}
@@ -164,6 +171,9 @@ class Phase:
         self.machine.describe_processor(self.options.cpuid)
         self.machine.listeners[POST_CODES] = self._note_code
         self.machine.is_own = self._is_own
+        self._read = {}  # {GUID of a module, or '' for the module: a 1 for each byte of the flash that it read}
+        for start, end in self._watched_places():
+            self.machine.on_read(start, end, functools.partial(self._note_read, start, end))
         self.used, self.stand_ins = {}, []
         self.stand_ins_before = []  # Those that a driver before the module asked for, and the module did not
         self._start_notes()
@@ -174,6 +184,47 @@ class Phase:
         self.status_times = collections.Counter()  # {one of the statuses: how often it came}
         self.codes_left, self.last_code = 0, None  # The codes past the limit, and the last code that the module showed
         self.shown = {}  # {who shows codes: (the last ones that stood there for a while, when the last one came)}
+
+    # What of the image was read
+
+    def _watched_places(self):
+        """The (start, end) in memory of what the user wants to know about"""
+        flash, wanted = self.flash, self.options.reads
+        if wanted is True:
+            wanted = [(flash.place, flash.place + len(flash.image))]
+        found = [(max(flash.base, flash.base + start - flash.place), min(FOUR_GB, flash.base + end - flash.place))
+                 for start, end in wanted or ()]
+        return [one for one in found if one[0] < one[1]]
+
+    def _note_read(self, start, end, address, size):
+        """A module can read millions of times, so this has to be quick"""
+        first = (address if address > start else start) - self.flash.base
+        last = (address + size if address + size < end else end) - self.flash.base
+        if first < last:
+            who = self._reader_at(self.machine.place) if self._has_others() else ''
+            if who not in self._read:
+                self._read[who] = bytearray(len(self.flash.image))
+            size = last - first
+            self._read[who][first:last] = ONES[size] if size < len(ONES) else bytes([1]) * size
+
+    def _has_others(self):
+        """Whether other modules than the module itself can run"""
+        return False
+
+    def _reader_at(self, _address):
+        """The GUID of the module whose code at this address reads, or '' for the module itself"""
+        return ''
+
+    def _reads(self):
+        """The (place in the image, size, GUID of the module that read it or '') of all that was read, in this order, or
+        None if nobody asked for it. The list has a `left` for what is past the limit"""
+        if self.options.reads is False:
+            return None
+        found = Kept()
+        places = sorted((*one.span(), who) for who, done in self._read.items() for one in READ.finditer(done))
+        found.extend((self.flash.place + start, end - start, who) for start, end, who in places[:MOST_READS])
+        found.left = max(0, len(places) - MOST_READS)
+        return found
 
     # What is where
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import contextlib
 import io
+import itertools
 import json
 import os
 import signal
@@ -21,7 +22,7 @@ import test_smm
 import trees
 import uefiemulate
 from uefiemulate import __main__ as command
-from uefiemulate import utef, utef_lines
+from uefiemulate import compare, machine, needed, pei, utef, utef_lines
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
@@ -522,6 +523,182 @@ class Command(unittest.TestCase):
         code, lines = self.stream(*arguments)
         notes = [(line['module'], line['ending']) for line in lines if line.get('what') == 'notification']
         self.assertEqual((code, notes), (0, [(2, 'fault')]))
+
+    SUMS = 'u32 sum = 0; for (u32 i = 0; i < 0x40; i++) sum += *(volatile u8*)(size)(0xFFFF8000u + i);'
+
+    def changed(self, image, *places):
+        """The path of a copy of an image with changed bytes"""
+        content = bytearray(image)
+        for at in places:
+            content[at] ^= 0x10
+        return self.file('changed-%s.bin' % '-'.join('%X' % at for at in places), bytes(content))
+
+    def test_reads(self):
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        arguments = [self.file('module.efi', self.module(self.SUMS + 'return sum & 0;')), '--image',
+                     self.file('image.bin', image)]
+        self.assertNotIn('Read:', self.run_it(*arguments)[1])
+        self.assertIn('\nRead: 18000h to 18040h of the image\n', self.run_it(*arguments, '--reads')[1])
+        _, lines = self.stream(*arguments, '--reads')
+        self.assertEqual(lines[-2]['x-read'], [{'at': 0x18000, 'size': 0x40}])
+        self.assertNotIn('x-read', self.stream(*arguments)[1][-2])
+
+    def test_changed_images(self):
+        """The answer needs all changed bytes to be read, and says what is another line"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        path = self.file('image.bin', image)
+        whole = 'if (sum != 0x40 * 0xFF) (*pei)->set_boot_mode(pei, 0x20); return 0;'
+        hob = 'u8* hob; (*pei)->create_hob(pei, 4, 32, (void**)&hob); for (int i = 0; i < 24; i++) hob[8 + i] = 0;' \
+              'hob[8] = (u8)sum; return 0;'
+        for body, places, code, texts in (
+                (whole, [0x18003], 2, ['DIFFERENT', 'no longer: Boot mode: 0h', 'only now: Boot mode: 20h',
+                                       '1 changed byte at 18003h, read by the module']),
+                (whole, [0x19003], 3, ['NO ANSWER', 'all goes on as before, but not all of the changed bytes were read',
+                                       '1 changed byte at 19003h, read by nobody']),
+                ('return sum & 0;', [0x18003], 0, ['SAME', '1 changed byte at 18003h, read by the module']),
+                # How often it looks at a register that is made up is no other way
+                ('for (u32 i = 0; i < sum % 7; i++) sum += *(volatile u32*)(size)0xFED10000; return 0;', [0x18003], 0,
+                 ['SAME', '1 changed byte at 18003h, read by the module']),
+                ('return sum & 0;', [0x18003, 0x1803F, 0x18045], 3,
+                 ['NO ANSWER', 'all goes on',
+                  '3 changed bytes at 18003h to 18046h, of which 2 were read, by the module']),
+                (hob, [0x18003], 3,
+                 ['NO ANSWER', 'no longer: Left: HOB', 'only now: Left: HOB', 'that can be a verdict',
+                  '1 changed byte at 18003h, read by the module']),
+                ('return sum & 0;', [], 0, ['SAME', 'it is the same as the original'])):
+            with self.subTest(body=body, places=places):
+                changed = self.changed(image, *places)
+                module = self.file('module.efi', self.module(self.SUMS + body))
+                found, out, errors = self.run_it(module, '--image', path, '--changed', changed)
+                self.assertEqual((found, errors), (code, ''), out)
+                answer = out[out.index(changed):].split('\n')
+                self.assertEqual(answer[0], '%s: %s' % (changed, texts[0]))
+                self.assertEqual(len(answer), len(texts) + 1, out)
+                for text, line in zip(texts[1:], answer[1:]):
+                    self.assertTrue(line.startswith('  ' + text), (text, line))
+
+    def test_more_than_one_changed_image(self):
+        """The exit code is that of the most telling answer, and the original's result comes first"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        module = self.file('module.efi', self.module(self.SUMS + 'return sum != 0x40 * 0xFF;'))
+        same, read, other = self.changed(image), self.changed(image, 0x18003), self.changed(image, 0x19003)
+        for paths, code in (((same, read, other), 2), ((other, same), 3)):
+            arguments = [one for path in paths for one in ('--changed', path)]
+            found, out, _ = self.run_it(module, '--image', self.file('image.bin', image), *arguments)
+            self.assertEqual(found, code)
+            self.assertTrue(out.startswith('Ended: returned 0h'))
+            self.assertEqual([one for line in out.split('\n') for one in paths if line.startswith(one + ': ')],
+                             list(paths))
+
+    def test_changed_image_and_the_time(self):
+        """A run that the time ended says nothing. Neither does one whose original is not the same twice"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        path, changed = self.file('image.bin', image), self.changed(image, 0x18003)
+        busy = self.SUMS + 'if (sum != 0x40 * 0xFF) for (volatile u32 i = 0; ; i++) if (i % 3 == 5) post(1); return 0;'
+        for body, reason, runs in ((busy, 'the time of a run was over', itertools.repeat(0)),
+                                   ('return 0;', 'the runs of the original are not the same', itertools.count())):
+            module, original = self.file('module.efi', self.module(body)), pei.Pei.run
+
+            def run(runner, code):
+                return original(runner, code)._replace(boot_mode=next(runs))
+            with unittest.mock.patch.object(pei.Pei, 'run', run):
+                code, out, _ = self.run_it(module, '--image', path, '--changed', changed, '--seconds', '0.3')
+            self.assertEqual(code, 3, out)
+            self.assertIn('%s: NO ANSWER\n  %s' % (changed, reason), out)
+
+    def test_who_read_a_changed_byte(self):
+        """Not one that read only other bytes near it"""
+        look = 'return *(volatile u8*)(size)0xFFFF8010u & 0;'
+        image = images.volume([images.file(FOUR, images.PEIM, images.section(images.PE32, self.module(look)))], 0x20000)
+        code, out, _ = self.run_it(self.file('module.efi', self.module(self.SUMS + 'return sum & 0;')), '--image',
+                                   self.file('image.bin', image), '--first', FOUR, '--changed',
+                                   self.changed(image, 0x18003, 0x18020))
+        self.assertEqual(code, 0, out)
+        self.assertIn('2 changed bytes at 18003h to 18021h, read by the module\n', out)
+
+    def test_verdict_in_a_hob_of_one_before(self):
+        """What the module writes there is no other way, but not the same either. All bytes of a HOB count"""
+        make = 'u8* hob; if ((*pei)->create_hob(pei, 4, 0x200, (void**)&hob)) return 1; return 0;'
+        write = 'u8* at; (*pei)->get_hobs(pei, (void**)&at); while (*(u16*)at != 4) at += *(u16*)(at + 2);' \
+                'at[%d] = sum == 0x40 * 0xFF; return 0;'
+        image = images.volume([images.file(FOUR, images.PEIM, images.section(images.PE32, self.module(make)))], 0x20000)
+        for at in (0x10, 0x1F0):
+            code, out, _ = self.run_it(self.file('module.efi', self.module(self.SUMS + write % at)), '--image',
+                                       self.file('image.bin', image), '--first', FOUR, '--changed',
+                                       self.changed(image, 0x18003))
+            self.assertEqual(code, 3, out)
+            good, bad = ('Left by a module before: %s, HOB of the type 4h with %s' % (FOUR, content.hex())
+                         for content in (bytes(at - 8) + one + bytes(0x1FF - at) for one in (b'\1', b'\0')))
+            self.assertIn('\n  no longer: %s\n  only now: %s\n  that can' % (good, bad), out)
+
+    def test_one_before_that_took_all_its_time(self):
+        """A driver before has a limit of its own, and what the module does then can be another thing each time"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        runner = pei.Pei(image, pei.Options(reads=True), print)
+        self.addCleanup(runner.close)
+        result = runner.run(self.module('return 0;'))
+        late = result._replace(drivers=[needed.Driver(FOUR, '', '', machine.Ending('limit', 0, 0, 'too long'))])
+        where = compare.places(image, image[:-1] + b'\x55')
+        self.assertEqual(compare.answer_of_module(late, late, late, runner.flash, where)[:2],
+                         ('no answer', ['the time of a run was over, and --seconds gives it more: too long']))
+
+    def test_total_time_without_that_of_uefiextract(self):
+        """The time that it takes for a changed image does not count, as for the original"""
+        image = images.volume([images.file(TWO, images.PEIM, images.section(images.PE32, self.module('return 0;')))],
+                              0x20000)
+        path, changed, original = self.file('image.bin', image), self.changed(image, 0x18003), command.named
+
+        def slow(a):
+            if a.image == changed:
+                time.sleep(1.6)
+            return original(a)
+        with unittest.mock.patch.object(command, 'named', slow):
+            _, out, _ = self.run_it(TWO, '--image', path, '--changed', changed, '--total-seconds', '1.5')
+        self.assertIn('all goes on as before', out)
+
+    def test_module_of_a_changed_image(self):
+        """One that is named by its GUID is the one in the changed image, and so are those before it"""
+        code = [modules.terse(self.module('post(%d); return 0;' % n)) for n in (1, 2)]
+        both = [images.volume([images.file(TWO, images.PEIM, images.section(images.TE, one)),
+                               images.file(FOUR, images.PEIM, images.section(images.TE, code[0]))], 0x20000)
+                for one in code]
+        path, changed = self.file('image.bin', both[0]), self.file('other.bin', both[1])
+        self.assertIn('only now: Port 80h: 2h', self.run_it(TWO, '--image', path, '--changed', changed)[1])
+        broken = self.file('broken.bin', both[0].replace(uuid.UUID(TWO).bytes_le, uuid.UUID(ONE).bytes_le))
+        with unittest.mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
+            code, out, _ = self.run_it(TWO, '--image', path, '--changed', broken)
+        self.assertEqual(code, 3)
+        self.assertIn('%s: NO ANSWER\n  %s isn' % (broken, TWO), out)
+
+    def test_driver_and_a_changed_image(self):
+        """A driver before the module can be what reads the bytes"""
+        look = 'unsigned sum = 0; for (unsigned i = 0; i < 0x40; i++)' \
+               'sum += *(volatile unsigned char*)(size)(0xFFFF8000u + i);'
+        parts = [images.file(guid, images.DXE_DRIVER, images.sections(
+            images.section(images.PE32, drivers.build(body)), images.name(name)))
+            for guid, body, name in ((FOUR, look + 'return sum & 0;', 'Other'), (THREE, 'return 0;', 'Example'))]
+        image = images.volume(parts, 0x20000)
+        arguments = [THREE, '--image', self.file('image.bin', image), '--first', FOUR, '--uefiextract',
+                     self.extractor()]
+        self.assertIn('Read: 18000h to 18040h of the image, by ' + FOUR,
+                      self.run_it(*arguments, '--reads', kind='dxe')[1])
+        code, out, _ = self.run_it(*arguments, '--changed', self.changed(image, 0x18003), kind='dxe')
+        self.assertEqual(code, 0, out)
+        self.assertIn(': SAME\n  1 changed byte at 18003h, read by Other\n', out)
+
+    def test_wrong_arguments_with_a_changed_image(self):
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        module, path = self.file('module.efi', self.module('return 0;')), self.file('image.bin', image)
+        short = self.file('short.bin', image[:-0x1000])
+        for arguments, text in ((['--changed', path], '--image'),
+                                (['--image', path, '--changed', path, '--tree', path], 'not go with --utef or --tree'),
+                                (['--image', path, '--changed', short], 'another size')):
+            code, _, errors = self.run_it(module, *arguments)
+            self.assertEqual(code, 1)
+            self.assertIn(text, errors)
+        code, lines = self.stream(module, '--image', path, '--changed', path)
+        self.assertEqual((code, lines[1]['kind'], '--utef' in lines[1]['text']), (1, 'problem', True))
+        self.assertEqual(self.run_it(module, '--changed', path, kind='smm')[0], 1)
 
     def test_packed_pei_module_before(self):
         """Then UEFIExtract is needed, also for a module that can be found without it"""

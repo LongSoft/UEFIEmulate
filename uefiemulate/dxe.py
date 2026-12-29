@@ -37,12 +37,13 @@ MOST_NODES = 1000  # In a device path
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services installed found calls missing '
                                           'unmet waits_for variables drivers stand_ins made_up ignored_writes bits '
                                           'made_up_before stand_ins_before notifications_before codes_left '
-                                          'unmet_because left_out status_times')
+                                          'unmet_because left_out status_times reads')
 # made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
 # notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
 # unmet_because says why the module would not start though no protocol is missing, or what is wrong with what it depends
 # on, or why unmet is None though there is a tree, or is ''. left_out has the number of the entries that a list is too
-# long for, by the name of its field.
+# long for, by the name of its field. reads has the (place, size, GUID) of what was read of the image, with '' for the
+# module itself, or is None without the option.
 # status_times says how often each of the statuses came
 
 
@@ -58,6 +59,7 @@ class Options(phase.Options):
     most_candidates: int = 80  # So many drivers are tried for each protocol
     # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
     named: str = ''
+    reads: object = False  # Whether the result says what was read of the image, or of which places
 
     def __post_init__(self):
         super().__post_init__()
@@ -134,6 +136,7 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                 self.unmet_because = 'unknown, as the run was over before the module'
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
+        reads = self._reads()
         return Result(*map(phase.plain, (  # A call that comes later changes nothing in it
             ending, self.endings, list(self.statuses), self.codes, self.used, self.installed, self.found,
             dict(self.calls), self.missing, self.unmet, self._waits_for(), self.variable_uses, self.others,
@@ -141,8 +144,9 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
             dict(self.machine.made_up_before), self.stand_ins_before, self.endings_before, self.codes_left,
             self.unmet_because, phase.left_out(
                 notifications=self.endings, statuses=self.statuses, installed=self.installed, found=self.found,
-                missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before),
-            dict(self.status_times))))
+                missing=self.missing, variables=self.variable_uses, notifications_before=self.endings_before,
+                reads=getattr(reads, 'left', 0)),
+            dict(self.status_times), reads)))
 
     def _with_driver(self, ending):
         """An ending that a driver before the module brought about names it, also if that was in a service it called"""
@@ -387,6 +391,12 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
             return self._is_main()  # Also while the core checks the dependencies of a driver
         return self._driver_at(address).is_main
+
+    def _has_others(self):
+        return len(self.drivers) > 1
+
+    def _reader_at(self, address):
+        return self._driver_at(address).name
 
     def _who_shows(self):
         return self._driver_at(self.machine.place)

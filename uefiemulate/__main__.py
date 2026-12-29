@@ -156,6 +156,7 @@ def parser():
     kinds = top.add_subparsers(dest='kind', required=True, metavar='KIND', parser_class=Parser)
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
     add_options(one, 'PPI')
+    add_image_options(one)
     one.add_argument('--boot-mode', type=number, default=0, metavar='N')
     one.add_argument('--first', type=guid, action='append', default=[], metavar='GUID',
                      help='a module of the image that runs before this one, as in the order of a board')
@@ -170,6 +171,8 @@ The handlers that it registers are listed. None of them is called unless --smi a
         add_driver_options(one)
         if kind == 'smm':
             add_call_options(one)
+        else:
+            add_image_options(one)
     one = kinds.add_parser('pei-core', help='run the PEI core of an image, and compare changed images',
                            description=CORE_DESCRIPTION, epilog=EPILOG)
     add_core_options(one)
@@ -189,6 +192,13 @@ def add_core_options(one):
     add_total(one, 'all runs together')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
     one.add_argument('--utef', action='store_true', help=argparse.SUPPRESS)  # It is refused, with a reason
+
+
+def add_image_options(one):
+    """What the module does with the image"""
+    one.add_argument('--reads', action='store_true', help='list what is read of the image')
+    one.add_argument('--changed', action='append', default=[], metavar='IMAGE', help='run the same with this changed '
+                     'copy of the image, and say whether that is the same or different')
 
 
 def add_total(one, what):
@@ -346,13 +356,13 @@ def end_of(a):
 
 def runner_of(a, found, log):
     options = {'ports': dict(a.port), 'msrs': dict(a.msr), 'memory': dict(a.memory), 'stand_ins': dict(a.stand_in),
-               'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'until': end_of(a), 'address': a.at}
+               'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'until': a.until or end_of(a), 'address': a.at}
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid,
                                                 installed_only=a.installed_only, hardware=a.hardware,
-                                                first=tuple(a.first), **options), log, found.files)
+                                                first=tuple(a.first), reads=a.reads, **options), log, found.files)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
-                   hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid)
+                   hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid, reads=getattr(a, 'reads', False))
     runner = smm.Smm if a.kind == 'smm' else dxe.Dxe
     return runner(found.image, dxe.Options(**options), log, found.files)
 
@@ -418,9 +428,42 @@ def compare_images(a):
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
         raise Unusable(error) from None
+    return NO_ANSWER if not changed and not first.has_memory else code_of(words)
+
+
+def compare_runs(a, found, first):
+    """Runs the module with each changed image, and prints what is different. `first` is the result of the original"""
+    def run_with(found, reads):
+        runner = runner_of(argparse.Namespace(**{**vars(a), 'reads': reads}), found, lambda line: None)
+        try:
+            with ended_by_interrupt():
+                return runner.run(found.module), runner.flash
+        finally:
+            runner.close()
+    again, words = None, []
+    for path in a.changed:
+        content = read(path)
+        if len(content) != len(found.image):
+            raise Unusable('%s has another size than the original, %Xh bytes instead of %Xh'
+                           % (path, len(content), len(found.image)), report.WRONG_FILE)
+        where, began = compare.places(found.image, content), time.monotonic()
+        try:
+            other = named(argparse.Namespace(**{**vars(a), 'image': path}))
+            a.until += time.monotonic() - began  # What UEFIExtract takes does not count
+            again = again or run_with(found, False)[0]
+            answer = compare.answer_of_module(first, again, *run_with(other, [place[:2] for place in where]), where)
+        except (Unusable, tree.NoTree, ValueError) as error:
+            answer = compare.Answer(compare.NO_ANSWER, [str(error)], [])
+        words.append(answer.word)
+        show_answer(path, answer)
+    return code_of(words)
+
+
+def code_of(words):
+    """The exit code for the answers about changed images"""
     if compare.DIFFERENT in words:
         return report.ENDED_OTHERWISE
-    return NO_ANSWER if compare.NO_ANSWER in words or not changed and not first.has_memory else report.RETURNED
+    return NO_ANSWER if compare.NO_ANSWER in words else report.RETURNED
 
 
 def show_answer(path, answer):
@@ -448,6 +491,9 @@ def run(arguments):
     a = parser().parse_args(arguments)
     if a.kind == 'pei-core':
         return compare_images(a)
+    a.until, changed = None, getattr(a, 'changed', [])
+    if changed and (a.utef or a.tree or not a.image):
+        raise Unusable('--changed needs the original as --image, and does not go with --utef or --tree')
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')
@@ -464,6 +510,7 @@ def run(arguments):
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except ValueError as error:
         raise Unusable(error) from None
+    a.until = runner.options.until
     if runner.flash.problem:
         found.problems.append(runner.flash.problem)
         show(found.problems[-1:], a.log)
@@ -493,7 +540,7 @@ def run(arguments):
             print('\n'.join(report.smi_lines(called, smi, result.bits, bool(buffer))))
         if not_called:
             print('Not called: %s' % not_called)
-    return code
+    return compare_runs(a, found, result) if changed else code
 
 
 def main(arguments=None):

@@ -10,7 +10,7 @@ import uuid
 import unicorn
 
 from uefiemulate import hardware, hobs, loader, phase, volumes
-from uefiemulate.machine import (FIRST_TRY, PAGE, AllOver, Arguments, BadPointer, Ending, NoMemory, is_all_over,
+from uefiemulate.machine import (FIRST_TRY, PAGE, WIDEST, AllOver, Arguments, BadPointer, Ending, NoMemory, is_all_over,
                                  with_patience)
 from uefiemulate.pei import INTERRUPTS, LAST, SIGNATURE, TABLE_HEADER
 
@@ -28,7 +28,6 @@ VOLUME_PPI, PPI = '49EDB1C1-BF21-4761-BB12-EB0031AABB39', 0x10
 MOST_VOLUMES = 40  # That a core is told of
 SAME_CODE = 32  # Bytes at the entry of a module that have to fit, as far as it has so many
 MOST_IN_FRONT = 0x200000  # Bytes between the headers of a module that was packed and its entry
-WIDEST = 64  # Bytes that one instruction reads at most
 # How code is known again in a copy: by pieces of so many bytes around it. Those with few different bytes are in many
 # files. Then one piece of each sample of the file is compared, and at least this part of them has to be the same
 AROUND, STEP, PIECE, MOST_ALIKE, SAMPLE, ENOUGH = 48, 8, 12, 4, 64, 0.5

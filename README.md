@@ -58,6 +58,13 @@ an item of a type that the emulator doesn't know yet, if it is a file, a section
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |
 | `--utef` | prints the result for programs, in [UTEF](https://github.com/LongSoft/UTEF), the exchange format of UEFITool. If nothing could run, the stream says why |
 
+For `pei` and `dxe`:
+
+| Option | What it does |
+|---|---|
+| `--reads` | lists what was read of the image, by places in the file, and by which module. What a service of the emulator looks at to find a file isn't in it. A module that hashes much takes far longer with it, so `--seconds` may have to give it more time |
+| `--changed IMAGE` | runs the same with a changed copy of the image, of the same size, and [compares](#changed-images). Can be given more than once |
+
 Only for `pei`:
 
 | Option | What it does |
@@ -265,9 +272,25 @@ SMM drivers have all of that, and besides:
   with a buffer from outside of SMRAM. An SMI that the driver triggers is "Made up", and calls none of them.
 - **The boot services** are gone after the event `ready-to-lock`. A driver that calls one later ends with a fault.
 
+## Changed images
+
 A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
-mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, run it for the original image and for one
-with a changed byte, and compare the two results.
+mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, change a byte of what it checks:
+
+    .venv/bin/python -m uefiemulate pei GUID --image original.bin --reads
+    .venv/bin/python -m uefiemulate pei GUID --image original.bin --changed changed.bin
+
+`--reads` says where a changed byte can make a difference. Behind the result for the original there is an answer for each
+changed image, as `pei-core` gives it:
+
+- **DIFFERENT** if the module took another way: another ending, notification, status code, boot mode or PPI.
+- **SAME** if the result is the same, and all of the changed bytes were read. That is no proof that nobody checks them: a
+  module that runs without the others can read something and never come to a verdict, for which `pei-core` is better.
+- **NO ANSWER** in all other cases, such as a HOB with another content, or changed bytes that nobody read.
+
+Below it are the lines of the result that aren't the same, the changed bytes, and what read them. A module that is named
+by its GUID, and the modules that run before it, are those of the changed image. The exit code is 2 if an image is
+different, 3 if none is and one has no answer, and 0 if all are the same.
 
 ## Using it from Python
 

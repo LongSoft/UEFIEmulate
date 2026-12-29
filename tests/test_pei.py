@@ -734,6 +734,120 @@ static const Descriptor stuck[] = { { DISPATCH | LAST, &TWO, (void*)never } };
         self.assertEqual(result.drivers[0].reference['place'], [{'at': image.index(file), 'size': len(file)}])
 
 
+class Reads(Pei):
+    """What the result says about the bytes of the image that were read"""
+    PLACE = 0xFFFF8000  # In the last volume, behind its files
+    LOOK = 'u32 sum = 0; for (u32 i = 0; i < 0x100; i++) sum += *(volatile u8*)(size)(0x%Xu + 2 * i); return sum;'
+
+    def test_code(self):
+        """Single bytes are single places, counted from the start of the file. Without the option there is no list"""
+        image = bytes(0x120) + flash()
+        at = len(image) - (FOUR_GB - self.PLACE)
+        for reads, found in ((True, [(at + 2 * i, 1, '') for i in range(0x100)]), (False, None)):
+            for result in self.results(self.LOOK % self.PLACE, image=image, reads=reads):
+                self.assertEqual(result.ending.kind, 'returned', result.ending.reason)
+                self.assertEqual(result.reads, found)
+
+    def test_services(self):
+        """What CopyMem reads for the module counts. What it writes doesn't, nor what the emulator looks at to find a
+        file"""
+        body = 'const u8 *volume, *found = 0; u8 here[0x40]; (*pei)->next_volume(pei, 0, &volume);' \
+               '(*pei)->next_file(pei, %d, volume, &found);' \
+               '(*pei)->copy(here, (const void*)(size)0x%Xu, sizeof(here));' \
+               '(*pei)->copy((void*)(size)0x%Xu, here, 8); return here[3];' % (
+                   images.FREEFORM, self.PLACE, self.PLACE + 0x100)
+        image = flash(images.file(FOUR, images.FREEFORM, b'some'))
+        for result in self.results(body, image=image, reads=True):
+            self.assertEqual(result.reads, [(len(image) - (FOUR_GB - self.PLACE), 0x40, '')])
+
+    def test_places_in_one_read(self):
+        """Of a read that is longer than the places that are watched, only these count, and each of them does"""
+        body = 'u8 here[0x40]; (*pei)->copy(here, (const void*)(size)0x%Xu, sizeof(here)); return here[3];' % self.PLACE
+        image = flash()
+        at = len(image) - (FOUR_GB - self.PLACE)
+        for result in self.results(body, image=image, reads=[(at + 4, at + 8), (at + 0x20, at + 0x21)]):
+            self.assertEqual(result.reads, [(at + 4, 4, ''), (at + 0x20, 1, '')])
+
+    def test_edges(self):
+        """A read over the beginning of the flash counts with its part in it, and the last byte is one of it"""
+        image = flash()
+        for address, found in ((FOUR_GB - len(image) - 2, [(0, 2, '')]), (FOUR_GB - 4, [(len(image) - 4, 4, '')]),
+                               (FOUR_GB - len(image) - 4, [])):
+            for result in self.results('return *(volatile u32*)(size)0x%Xu & 0;' % address, image=image, reads=True):
+                self.assertEqual((result.ending.kind, result.reads), ('returned', found), result.ending.reason)
+
+    def test_some_places(self):
+        """Then only those are watched. One can be outside of what is at an address"""
+        image = bytes(0x120) + flash()
+        at = len(image) - (FOUR_GB - self.PLACE)
+        for reads, found in (([(at + 3, at + 5), (at + 0x10, at + 0x11)], [(at + 4, 1, ''), (at + 0x10, 1, '')]),
+                             ([(0, 0x100)], []), ([], [])):
+            for result in self.results(self.LOOK % self.PLACE, image=image, reads=reads):
+                self.assertEqual(result.reads, found)
+
+    def test_module_in_the_flash(self):
+        """That the processor and the emulator read its code is no read. The place is that in the file, also when the
+        file has something in front"""
+        address = 0xFFFF4000
+        for bits in self.BITS:
+            source = '%s\nsize entry(const u8* file, Pei pei)\n{\n    (void)pei; (void)post; (void)same;' \
+                     '(void)ONE; (void)TWO; (void)THREE;\n    return file[0];\n}\n' % HEADER
+            code = modules.terse(modules.build(source, bits, base=address, has_relocations=False))
+            image = bytearray(bytes(0x120) + flash())
+            at = len(image) - (FOUR_GB - loader.load(code).file)
+            image[at:at + len(code)] = code
+            lines = []
+            runner = pei.Pei(bytes(image), pei.Options(reads=True), lines.append)
+            self.addCleanup(runner.close)
+            result = runner.run(code)
+            self.assertEqual(result.ending.kind, 'returned', result.ending.reason)
+            self.assertFalse(any('runs in memory' in line for line in lines), lines)
+            self.assertEqual(result.reads, [])
+
+    def test_module_before(self):
+        """What it reads has its GUID, also when a service or the module calls for it"""
+        more = 'static size look(Pei pei) { u8 to[4]; (*pei)->copy(to, (const void*)0xFFFF8020u, 4);' \
+               ' return to[0] + *(volatile u8*)0xFFFF8030u; }' \
+               'static void* table[] = { (void*)look };' \
+               'static const Descriptor ppi[] = { { PPI | LAST, &ONE, table } };'
+        source = '%s\n%s\nsize entry(const u8* file, Pei pei)\n{\n    (void)file; (void)post; (void)same; (void)TWO;' \
+                 '(void)THREE; (void)ppi;\n    %s\n}\n'
+        for bits in self.BITS:
+            before, module = (modules.build(source % (HEADER, more, body), bits, options=['-Wno-pointer-to-int-cast',
+                                                                                          '-Wno-int-to-pointer-cast'])
+                              for body in ('look(pei); return (*pei)->install(pei, ppi);',
+                                           'size (**found)(Pei); (*pei)->locate(pei, &ONE, 0, 0, (void**)&found);'
+                                           '(*found)(pei); return *(volatile u8*)0xFFFF8040u & 0;'))
+            image = flash(images.file(FOUR, images.PEIM, images.section(images.PE32, before)))
+            runner = pei.Pei(image, pei.Options(first=(FOUR,), reads=True), print)
+            self.addCleanup(runner.close)
+            result = runner.run(module)
+            self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
+            at = len(image) - 0x8000
+            self.assertEqual(result.reads, [(at + 0x20, 4, FOUR), (at + 0x30, 1, FOUR), (at + 0x40, 1, '')])
+
+    def test_too_many(self):
+        with unittest.mock.patch.object(phase, 'MOST_READS', 5):
+            for result in self.results(self.LOOK % self.PLACE, image=flash(), reads=True):
+                self.assertEqual((len(result.reads), result.left_out), (5, {'reads': 0x100 - 5}))
+                self.assertIn('Not listed: 251 more places of the image that were read', report.as_text(result))
+
+    def test_text(self):
+        """Places near each other are one, the largest are listed, and the others are counted"""
+        result = self.results('return 0;', reads=True)[0]
+        for reads, lines in (
+                ([], ['nothing of the image']),
+                ([(0x10, 4, ''), (0x20, 4, '')], ['10h to 24h of the image, 8h bytes of it']),
+                ([(0x10, 4, ''), (0x14, 4, FOUR), (0x54, 4, '')],
+                 ['10h to 14h of the image', '14h to 18h of the image, by ' + FOUR, '54h to 58h of the image']),
+                ([(0x100 * i, 1 + (i > 1), '') for i in range(34)],
+                 ['%Xh to %Xh of the image' % (0x100 * i, 0x100 * i + 2) for i in range(2, 34)] +
+                 ['2 smaller places, 2h bytes together'])):
+            text = report.as_text(result._replace(reads=reads))
+            self.assertEqual([line for line in text.split('\n') if line.startswith('Read')],
+                             ['Read: ' + one for one in lines])
+
+
 class Notifications(Pei):
     MORE = '''
 static u32 number = 5;

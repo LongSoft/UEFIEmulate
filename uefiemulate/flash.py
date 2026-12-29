@@ -28,7 +28,7 @@ class Flash:
         size = min(end, MAX_SIZE)
         self.image = image[end - size // PAGE * PAGE:end]
         self.base = FOUR_GB - len(self.image)
-        self._start = end - len(self.image)  # Its place in the image
+        self.place = end - len(self.image)  # Its place in the image
         self.problem = ''  # What of the image nobody can read
         if end > MAX_SIZE:
             self.problem = 'only the last %d MB of the image are at an address' % (MAX_SIZE >> 20)
@@ -67,7 +67,7 @@ class Flash:
 
     def address_of(self, at, size):
         """Where a part of the image is for the processor, or None"""
-        address = self.base + at - self._start
+        address = self.base + at - self.place
         is_there = self.base <= address and address + size <= FOUR_GB
         return address if is_there and not (address < REGISTERS_END and address + size > REGISTERS) else None
 
@@ -110,7 +110,7 @@ class Flash:
         """What points to a file of the image in a stream"""
         at = self.file(file)
         start, size = volumes.content(self.image, at)
-        return {'place': [{'at': self._start + at, 'size': start + size - at}], 'type': 'file', 'guid': guid}
+        return {'place': [{'at': self.place + at, 'size': start + size - at}], 'type': 'file', 'guid': guid}
 
     def volume(self, address):
         """The place in the image of the volume that starts at an address, or None"""

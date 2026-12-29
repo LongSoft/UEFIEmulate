@@ -12,7 +12,9 @@ MAIN = 1  # The number of the module that the user named
 # What the lists of a result are, by the names of its fields
 LISTS = {'notifications': 'notifications', 'statuses': 'status codes', 'installed': 'installed protocols',
          'found': 'protocols that were found', 'missing': 'protocols or PPIs that were not found',
-         'variables': 'uses of variables', 'notifications_before': 'failed notifications of drivers before'}
+         'variables': 'uses of variables', 'notifications_before': 'failed notifications of drivers before',
+         'reads': 'places of the image that were read'}
+MOST_READS, NEAR = 32, 0x40  # Places that were read and are listed, and how many bytes can be between two of one place
 LEFT_BEFORE, MOST_BYTES = 'Left by a module before: ', 0x100  # And how much of such a HOB is shown
 SERVICES = [(group, {one.name for one in services}) for group, services in (('boot', dxe.BOOT_SERVICES),
                                                                             ('runtime', dxe.RUNTIME_SERVICES))]
@@ -102,10 +104,30 @@ def as_text(result):
     lines += ['Made up: %s, used %d times' % one for one in result.made_up.items()]
     who = 'module' if isinstance(result, pei.Result) else 'driver'
     lines += ['Made up by a %s before: %s, used %d times' % (who, *one) for one in result.made_up_before.items()]
-    lines += _left_text(result.left_out)
+    lines += _reads_text(result) + _left_text(result.left_out)
     if result.ignored_writes:
         lines += ['Ignored: %d writes to flash' % result.ignored_writes]
     return '\n'.join(guids.named(line) for line in lines)
+
+
+def _reads_text(result):
+    """The largest places of the image that were read, in their order. Those of one reader that are near each other are
+    one here"""
+    found = {}
+    for at, size, who in result.reads or ():
+        places = found.setdefault(who, [])
+        if places and at - places[-1][1] < NEAR:
+            places[-1][1:] = at + size, places[-1][2] + size
+        else:
+            places.append([at, at + size, size])
+    places = sorted(((*one, who) for who, all_of_it in found.items() for one in all_of_it), key=lambda one: -one[2])
+    lines = ['Read: %Xh to %Xh of the image%s%s' % (
+        start, end, ', %Xh bytes of it' % size if size < end - start else '', ', by ' + who if who else '')
+        for start, end, size, who in sorted(places[:MOST_READS])]
+    if places[MOST_READS:]:
+        lines.append('Read: %d smaller places, %Xh bytes together'
+                     % (len(places) - MOST_READS, sum(one[2] for one in places[MOST_READS:])))
+    return lines or (['Read: nothing of the image'] if result.reads is not None else [])
 
 
 def _shown(text):
@@ -401,7 +423,9 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
     if not_called:
         lines.append(_message('not-called', 'Not called: ' + not_called, 'warning', module=MAIN))
     lines += [{'kind': 'state', 'boot_mode': _hex(result.boot_mode if is_pei else LATER_BOOT_MODE),
-               'ignored_writes': result.ignored_writes, **({'buffer': call[0].buffer.hex()} if call else {})}]
+               'ignored_writes': result.ignored_writes, **({'buffer': call[0].buffer.hex()} if call else {}),
+               **({} if result.reads is None else {'x-read': [
+                   {'at': at, 'size': size, **({'guid': who} if who else {})} for at, size, who in result.reads]})}]
     lines += [_message('image-problem', text, 'warning') for text in problems]
     return utef.write(start, lines, {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})
 

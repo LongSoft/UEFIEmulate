@@ -24,6 +24,7 @@ STACK_TOP = STACK + STACK_SIZE - PAGE  # Where it is empty, at the start of a ca
 HEAP, HEAP_SIZE = 0x4000000, 0x10000000
 KIND = 4  # Of memory that nobody said more about, by the numbers of the UEFI specification
 MOST_KINDS = 255
+WIDEST = 64  # Bytes that one instruction reads at most
 LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
 DEVICE_PIECE = 256  # Bytes of registers between two looks at the clock
 END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
@@ -311,6 +312,7 @@ class Machine:
         self.seconds = 60  # For each call
         self.until = float('inf')  # When all calls are over, as time.monotonic() tells it
         self._told = None  # The listener of an SMI, which hears of what the services read and write
+        self._readers = []  # The work of each on_read()
         self._quiet = 0  # How many quietly() keep it from hearing now
         self._last_read = None  # The (address, size) of the last read of an instruction that it heard of
         self.clock = MILLION  # See look_at_clock()
@@ -641,11 +643,22 @@ class Machine:
                 self.uc.hook_del(hook)
         return stop
 
+    def on_read(self, start, end, work):
+        """Calls work(address, size) for each read of memory from here to there by the code, or by a service for it. All
+        or a part of a read can be outside, and work() has to look at that"""
+        self.uc.hook_add(unicorn.UC_HOOK_MEM_READ, lambda _uc, _access, address, size, *_: work(address, size), None,
+                         start - WIDEST, end - 1)  # The engine only looks at the first address of a read
+        self._readers.append(work)
+
     def announce(self, kind, address, size):
         """Tells the listener of an SMI, if there is one, of a read or a write that a service makes for the module. The
         hooks of the engine do not see those, as the service works in Python"""
-        if self._told is not None and not self._quiet and size > 0:
+        if self._quiet or size <= 0:
+            return
+        if self._told is not None:
             self._told(kind, address, size)
+        for work in self._readers if kind == 'read' else ():
+            work(address, size)
 
     @contextlib.contextmanager
     def quietly(self):

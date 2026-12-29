@@ -40,11 +40,13 @@ File = collections.namedtuple('File', 'guid name code address content reference'
 # hobs, each with its (type, content). left_out has the number of the entries that a list is too long for, by the name
 # of its field. status_times says how often each of the statuses came. drivers are the modules that ran before it, and
 # notifications_before the (GUID, ending, GUID of the module) of their notifications that failed: they don't count.
-# hobs_before has the (type, content, GUID of the module) of the HOBs that they made, as they were at the end
+# hobs_before has the (type, content, GUID of the module) of the HOBs that they made, as they were at the end.
+# reads has the (place, size, GUID) of what modules read of the image, with '' for the module itself, or is None without
+# the option
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services stand_ins missing made_up '
                                           'ignored_writes boot_mode ppis hobs bits made_up_before stand_ins_before '
                                           'codes_left left_out status_times drivers notifications_before '
-                                          'hobs_before')
+                                          'hobs_before reads')
 
 
 @dataclasses.dataclass
@@ -55,14 +57,15 @@ class Options(phase.Options):
     hardware: bool = False  # The module gets the timers and other registers that DXE drivers have
     installed_only: bool = False  # No notification gets a stand-in for a PPI that nobody installs
     first: tuple = ()  # The GUIDs of modules of the image that run before the module
+    reads: object = False  # Whether the result says what was read of the image, or of which places
 
     # The boot mode is first, so Options(0x11) sets it
     def __init__(self, boot_mode=0, *options, named='', installed_only=False, hardware=False, first=(),
-                 **others):
+                 reads=False, **others):
         super().__init__(*options, **others)  # Then the others, in the order of the fields of the phase
         self.boot_mode, self.named = boot_mode, phase.canonical_guid(named) if named else ''
         self.installed_only, self.hardware = installed_only, hardware
-        self.first = tuple(phase.canonical_guid(guid) for guid in first)
+        self.first, self.reads = tuple(phase.canonical_guid(guid) for guid in first), reads
 
 
 class Pei(hardware.Hardware, phase.Phase):
@@ -94,15 +97,18 @@ class Pei(hardware.Hardware, phase.Phase):
         if ending.kind == 'returned':
             ending = self.entry_ending
         installed = [ppi.guid for ppi in self.ppis if ppi.owner == MAIN]
+        reads = self._reads()
         left = phase.left_out(notifications=self.endings, statuses=self.statuses, missing=self.missing,
-                              notifications_before=self.endings_before)
+                              notifications_before=self.endings_before, reads=getattr(reads, 'left', 0))
         hobs = [(kind, content, self._hobs_before.get(at, MAIN)) for at, kind, content in self.hobs.places()]
         own, others = [one[:2] for one in hobs if one[2] == MAIN], [one for one in hobs if one[2] != MAIN]
-        return Result(ending, list(self.endings), list(self.statuses), self.codes, self.used, self.stand_ins,
+        # A call that comes later changes nothing in it
+        return Result(ending, list(self.endings), list(self.statuses), self.codes, dict(self.used),
+                      list(self.stand_ins),
                       list(self.missing), dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode,
                       installed, own, module.bits, dict(self.machine.made_up_before),
-                      self.stand_ins_before, self.codes_left, left, dict(self.status_times),
-                      self.drivers, list(self.endings_before), others)
+                      list(self.stand_ins_before), self.codes_left, left, dict(self.status_times),
+                      list(self.drivers), list(self.endings_before), others, reads and list(reads))
 
     def _start(self, module, data, file, owner=MAIN):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""
@@ -185,6 +191,14 @@ class Pei(hardware.Hardware, phase.Phase):
     def _is_own_call(self):
         return self._caller() == MAIN
 
+    def _has_others(self):
+        return bool(self._first)
+
+    def _reader_at(self, address):
+        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+            return self._caller() or MAIN
+        return self._owner_at(address)
+
     def _who_shows(self):
         return self._owner_at(self.machine.place)
 
@@ -231,7 +245,8 @@ class Pei(hardware.Hardware, phase.Phase):
                 raise ValueError('a PEI module has to be below 4 GB, and not at %Xh' % module.base)
         if wanted is None and module.is_flat and self.flash.holds(module.file, data):
             self.lines.append('the module runs in the flash, at %Xh' % module.file)
-            machine.watch(module.file, len(data))  # A TE file has not all that its size in memory counts
+            with machine.quietly():
+                machine.watch(module.file, len(data))  # A TE file has not all that its size in memory counts
         elif module.is_fixed or wanted is not None:
             taken.append(self._map_module(module))
         else:

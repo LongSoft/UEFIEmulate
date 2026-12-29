@@ -4,18 +4,25 @@ import bisect
 import collections
 import uuid
 
-from uefiemulate import guids, hobs
+from uefiemulate import guids, hobs, report
 
 SAME, DIFFERENT, NO_ANSWER = 'same', 'different', 'no answer'
 MOST_PLACES, NEAR = 32, 0x40  # Places with changed bytes, and how many bytes can be between two of one place
 PIECE = 0x1000  # Bytes that are compared at once
 MOST_NAMED = 5  # Modules, HOBs and so on that are named for one reason
+MOST_LINES = 10  # Lines of a result that are not the same
 BOOT_MODES = {0: 'normal', 0x11: 'waking up from S3', 0x12: 'update of the flash', 0x20: 'recovery'}
 
 # word is one of the three above. reasons are the sentences that say why, and places those about the changed bytes
 Answer = collections.namedtuple('Answer', 'word reasons places')
 # Where two images differ, with a 1 in changed for each byte that is another one
 Place = collections.namedtuple('Place', 'start end changed')
+# What modules that ran alone read of the changed places, in the form of a core.Run
+Readers = collections.namedtuple('Readers', 'reads core names')
+Read = collections.namedtuple('Read', 'done copied by is_visible')
+MODULE = 'module'  # In the place of the GUID of a core, as there is none
+# How the lines of a result begin that say which way a module took. The others can only come from other data
+WAYS = 'Ended', 'Notification', 'Ran before', 'Status code', 'Port', 'Boot mode', 'Installed'
 
 
 def places(first, second):
@@ -66,6 +73,69 @@ def answer(original, again, changed, where):
     if not all_read:
         return Answer(NO_ANSWER, ['all goes on as before, but no module read all of the changed bytes'], about)
     return Answer(SAME, [], about)
+
+
+def answer_of_module(original, again, changed, flash, where):
+    """The same for the results of a module that ran alone. `flash` is that of the changed image"""
+    if not where:
+        return Answer(SAME, ['it is the same as the original'], [])
+    names = {'': 'the module', **{one.guid: one.name for one in changed.drivers}}
+    about, all_read = _about_places(Readers([_read_of(place, changed.reads, flash) for place in where], MODULE, names),
+                                    where)
+    late = next((ending for result in (original, again, changed) for ending in _endings(result)
+                 if ending.kind == 'limit'), None)
+    if late:
+        return Answer(NO_ANSWER, ['the time of a run was over, and --seconds gives it more: ' + late.reason], about)
+    if any(_other_lines(original, again)):
+        return Answer(NO_ANSWER, ['the runs of the original are not the same twice'], about)
+    ways, traces = _other_lines(original, changed)
+    if ways:
+        return Answer(DIFFERENT, ways, about)
+    if traces:
+        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about)
+    if not all_read:
+        return Answer(NO_ANSWER, ['all goes on as before, but not all of the changed bytes were read'], about)
+    return Answer(SAME, [], about)
+
+
+def _endings(result):
+    """Those of all that ran"""
+    return [result.ending, *(one[1] for one in (*result.notifications, *result.notifications_before)),
+            *(one.ending for one in result.drivers)]
+
+
+def _read_of(place, reads, flash):
+    """The Read of a place in the image"""
+    size = place.end - place.start
+    done, by = bytearray(size), []
+    for at, length, who in reads:
+        first, last = max(at - place.start, 0), min(at + length - place.start, size)
+        if first < last:
+            done[first:last] = bytes([1]) * (last - first)
+            if who not in by and any(place.changed[first:last]):
+                by.append(who)
+    return Read(bytes(done), bytes(size), by, flash.address_of(place.start, size) is not None)
+
+
+def _other_lines(original, changed):
+    """Two lists of sentences about the lines that only one of the results has: those about the way that the module
+    took, and the others"""
+    before, now = (collections.Counter(_lines_of(result)) for result in (original, changed))
+    found = [('no longer: ', line) for line in before - now] + [('only now: ', line) for line in now - before]
+    lists = [], []
+    for word, line in found:
+        lists[not line.startswith(WAYS)].append(word + line)
+    return tuple(lines[:MOST_LINES] + (['%d more lines are different' % (len(lines) - MOST_LINES)]
+                                       if len(lines) > MOST_LINES else []) for lines in lists)
+
+
+def _lines_of(result):
+    """Without what is read, and without how often a module looked at registers, as one that waits does that for some
+    time. But with all of each HOB"""
+    text = report.as_text(result._replace(reads=None, made_up=dict.fromkeys(result.made_up, 1),
+                                          made_up_before=dict.fromkeys(result.made_up_before, 1)))
+    lines = [line for line in text.split('\n') if not line.startswith(report.LEFT_BEFORE)]
+    return lines + [guids.named(line) for line in report.hobs_before_text(result)]
 
 
 def _about_places(run, where):
