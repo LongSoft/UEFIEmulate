@@ -413,7 +413,10 @@ class Extracting(unittest.TestCase):
     def test_program_named_on_the_path(self):
         """A program that is only named is looked up on PATH, also when the folder in PATH is a relative one"""
         self.program('trees.main(sys.argv[1:])')
-        for path in (self.folder, os.path.relpath(self.folder)):
+        # There is no relative path from here if the temporary folder is on another drive
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(os.path.dirname(self.folder))
+        for path in (self.folder, os.path.basename(self.folder)):
             with self.subTest(path=path), unittest.mock.patch.dict(os.environ, {'PATH': path}):
                 found = tree.extract(self.image, 'UEFIExtract')
                 self.assertEqual([f.guid for f in found.files], [FOUR, ONE])
