@@ -577,6 +577,39 @@ class Command(unittest.TestCase):
                 for text, line in zip(texts[1:], answer[1:]):
                     self.assertTrue(line.startswith('  ' + text), (text, line))
 
+    def test_flipped_bytes(self):
+        """All bits of the byte are others, and each is an image of its own"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        module = self.file('module.efi', self.module(self.SUMS + 'post(sum == 0x3F * 0xFF); return 0;'))
+        code, out, errors = self.run_it(module, '--image', self.file('image.bin', image), '--flip', '18003', '--flip',
+                                        '0x19003', '--changed', self.changed(image, 0x18003))
+        self.assertEqual((code, errors), (2, ''))
+        self.assertIn('\nByte 18003h flipped: DIFFERENT\n  no longer: Port 80h: 0h\n  only now: Port 80h: 1h\n'
+                      '  1 changed byte at 18003h, read by the module\nByte 19003h flipped: NO ANSWER\n', out)
+        self.assertLess(out.index('changed-18003.bin: SAME'), out.index('Byte 18003h'))
+
+    def test_flipped_byte_of_a_module(self):
+        """The module that is named by its GUID is the one with the other byte"""
+        code = modules.terse(self.module('post(0x5A); return 0;'))
+        image = images.volume([images.file(TWO, images.PEIM, images.section(images.TE, code))], 0x20000)
+        place = image.index(b'\xB0\x5A\xE6\x80') + 1  # mov al, 5Ah and out 80h, al
+        _, out, _ = self.run_it(TWO, '--image', self.file('image.bin', image), '--flip', '%X' % place)
+        self.assertIn('only now: Port 80h: A5h', out)
+
+    def test_flipped_byte_in_packed_data(self):
+        """UEFIExtract gets the image with the other byte"""
+        path, image = self.file('image.bin', self.packed_image()), self.packed_image()
+        arguments = ONE, '--image', path, '--uefiextract', self.extractor()
+        seen, original = [], command.tree.extract
+
+        def extract(image, program):
+            seen.append(image)
+            return original(image, program)
+        with unittest.mock.patch.object(command.tree, 'extract', extract):
+            code, out, _ = self.run_it(*arguments, '--flip', '%X' % (len(image) - 1))
+        self.assertIn('Byte %Xh flipped: NO ANSWER' % (len(image) - 1), out)
+        self.assertEqual(seen, [image, image[:-1] + bytes([image[-1] ^ 0xFF])])
+
     def test_more_than_one_changed_image(self):
         """The exit code is that of the most telling answer, and the original's result comes first"""
         image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
@@ -692,13 +725,18 @@ class Command(unittest.TestCase):
         short = self.file('short.bin', image[:-0x1000])
         for arguments, text in ((['--changed', path], '--image'),
                                 (['--image', path, '--changed', path, '--tree', path], 'not go with --utef or --tree'),
-                                (['--image', path, '--changed', short], 'another size')):
+                                (['--image', path, '--changed', short], 'another size'),
+                                (['--flip', '0'], '--flip needs the original as --image'),
+                                (['--image', path, '--flip', '0', '--tree', path], 'not go with'),
+                                (['--image', path, '--flip', '1FFFF', '--flip', '20000'],
+                                 '%s has no byte at 20000h' % path)):
             code, _, errors = self.run_it(module, *arguments)
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
         code, lines = self.stream(module, '--image', path, '--changed', path)
         self.assertEqual((code, lines[1]['kind'], '--utef' in lines[1]['text']), (1, 'problem', True))
-        self.assertEqual(self.run_it(module, '--changed', path, kind='smm')[0], 1)
+        for option, value in (('--changed', path), ('--flip', '0')):
+            self.assertEqual(self.run_it(module, option, value, kind='smm')[0], 1)
 
     def test_packed_pei_module_before(self):
         """Then UEFIExtract is needed, also for a module that can be found without it"""

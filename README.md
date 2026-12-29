@@ -65,6 +65,7 @@ For `pei` and `dxe`:
 |---|---|
 | `--reads` | lists what was read of the image, by places in the file, and by which module. What a service of the emulator looks at to find a file isn't in it. A module that hashes much takes far longer with it, so `--seconds` may have to give it more time |
 | `--changed IMAGE` | runs the same with a changed copy of the image, of the same size, and [compares](#comparing-images). Can be given more than once |
+| `--flip PLACE` | the same with a copy that the emulator makes: the byte at this place of the file has all bits the other way. Can be given more than once, each for a copy of its own |
 
 Only for `pei`:
 
@@ -206,7 +207,13 @@ seen.
 
 A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
 mode, by a PPI, or by a byte in a HOB. To learn what its verdict looks like, change a byte of what it checks. `--reads`
-lists what is read of the image, and so where a changed byte can make a difference.
+lists what is read of the image, and so where a changed byte can make a difference. `--flip` changes one there, without
+another file:
+
+```
+.venv/bin/python -m uefiemulate pei GUID --image original.bin --reads
+.venv/bin/python -m uefiemulate pei GUID --image original.bin --flip 7A3000
+```
 
 The answers come behind the result for the original, with the lines of the result that aren't the same. A module that is
 named by its GUID, and the modules that run before it, are those of the changed image. SAME is no proof that nobody
@@ -229,6 +236,7 @@ take some minutes.
 | Option | What it does |
 |---|---|
 | `--changed IMAGE` | a changed copy of the image, of the same size. Can be given more than once |
+| `--flip PLACE` | the same with a copy whose byte at this place of the file has all bits the other way. Can be given more than once, each for a copy of its own |
 | `--leave-out GUID` | leaves this module out, besides those that are found. Can be given more than once |
 | `--memory-at GUID` | the module that the stand-in for the memory replaces |
 | `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |

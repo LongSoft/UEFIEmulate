@@ -252,6 +252,31 @@ class Command(unittest.TestCase):
         self.assertIn('%s: SAME\n' % paths['swapped.bin'], out)
         self.assertIn('%s: SAME\n  it is the same as the original' % paths['copy.bin'], out)
 
+    def test_flipped_bytes(self):
+        """Each is an image of its own, behind those that the user has. All bits of the byte are others then"""
+        original, unread = self.file('original.bin', self.image), self.PLACE + len(CONTENT) + 2
+        changed = self.file('swapped.bin', self.image.replace(CONTENT, CONTENT[::-1]))
+        given = original, '--leave-out', ONE, '--memory-at', TWO
+        seen, real = [], command.core.Core.__init__
+
+        def init(runner, image, *arguments):
+            seen.append(image)
+            real(runner, image, *arguments)
+        with mock.patch.object(command.core.Core, '__init__', init):
+            code, out, errors = self.run_it(*given, '--flip', '%X' % (self.PLACE + 3), '--changed', changed,
+                                            '--flip', '%Xh' % unread)
+        self.assertEqual((code, errors), (2, ''))
+        names = 'Byte %Xh flipped' % (self.PLACE + 3), 'Byte %Xh flipped' % unread
+        self.assertIn('%s: DIFFERENT\n  boot mode 20h (recovery) instead of 0h (normal)\n'
+                      '  1 changed byte at %Xh, read by Verifier\n%s: NO ANSWER\n'
+                      % (names[0], self.PLACE + 3, names[1]), out)
+        self.assertLess(out.index(changed + ': SAME'), out.index(names[0]))
+        for place in (self.PLACE + 3, unread):
+            self.assertIn(firmware.with_byte(self.image, place, 0xFF), seen)
+        code, out, _ = self.run_it(*given, '--flip', '%X' % unread, '--total-seconds', '0.001')
+        self.assertEqual(code, 3)
+        self.assertIn('%s: NO ANSWER\n  the time for all runs was over' % names[1], out)
+
     def test_a_changed_image_without_a_core(self):
         """The others still have their answers"""
         bad = self.file('bad.bin', firmware.with_byte(self.image, self.PLACE + 3))
@@ -300,6 +325,7 @@ class Command(unittest.TestCase):
                                 ((self.file('text.bin', b'text' * 0x1000),), 'no PEI core'),
                                 ((os.path.join(self.folder, 'missing.bin'),), 'missing.bin'),
                                 ((original, '--leave-out', DATA), "isn't a module"),
+                                ((original, '--flip', '%X' % len(self.image)), 'has no byte at'),
                                 ((original, '--memory', '30000000=1'), 'something else'),
                                 ((original, '--memory', '3FFFF000=1'), 'something else'),
                                 ((original, '--memory-at', THREE.replace('3', '9')), "isn't a module"),

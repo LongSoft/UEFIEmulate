@@ -3,6 +3,7 @@
 import argparse
 import collections
 import contextlib
+import itertools
 import os
 import re
 import shutil
@@ -182,6 +183,7 @@ The handlers that it registers are listed. None of them is called unless --smi a
 def add_core_options(one):
     one.add_argument('original', help='a firmware image, whose end is at 4 GB for the processor')
     one.add_argument('--changed', action='append', default=[], metavar='IMAGE', help='a changed copy of the image')
+    add_flip(one)
     one.add_argument('--leave-out', type=guid, action='append', default=[], metavar='GUID',
                      help='a module that only returns 0. Others are still looked for')
     one.add_argument('--memory-at', type=guid, metavar='GUID',
@@ -194,11 +196,17 @@ def add_core_options(one):
     one.add_argument('--utef', action='store_true', help=argparse.SUPPRESS)  # It is refused, with a reason
 
 
+def add_flip(one):
+    one.add_argument('--flip', type=number, action='append', default=[], metavar='PLACE',
+                     help='the same as --changed, with a copy whose byte at this place has all bits the other way')
+
+
 def add_image_options(one):
     """What the module does with the image"""
     one.add_argument('--reads', action='store_true', help='list what is read of the image')
     one.add_argument('--changed', action='append', default=[], metavar='IMAGE', help='run the same with this changed '
                      'copy of the image, and say whether that is the same or different')
+    add_flip(one)
 
 
 def add_total(one, what):
@@ -304,6 +312,24 @@ def needs_drivers(a):
     return a.kind != 'pei' and (not a.alone or a.first)
 
 
+def copy_of(path, original):
+    """The content of a changed copy of an image"""
+    content = read(path)
+    if len(content) != len(original):
+        raise Unusable('%s has another size than the original, %Xh bytes instead of %Xh'
+                       % (path, len(content), len(original)), report.WRONG_FILE)
+    return content
+
+
+def flipped(original, path, places):
+    """(name, content) of a copy for each place, made only when it is asked for, as an image can be large"""
+    for place in places:
+        if place >= len(original):
+            raise Unusable('%s has no byte at %Xh' % (path, place))
+    return (('Byte %Xh flipped' % place, original[:place] + bytes([original[place] ^ 0xFF]) + original[place + 1:])
+            for place in places)
+
+
 def packed(image, a):
     """The first PEI module that has to run before this one and that isn't in the image without unpacking, or None"""
     return next((one for one in a.first if not unpacked_module(image, one)), None) if a.kind == 'pei' else None
@@ -311,7 +337,7 @@ def packed(image, a):
 
 def named(a):
     """What the user named as the module"""
-    image = read(a.image) if a.image else b''
+    image = a.content or (read(a.image) if a.image else b'')
     is_guid, has_image = GUID.fullmatch(a.module), a.image or a.tree
     if not has_image and (is_guid or a.first):
         raise Unusable('a module can only be named by its GUID with --image')
@@ -373,11 +399,9 @@ def compare_images(a):
         raise Unusable('pei-core has no output in UTEF yet')
     if a.memory_at in a.leave_out:
         raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
-    original, changed = read(a.original), [(path, read(path)) for path in a.changed]
-    for path, content in changed:
-        if len(content) != len(original):
-            raise Unusable('%s has another size than the original, %Xh bytes instead of %Xh'
-                           % (path, len(content), len(original)), report.WRONG_FILE)
+    original = read(a.original)
+    changed = [(path, copy_of(path, original)) for path in a.changed]
+    others = itertools.chain(changed, flipped(original, a.original, a.flip))
 
     def log(line):
         if a.log:
@@ -402,7 +426,7 @@ def compare_images(a):
                     raise Unusable("%s isn't a module that the core finds in the image" % guid)
             print('\n'.join(core_lines(first, setup)), flush=True)
             again, words = None, []
-            for path, content in changed:
+            for path, content in others:
                 where = compare.places(original, content)
                 if not where:
                     answer = compare.Answer(compare.SAME, ['it is the same as the original'], [])
@@ -421,14 +445,14 @@ def compare_images(a):
                 show_answer(path, answer)
     except AllOver:
         print('Original: nothing is known, as %s' % TOO_LATE.reasons[0])
-        for path, _ in changed:
+        for path, _ in others:
             show_answer(path, TOO_LATE)
         return NO_ANSWER
     except core.NoCore as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
         raise Unusable(error) from None
-    return NO_ANSWER if not changed and not first.has_memory else code_of(words)
+    return NO_ANSWER if not words and not first.has_memory else code_of(words)
 
 
 def compare_runs(a, found, first):
@@ -441,14 +465,11 @@ def compare_runs(a, found, first):
         finally:
             runner.close()
     again, words = None, []
-    for path in a.changed:
-        content = read(path)
-        if len(content) != len(found.image):
-            raise Unusable('%s has another size than the original, %Xh bytes instead of %Xh'
-                           % (path, len(content), len(found.image)), report.WRONG_FILE)
+    copies = ((path, copy_of(path, found.image)) for path in a.changed)
+    for path, content in itertools.chain(copies, flipped(found.image, a.image, a.flip)):
         where, began = compare.places(found.image, content), time.monotonic()
         try:
-            other = named(argparse.Namespace(**{**vars(a), 'image': path}))
+            other = named(argparse.Namespace(**{**vars(a), 'image': path, 'content': content}))
             a.until += time.monotonic() - began  # What UEFIExtract takes does not count
             again = again or run_with(found, False)[0]
             answer = compare.answer_of_module(first, again, *run_with(other, [place[:2] for place in where]), where)
@@ -491,9 +512,10 @@ def run(arguments):
     a = parser().parse_args(arguments)
     if a.kind == 'pei-core':
         return compare_images(a)
-    a.until, changed = None, getattr(a, 'changed', [])
+    a.until = a.content = None
+    changed = '--changed' if getattr(a, 'changed', []) else '--flip' if getattr(a, 'flip', []) else ''
     if changed and (a.utef or a.tree or not a.image):
-        raise Unusable('--changed needs the original as --image, and does not go with --utef or --tree')
+        raise Unusable('%s needs the original as --image, and does not go with --utef or --tree' % changed)
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')
