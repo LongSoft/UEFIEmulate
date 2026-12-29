@@ -41,8 +41,10 @@ class Flash:
         self._files = {v: [(self.base + at, guid, kind) for at, guid, kind in volumes.files(self.image, v)]
                        for v in self.volumes}
         self._places = {v: [file[0] for file in files] for v, files in self._files.items()}
-        systems = {v: volumes.file_system(self.image, v) for v in self.volumes}
-        self._systems = {place: systems[v] for v, places in self._places.items() for place in places}
+        self._systems, self._guids = {}, {}
+        for volume, files in self._files.items():
+            self._systems.update(dict.fromkeys(self._places[volume], volumes.file_system(self.image, volume)))
+            self._guids.update((address, guid) for address, guid, _ in files)
 
     def _starts_the_processor(self, volume):
         start = self.base + volume
@@ -116,9 +118,9 @@ class Flash:
         """The bytes of the module in a file, or None"""
         return volumes.code(self.image, self.file(file), self.system(file))
 
-    def reference(self, file, guid):
+    def reference(self, file, guid=''):
         """What points to a file of the image in a stream"""
-        at = self.file(file)
+        at, guid = self.file(file), guid or self._guids[file]
         start, size = self.content(file)
         return {'place': [{'at': self.place + at, 'size': start + size - at}], 'type': 'file', 'guid': guid}
 

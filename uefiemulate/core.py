@@ -55,9 +55,12 @@ Setup = collections.namedtuple('Setup', 'form volume tells left_out training sec
 # if the core doesn't say it any more, and hobs has the (type, content) of each HOB but the first one. reads has a Read
 # for each place that was asked for. code has the (address, size) of each block that ran, written stands for all that
 # went to each port, MSR and register, and places has a Loaded for each file whose place is known. volumes are the
-# (address, size) of those that the core is told of, and core_file is the address of the file of the core
+# (address, size) of those that the core is told of, and core_file is the address of the file of the core. sources has
+# the address of the file of each start, or None for one that isn't in the flash, and codes_left is the number of codes
+# that are not in codes
 Run = collections.namedtuple('Run', 'ending owner started returned has_memory boot_mode hobs codes reads names made_up '
-                                    'bits seconds code written places volumes core core_file')
+                                    'bits seconds code written places volumes core core_file sources codes_left '
+                                    'ignored_writes', defaults=((), 0, 0))
 # done has a 1 for each byte of the place that a module read, and copied has a 1 for each byte that the core or unknown
 # code read, as a core can copy a whole volume without a check. by has the GUIDs of all that read a changed byte, with
 # None for unknown code. A place that isn't visible is at no address
@@ -69,7 +72,7 @@ class NoCore(ValueError):
     """The image has no PEI core that can run, and why"""
 
 
-def _name(content, file, system):
+def file_name(content, file, system):
     text = volumes.section_content(content, file, NAME_SECTION, system) or b''
     return text.decode('utf-16-le', 'replace').split('\0')[0]
 
@@ -91,7 +94,7 @@ class Core(hardware.Hardware, phase.Phase):
                 self.files[content].add(guid)
                 guid = self._first_guid(guid, content)
                 self._files.append(Loaded(address, start + size - at, guid))
-                name = _name(self.flash.image, at, self.flash.system(address))
+                name = file_name(self.flash.image, at, self.flash.system(address))
                 if name:
                     self.names[guid] = name
                 if kind in (CORE_KIND, *MODULE_KINDS):
@@ -161,6 +164,7 @@ class Core(hardware.Hardware, phase.Phase):
         self._unpacked = []  # As _contents, of modules that only the core has unpacked
         self._copies = []  # As _loaded, of copies whose code read a changed byte
         self._services, self._code, self._written = None, set(), {}
+        self._sources, self.sources = {}, []  # {the entry of a module: the address of its file in the flash, or None}
         self.returned, self._inside = [], {}  # {where modules return to: the GUIDs of those that didn't yet}
         self._running = {}  # {the stack at the start of a module that didn't return yet: its entry}
         machine.chance, machine.on_set = random.Random(0), self._note_write
@@ -191,7 +195,8 @@ class Core(hardware.Hardware, phase.Phase):
         boot_mode, left = self._ask_for_hobs()
         return Run(ending, owner, self.started, self.returned, self.has_memory, boot_mode, left, codes, reads,
                    dict(self.names), made_up, self.module.bits, seconds, frozenset(self._code), self._written,
-                   (*reversed(self._loaded), *self._copies, *self._files), self._volumes(), self.guid, self._file)
+                   (*reversed(self._loaded), *self._copies, *self._files), self._volumes(), self.guid, self._file,
+                   self.sources, self.codes_left, machine.ignored_writes)
 
     def _volumes(self):
         """The (address, size) of each volume that the core is told of"""
@@ -283,6 +288,7 @@ class Core(hardware.Hardware, phase.Phase):
             self._services = Arguments(self.machine)[1]
             self._inside.setdefault(self.machine.number(stack), []).append(found.guid)
             self.started.append((found.guid, where))
+            self.sources.append(self._sources[address])
             self.lines.append('%s %s starts in the %s, at %Xh' % (
                 found.guid, title(self.names.get(found.guid, '')), where, address))
             if found.guid == self.setup.training:
@@ -317,7 +323,7 @@ class Core(hardware.Hardware, phase.Phase):
                 content = self._memory(file, start + size)
                 guid = str(uuid.UUID(bytes_le=header[:phase.GUID_SIZE])).upper()
                 guid = self._first_guid(guid, hash(content[start:]))
-                name, code = _name(content, 0, system), volumes.code(content, 0, system)
+                name, code = file_name(content, 0, system), volumes.code(content, 0, system)
                 own = _module(code)
                 if own:
                     found = _placed(code, own, address, machine.read(address, SAME_CODE))
@@ -331,9 +337,18 @@ class Core(hardware.Hardware, phase.Phase):
             return None
         if name:
             self.names[guid] = name
+        self._sources[address] = self._source(file, start + size, guid)
         if own and all(guid != one for one, _ in self._contents + self._unpacked):
             self._unpacked.append((guid, own.content))
         return Loaded(*found, guid)
+
+    def _source(self, file, size, guid):
+        """The address of a module's file in the flash, or None if only packed data has it. A core can copy whole
+        volumes to memory and change the addresses in the code there, so the only file with this GUID and size counts"""
+        if self.flash.file(file) is not None:
+            return file
+        same = [one.start for one in self._files if (one.size, one.guid) == (size, guid)]
+        return same[0] if len(same) == 1 else None
 
     def _headers_of(self, entry):
         """The (start, size) of the module in memory that has its entry here, as the headers in front of it say, or

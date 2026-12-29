@@ -193,6 +193,17 @@ class Starts(Core):
                 self.assertEqual((run.ending.kind, run.owner), (kind, ONE if kind == 'reset' else firmware.CORE))
                 self.assertIn('port %Xh' % port, run.written)
 
+    def test_the_file_of_a_module_in_memory(self):
+        """A copy of a volume has files that are known by their GUID and size, if only one file has both"""
+        data = [firmware.data(guid, bytes(size)) for guid, size in ((ONE, 64), (TWO, 64), (TWO, 64), (TWO, 72))]
+        runner = core.Core(firmware.image(32, data), phase.Options(), lambda line: None)
+        self.addCleanup(runner.close)
+        start = firmware.FOUR_GB - firmware.SIZE + 0x48
+        for file, size, guid, wanted in ((start, 88, ONE, start), (0x30000000, 88, ONE, start),
+                                         (0x30000000, 96, ONE, None), (0x30000000, 88, THREE, None),
+                                         (0x30000000, 88, TWO, None), (0x30000000, 96, TWO, start + 3 * 88)):
+            self.assertEqual(runner._source(file, size, guid), wanted)
+
     def test_random_numbers(self):
         """They are the same in each run, or a difference could be chance"""
         text = 'u32 v = 0; for (int i = 0; i < 8; i++)' \

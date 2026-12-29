@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
 import firmware
 import modules
+import schema
 from uefiemulate import __main__ as command
-from uefiemulate import compare, core
+from uefiemulate import compare, core, report, utef, utef_lines
 from uefiemulate.compare import Place
 from uefiemulate.machine import AllOver, Ending
 
@@ -429,6 +432,139 @@ class Command(unittest.TestCase):
         self.assertEqual((code, errors), (3, ''))
         self.assertIn('Original: 3 modules started', out)
         self.assertIn('%s: NO ANSWER\n  %s\n%s: SAME\n' % (paths[1], reason, paths[2]), out)
+
+    def streams(self, *arguments):
+        """(exit code, [the lines of each stream]). Each fits the format, and its places are those of its image"""
+        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = command.main(['pei-core', *arguments, '--utef'])
+            out.flush()
+        found, lines = [], []
+        self.assertEqual(schema.faults(out.buffer.getvalue()), [])
+        for line in out.buffer.getvalue().splitlines(keepends=True):
+            lines.append(line)
+            if json.loads(line)['kind'] == 'end':
+                stream = utef.read(b''.join(lines))
+                found.append([stream.start, *stream.lines, stream.end])
+                lines.clear()
+        self.assertEqual(lines, [])
+        return code, found
+
+    def texts(self, lines, code):
+        return [line['text'] for line in lines if line['kind'] == 'message' and line['code'] == code]
+
+    def test_an_image_alone_with_utef(self):
+        code, ((start, *lines, end),) = self.streams(self.file('original.bin', self.image))
+        self.assertEqual((code, end), (0, {'kind': 'end', 'exit': 'done', 'exit_code': 0}))
+        self.assertEqual((start['content'], start['image']), ('run', report.described(self.image)))
+        found = [line for line in lines if line['kind'] == 'module']
+        self.assertEqual([(line['id'], line['role'], line['text'], line['item']['guid']) for line in found],
+                         [(1, 'main', 'PeiCore', CORE), (2, 'needed', 'Hangs', ONE), (3, 'needed', 'MemoryInit', TWO),
+                          (4, 'needed', 'Verifier', THREE)])
+        self.assertEqual([line.get('x-starts') for line in found], [None, ['flash'], ['flash'], ['memory']])
+        for line in found:
+            place, = line['item']['place']
+            self.assertEqual(self.image[place['at']:place['at'] + 16], uuid.UUID(line['item']['guid']).bytes_le)
+        calls = [line for line in lines if line['kind'] == 'call']
+        self.assertEqual([(line['module'], line['ending'], line.get('status')) for line in calls],
+                         [(1, 'loop', None), (2, 'returned', '0x0'), (3, 'returned', '0x0'), (4, 'returned', '0x0')])
+        self.assertEqual([line for line in lines if line['kind'] == 'state'],
+                         [{'kind': 'state', 'boot_mode': '0x0', 'ignored_writes': 0}])
+        self.assertIn({'kind': 'code', 'port': '0x80', 'value': '0xdd'}, lines)
+        self.assertEqual(self.texts(lines, 'left-out'), ['Left out: Hangs %s, as it is in an endless loop' % ONE])
+        self.assertEqual(self.texts(lines, 'replaced'),
+                         ['Replaced: MemoryInit %s, by a stand-in that installs memory' % TWO])
+        self.assertEqual(self.texts(lines, 'ended-in'), ['loop in PeiCore, it is in an endless loop'])
+        self.assertEqual(len(self.texts(lines, 'memory-installed')), 1)
+        about = {line['code']: line['module'] for line in lines if line['kind'] == 'message' and 'module' in line}
+        self.assertEqual(about, {'left-out': 2, 'replaced': 3, 'ended-in': 1})
+
+    def test_changed_images_with_utef(self):
+        """A stream for each, with what the core did and the answer. Its code is that of its own answer"""
+        bad = firmware.with_byte(self.image, self.PLACE + 3)
+        swapped = self.image.replace(CONTENT, CONTENT[::-1])
+        flipped = firmware.with_byte(self.image, self.PLACE + len(CONTENT) + 2, 0xFF)
+        damaged = firmware.with_byte(self.image, 0x48)
+        paths = [self.file(name, content) for name, content in (('bad.bin', bad), ('swapped.bin', swapped),
+                                                                ('copy.bin', self.image), ('damaged.bin', damaged))]
+        code, found = self.streams(self.file('original.bin', self.image), *(x for path in paths for x in (
+            '--changed', path)), '--flip', '%X' % (self.PLACE + len(CONTENT) + 2))
+        self.assertEqual(code, 2)
+        self.assertEqual([lines[0]['image'] for lines in found],
+                         [report.described(one) for one in (self.image, bad, swapped, self.image, damaged, flipped)])
+        self.assertEqual([lines[-1]['exit_code'] for lines in found], [0, 2, 0, 0, 3, 3])
+        self.assertEqual([lines[-1]['exit'] for lines in found],
+                         ['done', 'ended-otherwise', 'done', 'done', 'ended-otherwise', 'ended-otherwise'])
+        words = [[line['code'] for line in lines if line.get('code') in ('same', 'different', 'no-answer')]
+                 for lines in found]
+        self.assertEqual(words, [[], ['different'], ['same'], ['same'], ['no-answer'], ['no-answer']])
+        self.assertEqual(self.texts(found[1], 'different'), [paths[0] + ': DIFFERENT'])
+        self.assertEqual(self.texts(found[1], 'reason'), ['boot mode 20h (recovery) instead of 0h (normal)'])
+        self.assertEqual(self.texts(found[1], 'changed-bytes'),
+                         ['1 changed byte at %Xh, read by Verifier' % (self.PLACE + 3)])
+        self.assertEqual([line['boot_mode'] for lines in found for line in lines if line['kind'] == 'state'],
+                         ['0x0', '0x20', '0x0', '0x0'])  # The copy and the one without a core never ran
+        self.assertIn('no PEI core', self.texts(found[4], 'reason')[0])
+        self.assertEqual([len(self.texts(lines, 'left-out') + self.texts(lines, 'replaced')) for lines in found],
+                         [2, 2, 2, 0, 0, 2])
+        self.assertEqual(self.texts(found[5], 'no-answer'),
+                         ['Byte %Xh flipped: NO ANSWER' % (self.PLACE + len(CONTENT) + 2)])
+
+    def test_two_files_with_one_guid_with_utef(self):
+        """Each has its own name, and a message about one of them doesn't name the other"""
+        parts = [(ONE, 'First', firmware.body('return 0;')), (ONE, 'N' * 300, firmware.body('return 1;')),
+                 (TWO, 'MemoryInit', firmware.body(firmware.HANGS))]
+        path = self.file('twins.bin', firmware.image(32, parts))
+        _, (lines,) = self.streams(path, '--memory-at', TWO)
+        found = [line for line in lines if line['kind'] == 'module' and line['item']['guid'] == ONE]
+        self.assertEqual([line['text'] for line in found], ['First', 'N' * 100])
+        self.assertEqual([(line['module'], line['status']) for line in lines if line['kind'] == 'call' and
+                          line['module'] in {one['id'] for one in found}],
+                         [(one['id'], status) for one, status in zip(found, ('0x0', '0x1'))])
+        real = core.Core.run
+        with mock.patch.object(core.Core, 'run', lambda runner: real(runner)._replace(owner=ONE)):
+            _, (lines,) = self.streams(path, '--memory-at', TWO, '--leave-out', ONE)
+        about = [(line['code'], line.get('module')) for line in lines if line['kind'] == 'message']
+        self.assertEqual([number for code, number in about if code == 'left-out'], [one['id'] for one in found])
+        self.assertIn(('ended-in', None), about)
+
+    def test_long_streams(self):
+        """The answer comes before the HOBs, which can be more than a stream holds"""
+        real, hobs = core.Core.run, [(4, bytes(0x1000))] * 100
+        with mock.patch.object(core.Core, 'run', lambda runner: real(runner)._replace(hobs=hobs)), \
+                mock.patch.object(utef_lines, 'MOST_STREAM_BYTES', 0x20000):
+            _, found = self.streams(self.file('original.bin', self.image), '--flip', '%X' % (self.PLACE + 3))
+        for lines, codes in zip(found, (['left-out'], ['different', 'reason', 'changed-bytes', 'left-out'])):
+            self.assertEqual(lines[-2]['code'], 'items-left-out')
+            self.assertEqual([self.texts(lines, code) != [] for code in codes], [True] * len(codes))
+            self.assertEqual(len([line for line in lines if line['kind'] == 'state']), 1)
+
+    def test_a_control_with_utef(self):
+        """The stream has what the changed image did, and not what its damaged copy did"""
+        swapped = self.file('swapped.bin', self.image.replace(CONTENT, CONTENT[::-1]))
+        code, found = self.streams(self.file('original.bin', self.image), '--changed', swapped, '--control')
+        self.assertEqual((code, len(found)), (0, 2))
+        self.assertIn({'kind': 'state', 'boot_mode': '0x0', 'ignored_writes': 0}, found[1])
+        self.assertIn('is noticed', ''.join(self.texts(found[1], 'changed-bytes')))
+
+    def test_problems_with_utef(self):
+        """Each has a stream too, also if nothing could run or the time was over"""
+        original = self.file('original.bin', self.image)
+        code, ((_, problem, end),) = self.streams(self.file('small.bin', bytes(0x1000)))
+        self.assertEqual((code, problem['kind'], end['exit']), (1, 'problem', 'wrong-file'))
+        self.assertIn('no PEI core', problem['text'])
+        code, found = self.streams(original, '--total-seconds', '0.001', '--flip', '%X' % self.PLACE)
+        self.assertEqual((code, [lines[-1]['exit_code'] for lines in found]), (3, [3, 3]))
+        self.assertEqual([len(self.texts(lines, 'no-answer')) for lines in found], [1, 1])
+        self.assertEqual([line['kind'] for lines in found for line in lines[1:-1]], ['message'] * 3)
+
+    def test_a_core_without_a_boot_mode_with_utef(self):
+        """The line about the end needs one, so there is a message instead"""
+        real = core.Core.run
+        with mock.patch.object(core.Core, 'run', lambda runner: real(runner)._replace(boot_mode=None, hobs=[])):
+            _, (lines,) = self.streams(self.file('original.bin', self.image))
+        self.assertEqual([line for line in lines if line['kind'] == 'state'], [])
+        self.assertEqual(len(self.texts(lines, 'boot-mode-unknown')), 1)
 
     def test_each_image_has_its_own_time(self):
         """As for a single module: a limit for all is only there if the user wants one"""

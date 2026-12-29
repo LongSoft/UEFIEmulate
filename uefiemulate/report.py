@@ -231,7 +231,7 @@ def _hex(value):
     return '%#x' % value
 
 
-def _call(what, ending, bits, module=MAIN, **more):
+def call_line(what, ending, bits, module=MAIN, **more):
     line = {'kind': 'call', 'module': module, 'what': what, 'ending': ending.kind, **more}
     if ending.kind == 'returned':
         name = statuses.name_of(ending.value, bits)
@@ -239,7 +239,7 @@ def _call(what, ending, bits, module=MAIN, **more):
     return dict(line, address=_hex(ending.address), reason=ending.reason or ending.kind)
 
 
-def _message(code, text, level='info', **more):
+def message(code, text, level='info', **more):
     return {'kind': 'message', 'level': level, 'code': code, 'text': text, **more}
 
 
@@ -247,9 +247,9 @@ def _notification(cause, ending, bits, module=MAIN):
     """A call. One that has no GUID, as an event was signaled or a timer ended, has no place there, and is a message"""
     guid = _guid_of(cause)
     if guid:
-        return _call('notification', ending, bits, module, guid=guid)
+        return call_line('notification', ending, bits, module, guid=guid)
     is_fine = ending.kind == 'returned' and not statuses.is_error(ending.value, bits)
-    return _message('notification-without-guid', 'Notification for %s: %s' % (cause, text_of(ending, bits)),
+    return message('notification-without-guid', 'Notification for %s: %s' % (cause, text_of(ending, bits)),
                     'info' if is_fine else 'warning', module=module)
 
 
@@ -258,8 +258,8 @@ def _interfaces(change, guids, **more):
 
 
 def _pei_lines(result, module):
-    lines = [module, *_before_lines(result), _call('entry', result.ending, result.bits)]
-    lines += [_call('notification', ending, result.bits, guid=guid) for guid, ending in result.notifications]
+    lines = [module, *_before_lines(result), call_line('entry', result.ending, result.bits)]
+    lines += [call_line('notification', ending, result.bits, guid=guid) for guid, ending in result.notifications]
     lines += _late_lines(result)
     return lines + _interfaces('installed', result.ppis, module=MAIN)
 
@@ -279,7 +279,7 @@ def _before_lines(result):
         line = {'kind': 'module', 'id': number, 'role': 'needed', 'item': driver.reference, 'text': driver.name,
                 'wanted_for': driver.wanted_for}
         lines += [{name: value for name, value in line.items() if value},
-                  _call('entry', driver.ending, result.bits, number)]
+                  call_line('entry', driver.ending, result.bits, number)]
     return lines
 
 
@@ -292,14 +292,14 @@ def _late_lines(result):
 
 def _dxe_lines(result, module):
     lines, numbers = [module, *_before_lines(result)], _numbers(result)
-    lines += [_call('entry', result.ending, result.bits)]
+    lines += [call_line('entry', result.ending, result.bits)]
     lines += [_notification(cause, ending, result.bits) for cause, ending in result.notifications]
     lines += _late_lines(result)
     lines += _interfaces('unmet', result.unmet or [], module=MAIN)
     if result.unmet is None:
-        lines.append(_message('dependencies-unknown', 'Depends on: ' + (result.unmet_because or UNKNOWN), module=MAIN))
+        lines.append(message('dependencies-unknown', 'Depends on: ' + (result.unmet_because or UNKNOWN), module=MAIN))
     elif result.unmet_because:
-        lines.append(_message('never-starts', 'Depends on: ' + result.unmet_because, 'warning', module=MAIN))
+        lines.append(message('never-starts', 'Depends on: ' + result.unmet_because, 'warning', module=MAIN))
     lines += _interfaces('installed', result.installed, module=MAIN)
     for guid, provider in result.found:
         lines += _interfaces('found', [guid], module=MAIN, **_provided_by(numbers.get(provider)))
@@ -309,7 +309,7 @@ def _dxe_lines(result, module):
                              function=function, times=times)
     lines += _interfaces('waited-for', filter(None, map(_guid_of, result.waits_for)), module=MAIN)
     if events.A_TIMER in result.waits_for:
-        lines.append(_message('timer-pending', 'A notification for a timer never came, as no time passes'))
+        lines.append(message('timer-pending', 'A notification for a timer never came, as no time passes'))
     lines += [_variable(*one) for one in result.variables]
     return lines + [{'kind': 'handler', 'module': MAIN, 'how': one.kind, **_handler_number(one),
                      'function': _hex(one.function)} for one in _handlers(result)]
@@ -317,9 +317,9 @@ def _dxe_lines(result, module):
 
 def _variable(guid, name, change, module=MAIN):
     if not name:
-        return _message('variable-without-name', 'Variable: %s one with no name of %s' % (change, guid), module=module)
+        return message('variable-without-name', 'Variable: %s one with no name of %s' % (change, guid), module=module)
     if any('\ud800' <= letter <= '\udfff' for letter in name):  # Half of a pair is no text
-        return _message('variable-without-text', _variable_text(guid, name, change), module=module)
+        return message('variable-without-text', _variable_text(guid, name, change), module=module)
     return {'kind': 'variable', 'module': module, 'guid': guid, 'name': name, 'change': change}
 
 
@@ -341,12 +341,12 @@ def _guid_of(name):
     return next((guid for guid, group in events.NAMES.items() if group == name), None)
 
 
-def _start_line(image):
+def start_line(image):
     return {'kind': 'start', 'format': utef.FORMAT, 'version': utef.VERSION, 'content': 'run',
             'program': 'UEFIEmulate', 'program_version': uefiemulate.__version__, 'image': image}
 
 
-def _code_lines(status_codes, times, ports, left, module_of=lambda _field, _entry: MAIN):
+def code_lines(status_codes, times, ports, left, module_of=lambda _field, _entry: MAIN):
     def shown(field, entry):
         number = module_of(field, entry)
         return {'x-module': number} if number != MAIN else {}
@@ -356,7 +356,7 @@ def _code_lines(status_codes, times, ports, left, module_of=lambda _field, _entr
     lines += [{'kind': 'code', 'port': _hex(port), 'value': _hex(value), **shown('codes', (port, value))}
               for port, value in ports]
     if left:
-        lines.append(_message(utef.LEFT_OUT, 'Port 80h: %d more codes are not listed' % left, 'warning'))
+        lines.append(message(utef.LEFT_OUT, 'Port 80h: %d more codes are not listed' % left, 'warning'))
     return lines
 
 
@@ -376,13 +376,13 @@ def _smi_lines(called, which, given, result):
     """A call of handlers. A line of a kind that the entry has too gets a mark"""
     numbers, bits = _numbers(result), result.bits
     name = {'guid': which} if isinstance(which, str) else {'number': which}
-    lines = [_call('handler', called.ending, bits, numbers.get(called.owner, MAIN), **name)]
+    lines = [call_line('handler', called.ending, bits, numbers.get(called.owner, MAIN), **name)]
     lines += [_access(one, called.span, numbers) for one in called.outside]
     if called.left_out:
-        lines.append(_message(utef.LEFT_OUT, '%d more accesses of the handler are not listed' % called.left_out,
+        lines.append(message(utef.LEFT_OUT, '%d more accesses of the handler are not listed' % called.left_out,
                               'warning'))
     if given and not called.read_buffer:
-        lines.append(_message('buffer-not-read', 'The handler never read the buffer'))
+        lines.append(message('buffer-not-read', 'The handler never read the buffer'))
 
     def module_of(field, entry):
         return numbers.get(called.owners.get((field, entry)), MAIN)
@@ -391,22 +391,22 @@ def _smi_lines(called, which, given, result):
         for guid in getattr(called, field):
             more += _interfaces(change, [guid], module=module_of(field, guid))
     more += [_variable(*one, module_of('variables', one)) for one in called.variables]
-    more += _code_lines(called.statuses, called.status_times, called.codes, called.codes_left, module_of)
+    more += code_lines(called.statuses, called.status_times, called.codes, called.codes_left, module_of)
     more += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in called.made_up.items()]
-    more += [_message(utef.LEFT_OUT, text, 'warning') for text in _left_text(called.lists_left)]
+    more += [message(utef.LEFT_OUT, text, 'warning') for text in _left_text(called.lists_left)]
     return lines + [{**line, 'x-handler': True} for line in more]
 
 
 def as_stream(result, exit_code, module, image, problems, call=None, not_called=''):
     """`module` is what its line says next to its number, `image` is described(), or None without one. `call` is None or
     (an Smi, the GUID or the number that it was for, whether there was a buffer), and `not_called` says why not"""
-    start = _start_line(image)
+    start = start_line(image)
     is_pei, numbers = isinstance(result, pei.Result), _numbers(result)
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
-    lines += [_message(utef.LEFT_OUT, text, 'warning') for text in _left_text(result.left_out)]
-    lines += _code_lines(result.statuses, result.status_times, result.ports, result.codes_left)
+    lines += [message(utef.LEFT_OUT, text, 'warning') for text in _left_text(result.left_out)]
+    lines += code_lines(result.statuses, result.status_times, result.ports, result.codes_left)
     if is_pei:
         lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex()} for kind, content in result.hobs]
         lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex(), 'module': numbers[guid]}
@@ -417,16 +417,16 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
               for name, times in result.made_up_before.items()]
     lines += _smi_lines(*call, result) if call else []
     if not_called:
-        lines.append(_message('not-called', 'Not called: ' + not_called, 'warning', module=MAIN))
+        lines.append(message('not-called', 'Not called: ' + not_called, 'warning', module=MAIN))
     lines += [{'kind': 'state', 'boot_mode': _hex(result.boot_mode if is_pei else LATER_BOOT_MODE),
                'ignored_writes': result.ignored_writes, **({'buffer': call[0].buffer.hex()} if call else {}),
                **({} if result.reads is None else {'x-read': [
                    {'at': at, 'size': size, **({'guid': who} if who else {})} for at, size, who in result.reads]})}]
-    lines += [_message('image-problem', text, 'warning') for text in problems]
+    lines += [message('image-problem', text, 'warning') for text in problems]
     return utef.write(start, lines, {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})
 
 
 def problem_stream(text, word):
     """What a program gets if nothing ran, with the word for the reason"""
-    return utef.write(_start_line(None), [{'kind': 'problem', 'text': text}],
+    return utef.write(start_line(None), [{'kind': 'problem', 'text': text}],
                       {'kind': 'end', 'exit': word, 'exit_code': WRONG})

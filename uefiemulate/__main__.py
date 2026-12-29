@@ -14,8 +14,8 @@ import threading
 import time
 import uuid
 
-from uefiemulate import (compare, core, dxe, events, guids, loader, pei, phase, report, smm, tree, utef_lines,
-                         volumes)
+from uefiemulate import (compare, core, core_stream, dxe, events, guids, loader, pei, phase, report, smm, tree,
+                         utef_lines, volumes)
 from uefiemulate.machine import AllOver
 from uefiemulate.report import WRONG
 
@@ -201,7 +201,8 @@ def add_core_options(one):
                      % CORE_SECONDS)
     add_total(one, 'all runs together')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
-    one.add_argument('--utef', action='store_true', help=argparse.SUPPRESS)  # It is refused, with a reason
+    one.add_argument('--utef', action='store_true', help='print a stream in the format UTEF for each image, for '
+                     'programs')
 
 
 def add_flip(one):
@@ -430,8 +431,6 @@ def runner_of(a, found, log):
 
 def compare_images(a):
     """Runs the PEI core of the original and of each changed image, and prints what is different"""
-    if a.utef:
-        raise Unusable('pei-core has no output in UTEF yet')
     if a.memory_at in a.leave_out:
         raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
     if a.control and not (a.changed or a.flip):
@@ -447,35 +446,41 @@ def compare_images(a):
     def run_core(image, setup, places=()):
         runner = core.Core(image, options, log, setup, places)
         try:
-            return runner.run()
+            return runner.run(), runner.flash
         finally:
             runner.close()
+    tell = ForPrograms if a.utef else ForPeople
     try:
         options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
                                 seconds=a.seconds, until=end_of(a))
         known = core.Core(original, options, log).modules()
         with ended_by_interrupt():
             setup = core.find_setup(original, options, log, a.leave_out, a.memory_at)
-            first = run_core(original, setup)
+            ran = run_core(original, setup)
+            first = ran[0]
             known |= {guid for guid, _ in first.started}  # Also those in packed volumes
             for guid in (*a.leave_out, *([a.memory_at] if a.memory_at else [])):
                 if guid not in known:
                     raise Unusable("%s isn't a module that the core finds in the image" % guid)
-            print('\n'.join(core_lines(first, setup)), flush=True)
+            tell.original(original, ran, setup)
             again, words = None, []
 
             def ask(content, where):
                 nonlocal again, setup
+                ran.append(None)
                 try:
-                    again = again or run_core(original, setup)
-                    changed_run = run_core(content, setup, where)
+                    again = again or run_core(original, setup)[0]
+                    found = run_core(content, setup, where)
                 except (core.NoCore, volumes.DamagedImage) as error:
                     return compare.Answer(compare.NO_ANSWER, [str(error)], [])
                 except AllOver:
                     return TOO_LATE
-                setup = core.learned(setup, changed_run)._replace(seconds=setup.seconds)
-                return compare.answer(first, again, changed_run, where)
+                if len(ran) == 1:  # All others are about copies for the control, and each has a whole image
+                    ran[0] = found
+                setup = core.learned(setup, found[0])._replace(seconds=setup.seconds)
+                return compare.answer(first, again, found[0], where)
             for path, content in others:
+                ran = []  # A (Run, Flash) for each question, or None. The first one is about the image itself
                 options = options if a.total_seconds else dataclasses.replace(options, until=end_of(a))
                 where = compare.places(original, content)
                 if not where:
@@ -483,11 +488,11 @@ def compare_images(a):
                 else:
                     answer = controlled(a, original, content, where, ask)
                 words.append(answer.word)
-                show_answer(path, answer)
+                tell.changed(path, content, ran[0] if ran else None, answer, setup)
     except AllOver:
-        print('Original: nothing is known, as %s' % TOO_LATE.reasons[0])
-        for path, _ in others:
-            show_answer(path, TOO_LATE)
+        tell.original(original, None, None)
+        for path, content in others:
+            tell.changed(path, content, None, TOO_LATE, None)
         return NO_ANSWER
     except (core.NoCore, volumes.DamagedImage) as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
@@ -539,19 +544,59 @@ def show_answer(path, answer):
 
 def core_lines(run, setup):
     """What the core of the original did, and what was not its own work"""
-    def named(guid):
-        name = run.names.get(guid)
-        return '%s %s' % (guids.title(name), guid) if name else guids.named(guid)
     lines = ['Original: %d modules started, %s, %s, ended: %s' % (
         len({guid for guid, _ in run.started}), 'memory installed' if run.has_memory else 'no memory',
         compare.boot_mode_text(run.boot_mode), compare.ending_text(run))]
-    if setup.training:
-        lines.append('Replaced: %s, by a stand-in that installs memory' % named(setup.training))
-    reasons = dict(setup.reasons)
-    lines += ['Left out: %s, as %s' % (named(guid), reasons.get(guid, 'the user wants it')) for guid in setup.left_out]
+    lines += [text for _, text, _ in changes_of(run, setup)]
     if run.made_up:
         lines.append('Made up: %d registers and other things, which --log names' % len(run.made_up))
     return lines
+
+
+def changes_of(run, setup):
+    """The (code, text, GUID) for each module that did not run as it is"""
+    def named(guid):
+        name = run.names.get(guid)
+        return '%s %s' % (guids.title(name), guid) if name else guids.named(guid)
+    if setup.training:
+        text = 'Replaced: %s, by a stand-in that installs memory' % named(setup.training)
+        yield 'replaced', text, setup.training
+    reasons = dict(setup.reasons)
+    for guid in setup.left_out:
+        yield 'left-out', 'Left out: %s, as %s' % (named(guid), reasons.get(guid, 'the user wants it')), guid
+
+
+NOTHING_KNOWN = 'Original: nothing is known, as %s' % TOO_LATE.reasons[0]
+
+
+class ForPeople:
+    """Prints what pei-core has to say as text. `ran` is a (Run, Flash), or None if the time was over before"""
+    @staticmethod
+    def original(_image, ran, setup):
+        print('\n'.join(core_lines(ran[0], setup)) if ran else NOTHING_KNOWN, flush=True)
+
+    @staticmethod
+    def changed(path, _image, _ran, answer, _setup):
+        show_answer(path, answer)
+
+
+class ForPrograms:
+    """The same, but a stream for each image. Its exit code is the one that it would have alone"""
+    @staticmethod
+    def original(image, ran, setup):
+        said = changes_of(ran[0], setup) if ran else [(core_stream.CODES[compare.NO_ANSWER], NOTHING_KNOWN, '')]
+        code = report.RETURNED if ran and ran[0].has_memory else NO_ANSWER
+        put(core_stream.stream(image, code, ran, said))
+
+    @staticmethod
+    def changed(path, image, ran, answer, setup):
+        said = [*core_stream.about_answer(path, answer), *(changes_of(ran[0], setup) if ran else [])]
+        put(core_stream.stream(image, code_of([answer.word]), ran, said))
+
+
+def put(stream):
+    sys.stdout.buffer.write(stream)
+    sys.stdout.buffer.flush()
 
 
 def run(arguments):

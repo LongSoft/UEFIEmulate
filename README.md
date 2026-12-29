@@ -258,12 +258,24 @@ take some minutes.
 | `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |
 | `--seconds N` | how long each run may take, 300 if not given. The runs that look for modules to leave out get 40 at most |
 | `--total-seconds N` | how long all runs may take together. The images that are left then have no answer. If not given, the original and each changed image have an hour of their own, or ten times `--seconds` if that is more |
+| `--utef` | prints streams in [UTEF](https://github.com/LongSoft/UTEF) for programs, one for the original and one for each changed image, see below |
 
 Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
 
 The core has to be in a volume that isn't packed. The registers with values that fit a board are those of DXE drivers,
-see below. Without `--changed` the exit code is 0 if the core got its memory, and 3 if not. There is no output in UTEF
-yet.
+see below. Without `--changed` the exit code is 0 if the core got its memory, and 3 if not.
+
+With `--utef` there is a stream for the original first, and then one for each changed image, as soon as its answer is
+known. They come in the order of the text: those of `--changed`, then those of `--flip`. Each names its image by the
+hash, and has the modules that started, what they returned, the codes, the HOBs and the boot mode, but nothing of the
+runs for `--control`. A copy that is the same as the original doesn't run, so its stream has none of these. The answer
+is a message with the code `same`, `different` or `no-answer`, and messages with the codes `reason` and `changed-bytes`
+are behind it. Each module that was left out or replaced has a message with the code `left-out` or `replaced`. Its call
+returned success only because the emulator said so.
+
+The exit code in a stream is the one that the program would have for this image alone, so the program itself can end
+with another one. `x-starts` of a module says if it started in the `flash`, in `memory` or in both. A module that only
+packed data has is at no place that is known, and its GUID is in `x-guid`.
 
 ## What the result means
 
