@@ -359,13 +359,13 @@ def named(a):
     if not is_guid:  # The tree is read even when the drivers are left out, as it says what the module needs
         module, files = read(a.module), tree_of(image, a, other)
         show(files.problems, a.log)
-        return Found(module, image or image_of(files, a), {}, files.problems, files)
+        return Found(module, image or image_of(files), {}, files.problems, files)
     guid = str(uuid.UUID(a.module)).upper()
     found = None if a.tree or needs_drivers(a) or other else unpacked_module(image, guid)
     if found:
         return Found(found[0], image, found[1], [], guid=guid)
     whole = tree_of(image, a, other or a.module)
-    image = image or image_of(whole, a)
+    image = image or image_of(whole)
     files = [file for file in whole.files if file.guid == guid]
     code = next((file for file in files if file.module is not None), None)
     show(whole.problems, a.log)
@@ -375,9 +375,10 @@ def named(a):
     return Found(code.module, image, line, whole.problems, whole, guid)
 
 
-def image_of(files, a):
-    """The image that a tree is about, which begins its data file"""
-    return read(a.tree_data)[:files.image['size']]
+def image_of(files):
+    """The image that a tree is about, which begins its data. The file is not read again, as only the hash of these
+    bytes was checked"""
+    return bytes(files.data[:files.image['size']])
 
 
 def show(problems, is_all):

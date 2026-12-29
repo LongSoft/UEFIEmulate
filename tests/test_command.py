@@ -22,7 +22,7 @@ import test_smm
 import trees
 import uefiemulate
 from uefiemulate import __main__ as command
-from uefiemulate import compare, machine, needed, pei, utef, utef_lines
+from uefiemulate import compare, machine, needed, pei, tree, utef, utef_lines
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
@@ -277,6 +277,25 @@ class Command(unittest.TestCase):
             code, _, errors = self.run_it(ONE, *arguments)
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
+
+    def test_data_that_changes_during_the_run(self):
+        """The image is made of the bytes whose hash was checked, and the file isn't read again"""
+        content, data = trees.tree(self.packed_image())
+        stream, path = self.file('image.utef', content), self.file('image.utef.data', data)
+        read, seen, start = tree.read, [], pei.Pei.__init__
+
+        def then_change(*arguments):
+            found = read(*arguments)
+            self.file('image.utef.data', bytes(len(data)))
+            return found
+
+        def init(runner, image, *arguments):
+            seen.append(image)
+            start(runner, image, *arguments)
+        with unittest.mock.patch.object(tree, 'read', then_change), \
+                unittest.mock.patch.object(pei.Pei, '__init__', init):
+            self.assertEqual(self.run_it(ONE, '--tree', stream, '--tree-data', path)[0], 0)
+        self.assertEqual(seen, [self.packed_image()])
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), 'this system has no pipes with a name in a folder')
     def test_tree_from_a_pipe(self):
