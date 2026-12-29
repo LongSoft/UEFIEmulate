@@ -3,7 +3,7 @@
 import hashlib
 
 import uefiemulate
-from uefiemulate import dxe, events, pei, smm, statuses, utef
+from uefiemulate import dxe, events, guids, pei, smm, statuses, utef
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 WORDS = {RETURNED: 'done', ENDED_OTHERWISE: 'ended-otherwise'}  # The same in UTEF
@@ -69,7 +69,8 @@ def smi_lines(called, which, bits, given):
     lines += entries('Handler: Not found: protocol %s', 'missing')
     lines += ['Handler: ' + _variable_text(*one) + _by(called.owners.get(('variables', one)))
               for one in called.variables]
-    return lines + ['Handler: ' + line for line in _left_text(called.lists_left)]
+    lines += ['Handler: ' + line for line in _left_text(called.lists_left)]
+    return [guids.named(line) for line in lines]
 
 
 def _by(owner):
@@ -102,7 +103,7 @@ def as_text(result):
     lines += _left_text(result.left_out)
     if result.ignored_writes:
         lines += ['Ignored: %d writes to flash' % result.ignored_writes]
-    return '\n'.join(lines)
+    return '\n'.join(guids.named(line) for line in lines)
 
 
 def _shown(text):

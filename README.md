@@ -161,6 +161,10 @@ timers at ports 408h, 508h, 808h and 1808h, at port 42h and at FED00000h go on, 
 always ready, and the MSRs C0010064h to C001006Bh give the clock of the processor. A value from the command line goes
 before all of these.
 
+A known GUID has its name in brackets behind it, such as `Not found: PPI 7408D748-FC8C-4EE6-9288-C4BEC092A410
+(EfiPeiMasterBootModePpiGuid)`. The names come from `uefiemulate/guids.csv`, a copy of UEFITool's `common/guids.csv`. A
+driver has the name that the image gives it. With `--utef` there is only the GUID, as in the calls from Python.
+
 With `--log`, the first use of a register names the instruction, but for a register in memory only the start of the code
 around it: "first used in the code from".
 

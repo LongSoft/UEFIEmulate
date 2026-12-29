@@ -342,6 +342,23 @@ class Command(unittest.TestCase):
                      'Not found: PPI ' + TWO):
             self.assertIn(text, out)
 
+    def test_names_of_guids(self):
+        """People see the names of known GUIDs behind them, and programs get the GUIDs alone"""
+        pcd, recovery = '06E81C58-4AD7-44BC-8390-F10265F72480', '17EE496A-D8E4-4B9A-94D1-CE8272300850'
+        body = 'static const Guid PCD = ' \
+               '{ 0x06E81C58, 0x4AD7, 0x44BC, { 0x83, 0x90, 0xF1, 0x02, 0x65, 0xF7, 0x24, 0x80 } };' \
+               'static const Guid RECOVERY = ' \
+               '{ 0x17EE496A, 0xD8E4, 0x4B9A, { 0x94, 0xD1, 0xCE, 0x82, 0x72, 0x30, 0x08, 0x50 } };' \
+               'void* ppi; (*pei)->locate(pei, &PCD, 0, 0, &ppi); (*pei)->locate(pei, &RECOVERY, 0, 0, &ppi); return 0;'
+        path = self.file('module.efi', self.module(body))
+        code, out, _ = self.run_it(path, '--stand-in', pcd)
+        self.assertEqual(code, 0)
+        self.assertIn('Made up: PPI %s (PcdPpiGuid)\n' % pcd, out + '\n')
+        self.assertIn('Not found: PPI %s (EfiPeiBootInRecoveryModePpiGuid)\n' % recovery, out + '\n')
+        code, lines = self.stream(path, '--stand-in', pcd)
+        self.assertEqual(code, 0)
+        self.assertNotIn('PcdPpiGuid', json.dumps(lines))
+
     def test_values(self):
         path = self.file('module.efi', self.module(REGISTER + 'return low + *(volatile u32*)(size)0xFED20010;'))
         for number, value, address in (('1A0', '23', 'FED20010'), ('0x1A0', '0x23', '0xFED20010'),

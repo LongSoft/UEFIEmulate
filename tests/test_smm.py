@@ -945,7 +945,8 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                     for line in ('Handler: Port 80h: 55h', 'Handler: Installed: protocol ' + THREE,
                                  'Handler: Not found: protocol ' + FOUR, 'Handler: Variable: missing A of ' + ONE,
                                  'Handler: Variable: written B of ' + ONE,
-                                 'Made up by the handler: protocol ' + smi.stand_ins[0]):
+                                 'Made up by the handler: protocol ' + smi.stand_ins[0]
+                                 + ' (EfiMetronomeArchProtocolGuid)'):
                         self.assertIn(line + by, lines)
 
     def test_stream_names_the_driver_of_each_entry(self):
