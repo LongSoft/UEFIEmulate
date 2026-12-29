@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -248,6 +249,18 @@ class Command(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, variables, clear=True):
             code, _, errors = self.run_it(ONE, '--image', path, '--uefiextract', 'UEFIExtract')
         self.assertEqual((code, errors), (0, ''))
+
+    def test_image_with_many_damaged_volumes(self):
+        """The user learns why it isn't used, whoever looks at it first"""
+        image = struct.pack('<Q', 0xFFE) + b'_FVH\0\0\0\0'
+        path, module = self.file('image.bin', image * 0x2000), self.file('module.efi', self.module('return 0;'))
+        for arguments, kind in (([ONE, '--image', path], 'pei'), ([module, '--image', path], 'pei'),
+                                ([path], 'pei-core')):
+            code, out, errors = self.run_it(*arguments, kind=kind)
+            self.assertEqual((code, out), (1, ''))
+            self.assertIn('%s: the image has more than 1000 damaged volume headers' % path, errors)
+        for arguments in ([ONE], [module]):
+            self.assertEqual(self.stream(*arguments, '--image', path)[1][-1]['exit'], 'wrong-file')
 
     def test_image_of_an_odd_size(self):
         """What of the image is at no address is told, also without --log"""

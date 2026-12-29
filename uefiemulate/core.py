@@ -24,6 +24,7 @@ CONFIGURATION, CONFIGURATION_END = 0x80000000, 0xA0000000  # Where chipsets show
 CACHE_SIZE = 0x40000  # What the older handoff says of the temporary memory
 GET_BOOT_MODE, GET_HOBS, INSTALL_MEMORY = 4, 6, 11  # The numbers of services
 ASK_STACK, ASK_SECONDS = 0x10000, 5  # What such a service gets if it is called behind the end
+MOST_HOBS = 100000  # In a list, or nobody looks at it
 NEW, OLD = 'new', 'old'  # The forms of the handoff: of the PI specification, and of the Framework before it
 VOLUME_PPI, PPI = '49EDB1C1-BF21-4761-BB12-EB0031AABB39', 0x10
 MOST_VOLUMES = 40  # That a core is told of
@@ -456,9 +457,9 @@ class Core(hardware.Hardware, phase.Phase):
             machine.seconds = seconds  # with_patience() asks how long the run had
 
     def _hobs_at(self, address):
-        """[(type, content)] of the list that starts here, without its first one, or None if it doesn't end"""
+        """[(type, content)] of the list that starts here, without its first one, or None if it doesn't end soon"""
         found, at = [], address
-        while True:
+        while len(found) <= MOST_HOBS:
             kind, size, _ = hobs.HOB_HEADER.unpack(self._memory(at, hobs.HOB_HEADER.size))
             if size < hobs.HOB_HEADER.size:
                 return None
@@ -466,6 +467,7 @@ class Core(hardware.Hardware, phase.Phase):
                 return found[1:]
             found.append((kind, self._memory(at + hobs.HOB_HEADER.size, size - hobs.HOB_HEADER.size)))
             at += size
+        return None
 
 
 def _around(address, places):

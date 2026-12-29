@@ -447,7 +447,7 @@ def compare_images(a):
                 try:
                     again = again or run_core(original, setup)
                     changed_run = run_core(content, setup, where)
-                except core.NoCore as error:
+                except (core.NoCore, volumes.DamagedImage) as error:
                     return compare.Answer(compare.NO_ANSWER, [str(error)], [])
                 except AllOver:
                     return TOO_LATE
@@ -466,7 +466,7 @@ def compare_images(a):
         for path, _ in others:
             show_answer(path, TOO_LATE)
         return NO_ANSWER
-    except core.NoCore as error:
+    except (core.NoCore, volumes.DamagedImage) as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
         raise Unusable(error) from None
@@ -552,8 +552,12 @@ def run(arguments):
         found = named(a)
     except tree.NoTree as error:
         raise Unusable(error, report.WRONG_FILE) from None
+    except volumes.DamagedImage as error:
+        raise Unusable('%s: %s' % (a.image, error), report.WRONG_FILE) from None
     try:
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
+    except volumes.DamagedImage as error:
+        raise Unusable('%s: %s' % (a.image or a.tree, error), report.WRONG_FILE) from None
     except ValueError as error:
         raise Unusable(error) from None
     a.until = runner.options.until

@@ -13,6 +13,8 @@ FILE_SYSTEM, VOLUME_SIZE, VOLUME_ATTRIBUTES, HEADER_SIZE, EXTENDED_HEADER = 0x10
 REVISION, BLOCK_MAP = 0x37, 0x38
 ERASED_TO_ONES = 0x800  # An attribute of volumes
 NAME_SIZE = 16  # In front of the size of an extended header
+MOST_DAMAGED = 1000  # Headers with a wrong sum in one image, as the sum of each takes time
+MOST_WRONG = 10000  # Places with the signature of a volume and without one
 
 FILE_HEADER, LARGE_FILE_HEADER, FILE_ALIGNMENT = 24, 32, 8
 HEADER_SUM, DATA_SUM, FILE_TYPE, FILE_ATTRIBUTES, FILE_SIZE, FILE_STATE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x17
@@ -29,6 +31,10 @@ CODE_SECTIONS = 0x12, 0x10  # TE and PE32
 LARGE_SECTION = 0xFFFFFF  # The size that says that the real one is behind the header
 
 
+class DamagedImage(ValueError):
+    """Nobody can look at all of the image in a sensible time, and why"""
+
+
 def _number(image, offset, size):
     return int.from_bytes(image[offset:offset + size], 'little')
 
@@ -37,13 +43,19 @@ def _aligned(offset, alignment):
     return -(-offset // alignment) * alignment
 
 
-def volume_size(image, start):
-    """0 if no volume starts here"""
+def _stated_sizes(image, start):
+    """The sizes of the volume and of its header, if one could start here, or (0, 0)"""
     if start < 0 or start + MIN_VOLUME_HEADER > len(image):
-        return 0
+        return 0, 0
     size, header_size = _number(image, start + VOLUME_SIZE, 8), _number(image, start + HEADER_SIZE, 2)
     if not MIN_VOLUME_HEADER <= header_size <= MAX_VOLUME_HEADER or not header_size <= size <= len(image) - start:
-        return 0
+        return 0, 0
+    return size, header_size
+
+
+def volume_size(image, start):
+    """0 if no volume starts here"""
+    size, header_size = _stated_sizes(image, start)
     return 0 if sum(struct.unpack_from('<%dH' % (header_size // 2), image, start)) & 0xFFFF else size
 
 
@@ -62,14 +74,21 @@ def blocks(volume):
 
 
 def volumes(image):
-    """The places of all volumes that don't lie in another one"""
-    found = []
+    """The places of all volumes that don't lie in another one. Raises DamagedImage"""
+    found, damaged, wrong = [], 0, 0
     at = image.find(SIGNATURE)
     while at >= 0:
         start = at - SIGNATURE_OFFSET
         size = volume_size(image, start)
         if size:
             found.append(start)
+        else:
+            wrong += 1
+            damaged += _stated_sizes(image, start)[0] > 0
+            if damaged > MOST_DAMAGED:
+                raise DamagedImage('the image has more than %d damaged volume headers' % MOST_DAMAGED)
+            if wrong > MOST_WRONG:
+                raise DamagedImage('more than %d places in the image look like a volume and are none' % MOST_WRONG)
         at = image.find(SIGNATURE, start + size if size else at + 1)
     return found
 

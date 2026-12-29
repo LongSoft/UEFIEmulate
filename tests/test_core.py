@@ -158,6 +158,16 @@ class Starts(Core):
                 guid = uuid.UUID(ONE).bytes_le
                 self.assertEqual(run.hobs, [(4, guid + bytes([value] * 8)) for value in values])
 
+    def test_a_list_of_hobs_that_is_too_long(self):
+        """No real one is so long, and it could take more time than the run itself"""
+        fill = 'u8* hob; (*pei)->create_hob(pei, 0xFFFE, 8, (void**)&hob); for (u32 i = 1; i < %d; i++)' \
+               '{ ((volatile u32*)hob)[2 * i] = 0x8FFFE; ((volatile u32*)hob)[2 * i + 1] = 0; }' \
+               '((volatile u32*)hob)[2 * %d] = 0x8FFFF; return 0;'
+        for count in (0x100, core.MOST_HOBS + 0x100):
+            for _, run in self.runs([self.module(TWO, 'MemoryInit'), self.module(ONE, 'Fills', fill % (count, count))],
+                                    MEMORY_SETUP):
+                self.assertEqual((run.boot_mode, len(run.hobs)), (0, count) if count == 0x100 else (None, 0))
+
     def test_an_older_list_of_hobs(self):
         """What counts is the list that the core gives to modules, wherever other ones are"""
         keep = 'const u8* list; (*pei)->get_hobs(pei, (void**)&list);' \

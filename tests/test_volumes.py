@@ -32,10 +32,29 @@ class Volumes(unittest.TestCase):
 
     def test_image_full_of_headers(self):
         """The sum of a header takes long to make, so what is far too large for one is none"""
-        image = b'\xfe\xff\x10\0\0\0\0\0_FVH\0\0\0\0' * 0x20000  # The size of one is the header size of another
+        image = b'\xfe\xff\x10\0\0\0\0\0_FVH\0\0\0\0' * 0x2000  # The size of one is the header size of another
         started = time.monotonic()
         self.assertEqual(volumes.volumes(image), [])
         self.assertLess(time.monotonic() - started, 1)
+
+    def test_many_damaged_headers(self):
+        """An image with more of them than any real one has is refused, and doesn't take minutes"""
+        size = 0x100000
+        image = struct.pack('<Q', 0xFFE) + b'_FVH\0\0\0\0'  # Each one says that it has the next 4 KB
+        started = time.monotonic()
+        with self.assertRaisesRegex(volumes.DamagedImage, 'damaged volume headers'):
+            volumes.volumes(image * (size // len(image)))
+        self.assertLess(time.monotonic() - started, 0.5)
+        few = image * (volumes.MOST_DAMAGED // 2)
+        good = images.volume([], 0x1000)
+        self.assertEqual(volumes.volumes(few + bytes(0x1000) + good), [len(few) + 0x1000])
+
+    def test_many_signatures(self):
+        """The sizes around them make no sense, but it takes time to see that too"""
+        good = images.volume([], 0x1000)
+        self.assertEqual(volumes.volumes(b'_FVH' * 10000 + bytes(0x100) + good), [40000 + 0x100])
+        with self.assertRaisesRegex(volumes.DamagedImage, 'more than 10000 places'):
+            volumes.volumes(b'_FVH' * 10001 + bytes(0x100) + good)
 
     def test_header_with_many_blocks(self):
         good = images.volume([], 0x10000)
