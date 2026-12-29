@@ -35,10 +35,13 @@ Python for x64, as there is no package of `unicorn` for ARM.
 .venv/bin/python -m uefiemulate smm 33330000-0000-4000-8000-000000000000 --image bios.bin
 ```
 
-The module is a PE32 or TE file, or the GUID of a file in the image. The image is where the module
-sees the flash, with its end at 4 GB. If a volume ends with a volume top file, the last such volume is the end, and
-what follows it is left out. Of an image over 64 MB only the last 64 MB are at an address, and of one below 4 KB
-nothing is. The output says so.
+The module is a PE32 or TE file, or the GUID of a file in the image. If several files have this GUID, the first one
+runs. A line on stderr says where that is, if the code of another one isn't the same. Files in packed data are only
+compared if the image has to be unpacked anyway.
+
+The image is where the module sees the flash, with its end at 4 GB. If a volume ends with a volume top file, the last
+such volume is the end, and what follows it is left out. Of an image over 64 MB only the last 64 MB are at an address,
+and of one below 4 KB nothing is. The output says so.
 
 A module in packed data needs UEFIExtract of [UEFITool](https://github.com/LongSoft/UEFITool) 0.42 or later, which
 finds all files of an image. The emulator runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or

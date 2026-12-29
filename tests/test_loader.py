@@ -80,6 +80,21 @@ class Loader(unittest.TestCase):
             with self.assertRaises(loader.DamagedModule):
                 loader.load(data, 0x600000)
 
+    def test_same_module_for_two_addresses(self):
+        """The headers have another address, with or without relocations. Another entry makes another module"""
+        for has_relocations in (True, False):
+            for bits in (32, 64):
+                files = [modules.build('size entry(void) { return 7; }', bits, base, has_relocations)
+                         for base in (0x500000, 0x600000)]
+                for first, second in (files, map(modules.terse, files)):
+                    with self.subTest(bits=bits, has_relocations=has_relocations):
+                        self.assertNotEqual(first, second)
+                        self.assertEqual(loader.without_address(first), loader.without_address(second))
+        header = struct.unpack_from('<I', files[0], 0x3C)[0]
+        other = bytearray(files[0])
+        other[header + 40] += 1
+        self.assertNotEqual(loader.without_address(files[0]), loader.without_address(bytes(other)))
+
     def test_flat(self):
         """Whether the file lies in memory as it is, and where its first byte is"""
         for bits, file in self.files.items():

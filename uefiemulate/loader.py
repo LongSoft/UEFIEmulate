@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Loads PE32, PE32+ and TE files as they lie in memory, at an address of the caller's choice"""
 import collections
+import contextlib
 import struct
 
 PE32, PE32_PLUS = 0x10B, 0x20B
@@ -14,6 +15,7 @@ RELOCATIONS_REMOVED = 1  # A mark in the file header
 ABSOLUTE, HIGH, LOW, HIGH_LOW, DIR64 = 0, 1, 2, 3, 10  # Kinds of relocations. The first one is for alignment
 MOST_COPIED = 4  # Times its size in memory that all sections of a module together have, or they are over each other
 MAX_SIZE = 0x8000000  # No module comes near to it, and a damaged header can ask for all memory
+SAME_PLACE = 0x10000000  # Where two modules are compared
 MAX_FILE_SIZE = 0xFFFF00  # What a file in a volume can hold, behind its headers
 
 # content is what lies in memory from the address base on. file is the address of the file's first byte, which is behind
@@ -152,6 +154,16 @@ def entry_and_size(data):
         return None
     end = headers.size or max([address + size for _, size, address, *_ in sections], default=0)
     return headers.entry - headers.moved, end - headers.moved
+
+
+def without_address(data):
+    """What is the same for two files that have the same module, each made for another address: where it starts, and
+    what lies behind the headers. A module that can only be at its own address is taken as it is"""
+    for address in (SAME_PLACE, None):
+        with contextlib.suppress(DamagedModule):
+            module = load(data, address)
+            return module.entry - module.base, module.content[_Headers(data).headers_size:]
+    return data
 
 
 def load(data, address=None):

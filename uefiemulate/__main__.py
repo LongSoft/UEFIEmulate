@@ -13,7 +13,8 @@ import threading
 import time
 import uuid
 
-from uefiemulate import compare, core, dxe, events, guids, pei, phase, report, smm, tree, utef_lines, volumes
+from uefiemulate import (compare, core, dxe, events, guids, loader, pei, phase, report, smm, tree, utef_lines,
+                         volumes)
 from uefiemulate.machine import AllOver
 from uefiemulate.report import WRONG
 
@@ -24,6 +25,7 @@ VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace(
 KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
 MOST_SECONDS = 24 * 60 * 60
+MOST_COMPARED = 10  # Files with other code under the same GUID. Each can take 128 MB of memory
 TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
                           [])
 NOTHING_CHANGED = '--control needs a changed image, with --changed or --flip'
@@ -33,7 +35,7 @@ INTERRUPTED = 130  # The exit code after Ctrl-C, as a shell has it
 
 # What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
 # about data of the image that nobody could read. files is the Tree, or None if nobody needs it
-Found = collections.namedtuple('Found', 'module image line problems files guid', defaults=(None, ''))
+Found = collections.namedtuple('Found', 'module image line problems files guid doubt', defaults=(None, '', ''))
 
 DESCRIPTION = '''Runs one %s on an emulated processor, and prints how it ended and what it did.
 Exit code: 0 if it and all its notifications returned without an error, 2 if not, and 1 for wrong arguments and files
@@ -277,17 +279,26 @@ def read(path, most=-1):
         raise Unusable('%s: %s' % (path, error.strerror), report.WRONG_FILE) from None
 
 
-def unpacked_module(image, guid):
-    """(code, line) of the first file with this GUID that has some, without a look into packed data, or None"""
+def unpacked_modules(image, guid):
+    """(code, item) of each file with this GUID that has some, without a look into packed data"""
     for volume in volumes.volumes(image):
         system = volumes.file_system(image, volume)
         for at, name, _ in volumes.files(image, volume):
             content = volumes.code(image, at, system) if name == guid else None
             if content:
                 start, size = volumes.content(image, at, system)
-                place = [{'at': at, 'size': start + size - at}]
-                return content, {'item': {'place': place, 'type': 'file', 'guid': guid}}
-    return None
+                yield content, {'place': [{'at': at, 'size': start + size - at}], 'type': 'file', 'guid': guid}
+
+
+def doubt_about(guid, item, code, others):
+    """A sentence if one of the other codes isn't the same, as the GUID doesn't say which module the user means then"""
+    others = {other for other in others if other != code}
+    known = loader.without_address(code) if 0 < len(others) <= MOST_COMPARED else None
+    if len(others) <= MOST_COMPARED and all(loader.without_address(other) == known for other in others):
+        return ''
+    what = 'not with the same code' if len(others) <= MOST_COMPARED else 'with too many different ones to compare'
+    place = ', in what is packed at '.join('%Xh' % one['at'] for one in reversed(item['place']))
+    return '%s is in more than one file, and %s. The one at %s runs' % (guid, what, place)
 
 
 def tree_of(image, a, wanted):
@@ -344,7 +355,7 @@ def flipped(original, path, places):
 
 def packed(image, a):
     """The first PEI module that has to run before this one and that isn't in the image without unpacking, or None"""
-    return next((one for one in a.first if not unpacked_module(image, one)), None) if a.kind == 'pei' else None
+    return next((one for one in a.first if not any(unpacked_modules(image, one))), None) if a.kind == 'pei' else None
 
 
 def named(a):
@@ -361,18 +372,22 @@ def named(a):
         show(files.problems, a.log)
         return Found(module, image or image_of(files), {}, files.problems, files)
     guid = str(uuid.UUID(a.module)).upper()
-    found = None if a.tree or needs_drivers(a) or other else unpacked_module(image, guid)
+    found = [] if a.tree or needs_drivers(a) or other else list(unpacked_modules(image, guid))
     if found:
-        return Found(found[0], image, found[1], [], guid=guid)
+        code, item = found[0]
+        doubt = doubt_about(guid, item, code, [one for one, _ in found[1:]])
+        return Found(code, image, {'item': item}, [], guid=guid, doubt=doubt)
     whole = tree_of(image, a, other or a.module)
     image = image or image_of(whole)
     files = [file for file in whole.files if file.guid == guid]
-    code = next((file for file in files if file.module is not None), None)
+    able = [file for file in files if file.module is not None]
     show(whole.problems, a.log)
-    if code is None:
+    if not able:
         raise Unusable('%s has no module' % guid if files else "%s isn't in the image" % guid)
-    line = {'item': code.reference, **({'text': code.name} if code.name else {})}
-    return Found(code.module, image, line, whole.problems, whole, guid)
+    first = able[0]
+    line = {'item': first.reference, **({'text': first.name} if first.name else {})}
+    doubt = doubt_about(guid, first.reference, first.module, (file.module for file in able[1:]))
+    return Found(first.module, image, line, whole.problems, whole, guid, doubt)
 
 
 def image_of(files):
@@ -554,6 +569,9 @@ def run(arguments):
         raise Unusable(error, report.WRONG_FILE) from None
     except volumes.DamagedImage as error:
         raise Unusable('%s: %s' % (a.image, error), report.WRONG_FILE) from None
+    if found.doubt:
+        found.problems.append(found.doubt)
+        show([found.doubt], a.log)
     try:
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except volumes.DamagedImage as error:

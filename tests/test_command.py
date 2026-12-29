@@ -23,7 +23,7 @@ import test_smm
 import trees
 import uefiemulate
 from uefiemulate import __main__ as command
-from uefiemulate import compare, machine, needed, pei, tree, utef, utef_lines
+from uefiemulate import compare, loader, machine, needed, pei, tree, utef, utef_lines
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pei.h')) as header:
@@ -249,6 +249,50 @@ class Command(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, variables, clear=True):
             code, _, errors = self.run_it(ONE, '--image', path, '--uefiextract', 'UEFIExtract')
         self.assertEqual((code, errors), (0, ''))
+
+    def twice(self, *codes):
+        """An image with a volume for each code of the same module, and the place of the first file with it"""
+        kinds = [images.section(images.PE32, code) for code in codes]
+        return b''.join(images.volume([images.file(ONE, images.PEIM, one)], 0x8000) for one in kinds), 0x48
+
+    def test_a_guid_with_other_code(self):
+        """The first one runs, as before, but nobody can see from the GUID which one that is"""
+        first, second = self.module('return 1;'), self.module('return 2;')
+        source = HEADER + 'static volatile u32 x; size entry(const u8* file, Pei pei) { (void)file; (void)pei;' \
+            '(void)post; (void)same; (void)ONE; (void)TWO; (void)THREE; x = 1; return x; }'
+        moved, again = (modules.build(source, 32, base) for base in (0x400000, 0x800000))
+        self.assertNotEqual(moved, again)
+        for codes, is_told in (((first, second), True), ((first, first), False), ((first, first, second), True),
+                               ((moved, again), False), ((first,), False)):
+            image, at = self.twice(*codes)
+            path = self.file('image.bin', image)
+            content, data = trees.tree(image)
+            for more in ([], ['--tree', self.file('image.utef', content),
+                              '--tree-data', self.file('image.utef.data', data)]):
+                with self.subTest(codes=len(codes), is_told=is_told, more=len(more)):
+                    code, out, errors = self.run_it(ONE, '--image', path, *more)
+                    self.assertEqual((code, 'returned 1h' in out), (0, True))
+                    text = 'uefiemulate: in the image: %s is in more than one file, and not with the same code. The ' \
+                           'one at %Xh runs\n' % (ONE, at)
+                    self.assertEqual(errors, text if is_told else '')
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        found = self.messages(self.stream(ONE, '--image', path, *more)[1])
+                    self.assertEqual([line['text'] for line in found], [text[27:-1]] if is_told else [])
+
+    def test_a_guid_in_many_files(self):
+        """Each comparison can take long and much memory, so there is a limit for them"""
+        codes = [self.module('return %d;' % i) for i in range(1, 13)]
+        for count, text in ((11, 'not with the same code'), (12, 'with too many different ones to compare')):
+            path = self.file('image.bin', self.twice(*codes[:count])[0])
+            with unittest.mock.patch.object(loader, 'without_address', side_effect=loader.without_address) as compared:
+                self.assertIn('more than one file, and %s. The' % text, self.run_it(ONE, '--image', path)[2])
+            self.assertEqual(bool(compared.call_count), count == 11)
+
+    def test_a_guid_with_other_code_in_changed_images(self):
+        """It is told once, and not for each image"""
+        path = self.file('image.bin', self.twice(self.module('return 1;'), self.module('return 2;'))[0])
+        _, _, errors = self.run_it(ONE, '--image', path, '--flip', '8100', '--flip', '8200')
+        self.assertEqual(errors.count('more than one file'), 1)
 
     def test_image_with_many_damaged_volumes(self):
         """The user learns why it isn't used, whoever looks at it first"""
