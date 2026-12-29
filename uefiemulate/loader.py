@@ -141,6 +141,19 @@ def _relocate_one(content, kind, place, distance):
     struct.pack_into(letter, content, place, value & (1 << 8 * struct.calcsize(letter)) - 1)
 
 
+def entry_and_size(data):
+    """What the headers of a loaded module, whose first bytes these are, say of it: the place of its entry and its size
+    in memory, both from the headers on. None if these are no headers"""
+    try:
+        headers = _Headers(data)
+        sections = [SECTION_HEADER.unpack_from(data, headers.sections + i * SECTION_HEADER.size)
+                    for i in range(headers.section_count)]
+    except (DamagedModule, struct.error):
+        return None
+    end = headers.size or max([address + size for _, size, address, *_ in sections], default=0)
+    return headers.entry - headers.moved, end - headers.moved
+
+
 def load(data, address=None):
     """The module of a file at an address, None for its own one. Raises DamagedModule if that can't be done"""
     if len(data) > MAX_FILE_SIZE:

@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import contextlib
+import io
+import os
+import tempfile
+import unittest
+
+import firmware
+import modules
+from uefiemulate import __main__ as command
+from uefiemulate import compare, core
+from uefiemulate.compare import Place
+from uefiemulate.machine import Ending
+
+ONE, TWO, THREE = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3))
+DATA = 'DDDD0000-0000-4000-8000-000000000000'
+CORE = firmware.CORE
+CONTENT = bytes(range(1, 65))
+NAMES = {ONE: 'First', TWO: 'Verifier', CORE: 'PeiCore'}
+
+
+def run(**changes):
+    values = dict(ending=Ending('loop', 0, 0x30001000, 'it is in an endless loop'), owner=THREE,
+                  started=[(ONE, 'flash'), (TWO, 'memory')], returned=[(ONE, 0), (TWO, 0)],
+                  has_memory=True, boot_mode=0, hobs=[(4, b'\1' * 24)],
+                  codes=[(0x80, 1), (0x80, 2)], reads=[], names=NAMES, made_up={}, bits=32, seconds=1,
+                  code=frozenset([(0x1000, 0x20), (0x5000, 0x10)]), written={'port 70h': 5},
+                  volumes=((0xFFFC0000, 0x40000),),
+                  places=(core.Loaded(0x1000, 0x1000, TWO), core.Loaded(0x5000, 0x100, CORE)), core=CORE,
+                  core_file=0xFFFF0000)
+    values.update(changes)
+    return core.Run(**values)
+
+
+def read(done, *by, copied=None, is_visible=True):
+    return core.Read(done, copied or bytes(len(done)), by, is_visible)
+
+
+class Places(unittest.TestCase):
+    def test_where_images_differ(self):
+        first = bytes(0x3000)
+        for changed, wanted in (((), []), ((5,), [(5, 6)]), ((0, 0x2FFF), [(0, 1), (0x2FFF, 0x3000)]),
+                                ((0xFFF, 0x1000), [(0xFFF, 0x1001)]), ((0x100, 0x110), [(0x100, 0x111)])):
+            second = bytearray(first)
+            for place in changed:
+                second[place] = 1
+            found = compare.places(first, bytes(second))
+            self.assertEqual([(place.start, place.end) for place in found], wanted)
+            marked = [place.start + i for place in found for i, one in enumerate(place.changed) if one]
+            self.assertEqual(marked, list(changed))
+
+    def test_many_places_become_fewer(self):
+        """The ones that are nearest to each other are taken together, as each place makes a run slower"""
+        first, second = bytes(0x100000), bytearray(0x100000)
+        for i in range(100):
+            second[i * 0x1000] = 1
+        second[0xFFFFF] = 1
+        found = compare.places(first, bytes(second))
+        self.assertEqual(len(found), compare.MOST_PLACES)
+        self.assertEqual((found[0].start, found[-1]), (0, Place(0xFFFFF, 0x100000, b'\1')))
+        self.assertTrue(all(any(start <= i * 0x1000 < end for start, end, _ in found) for i in range(100)))
+
+
+class Answers(unittest.TestCase):
+    WHERE = [Place(4, 8, b'\1' * 4)]
+
+    def check(self, word, text, changed, original=None, again=None):
+        original = original or run()
+        found = compare.answer(original, again or original, changed, self.WHERE)
+        self.assertEqual(found.word, word, found.reasons)
+        self.assertIn(text, '\n'.join(found.reasons + found.places))
+
+    def all_read(self, **changes):
+        return run(reads=[read(b'\1' * 4, TWO)], **changes)
+
+    def test_the_same(self):
+        self.check(compare.SAME, '4 changed bytes at 4h to 8h, read by Verifier', self.all_read())
+
+    def test_another_boot_mode(self):
+        text = 'boot mode 20h (recovery) instead of 0h (normal)'
+        self.check(compare.DIFFERENT, text, self.all_read(boot_mode=0x20))
+
+    def test_other_modules(self):
+        self.check(compare.DIFFERENT, "Verifier doesn't start", self.all_read(started=[(ONE, 'flash')]))
+        more = [(ONE, 'flash'), (TWO, 'memory'), (THREE, 'memory')]
+        self.check(compare.DIFFERENT, '%s starts, and did not before' % THREE, self.all_read(started=more))
+        self.check(compare.DIFFERENT, 'another order', self.all_read(started=[(TWO, 'memory'), (ONE, 'flash')]))
+
+    def test_many_modules_that_do_not_start(self):
+        guids = ['%08X-0000-4000-8000-000000000000' % n for n in range(40)]
+        original = run(started=[(guid, 'flash') for guid in guids])
+        changed = self.all_read(started=[(guids[0], 'flash')])
+        found = compare.answer(original, original, changed, self.WHERE)
+        self.assertLess(len(found.reasons), 10)
+        self.assertIn("34 more modules don't start", '\n'.join(found.reasons))
+
+    def test_another_ending(self):
+        fault = Ending('fault', 0, 0x1234, 'read from nothing')
+        self.check(compare.DIFFERENT, 'ends in First with a fault', self.all_read(ending=fault, owner=ONE))
+        moved = Ending('loop', 0, 0x30002000, 'it is in an endless loop')  # The same, a few instructions further
+        self.check(compare.SAME, '', self.all_read(ending=moved))
+
+    def test_other_codes(self):
+        self.check(compare.DIFFERENT, 'port 80h shows 3h instead of 2h', self.all_read(codes=[(0x80, 1), (0x80, 3)]))
+        self.check(compare.DIFFERENT, 'port 80h shows nothing more instead of 2h', self.all_read(codes=[(0x80, 1)]))
+
+    def test_a_difference_counts_although_nobody_read_the_bytes(self):
+        """A changed instruction runs, and the engine tells of no read"""
+        self.check(compare.DIFFERENT, 'read by nobody', run(boot_mode=0x20, reads=[read(bytes(4))]))
+
+    def test_bytes_that_nobody_reads(self):
+        self.check(compare.NO_ANSWER, 'read by nobody', run(reads=[read(bytes(4))]))
+        self.check(compare.NO_ANSWER, 'of which 3 were read, by Verifier', run(reads=[read(b'\1\1\1\0', TWO)]))
+        self.check(compare.NO_ANSWER, 'at no address', run(reads=[read(bytes(4), is_visible=False)]))
+
+    def test_bytes_that_only_the_core_reads(self):
+        """It can copy them without a check, so this is no yes. If something is different, it doesn't matter"""
+        only = [read(bytes(4), CORE, copied=b'\1' * 4)]
+        self.check(compare.NO_ANSWER, 'read only by the core', run(reads=only))
+        self.check(compare.DIFFERENT, 'read only by the core', run(reads=only, boot_mode=0x20))
+        both = [read(b'\1\1\0\0', CORE, TWO, copied=b'\1' * 4)]
+        self.check(compare.NO_ANSWER, 'of which 2 were read, by Verifier, and 2 only by the core', run(reads=both))
+        unknown = [read(bytes(4), None, copied=b'\1' * 4)]
+        self.check(compare.NO_ANSWER, 'read only by unknown code', run(reads=unknown))
+        unknown = [read(bytes(4), None, CORE, copied=b'\1' * 4)]
+        self.check(compare.NO_ANSWER, 'read only by the core and unknown code', run(reads=unknown))
+
+    def test_only_changed_bytes_count(self):
+        """Those between two changed ones can stay unread"""
+        where = [Place(0, 8, b'\1\0\0\0\0\0\0\1')]
+        for done, word in ((b'\1\0\0\0\0\0\0\1', compare.SAME), (b'\1\1\1\1\1\1\1\0', compare.NO_ANSWER)):
+            found = compare.answer(run(), run(), run(reads=[read(done, TWO)]), where)
+            self.assertEqual(found.word, word)
+
+    def test_a_hob_with_another_content(self):
+        """It can be a verdict, or only a measurement"""
+        guid = b'\0\0\x11\x11\0\0\0\x40\x80' + bytes(7)
+        changed = self.all_read(hobs=[(4, guid + b'\2')])
+        self.check(compare.NO_ANSWER, 'HOB', changed, run(hobs=[(4, guid + b'\1')]))
+        self.check(compare.NO_ANSWER, 'HOB of the type 3h', self.all_read(hobs=[(3, b'')]), run(hobs=[]))
+
+    def test_other_code(self):
+        """A module that found something else runs other code, whatever it does with that"""
+        for code, text in ((((0x1000, 0x20), (0x1040, 8), (0x5000, 0x10)), 'code of Verifier runs that did not'),
+                           (((0x5000, 0x10),), 'code of Verifier does not run any more'),
+                           (((0x1000, 0x20), (0x5000, 0x10), (0x91230, 4)), 'code of an unknown file at 91000h runs')):
+            self.check(compare.NO_ANSWER, text, self.all_read(code=frozenset(code)))
+        # The same code in other blocks
+        self.check(compare.SAME, '', self.all_read(code=frozenset([(0x1000, 0x10), (0x1010, 0x10), (0x5000, 0x10)])))
+
+    def test_other_writes(self):
+        self.check(compare.NO_ANSWER, 'something else is written to port 70h', self.all_read(written={'port 70h': 6}))
+        written = {'port 70h': 5, 'memory at FED40000h': 1}
+        self.check(compare.NO_ANSWER, 'written to memory at FED40000h', self.all_read(written=written))
+
+    def test_another_status(self):
+        """A core can ignore it"""
+        returned = [(ONE, 0), (TWO, 0x8000001A)]
+        self.check(compare.NO_ANSWER, 'Verifier returns 8000001Ah instead of 0h', self.all_read(returned=returned))
+        self.check(compare.NO_ANSWER, 'do not return the same', self.all_read(returned=[(ONE, 0)]))
+
+    def test_no_boot_mode(self):
+        """Recovery could be the one that nobody sees"""
+        unknown = run(boot_mode=None, hobs=[])
+        self.check(compare.NO_ANSWER, 'does not say its boot mode', self.all_read(boot_mode=None, hobs=[]), unknown)
+        self.check(compare.NO_ANSWER, 'HOB', self.all_read(boot_mode=None, hobs=[]))
+
+    def test_unknown_owners(self):
+        """Whose code it is can't be known for some runs only, which is no difference"""
+        self.check(compare.SAME, '', self.all_read(owner=None))
+        self.check(compare.SAME, '', self.all_read(), run(owner=None))
+
+    def test_other_volumes(self):
+        """The code before the core has their places, and nobody knows which ones it has for the changed image"""
+        self.check(compare.NO_ANSWER, 'its volumes', self.all_read(volumes=(), started=[(ONE, 'flash')]))
+
+    def test_another_core(self):
+        """A second volume can have a core of its own, which the emulator takes if it can't find the first one"""
+        self.check(compare.NO_ANSWER, 'its core is not the one', self.all_read(core_file=0xFFF00048, started=[]))
+
+    def test_a_module_that_starts_less_often(self):
+        twice = [(ONE, 'flash'), (ONE, 'memory'), (TWO, 'memory')]
+        once = run(started=[twice[0], twice[2]], reads=[read(b'\1' * 4, TWO)])
+        self.check(compare.DIFFERENT, 'First starts 1 time instead of 2', once, run(started=twice))
+        self.check(compare.DIFFERENT, 'First starts 2 times instead of 1', self.all_read(started=twice), once)
+
+    def test_a_module_in_another_place(self):
+        found = compare.answer(run(), run(), self.all_read(started=[(ONE, 'flash'), (TWO, 'flash')]), self.WHERE)
+        self.assertEqual((found.word, found.reasons),
+                         (compare.DIFFERENT, ['Verifier starts in the flash, and not in the memory']))
+
+    def test_time(self):
+        """How far a run comes in its time depends on what else the computer does"""
+        late = Ending('limit', 0, 0x1000, 'it was still running after 20 s')
+        self.check(compare.NO_ANSWER, 'time', self.all_read(ending=late, boot_mode=0x20))
+        self.check(compare.NO_ANSWER, 'time', self.all_read(boot_mode=0x20), run(ending=late))
+
+    def test_an_original_that_is_never_the_same(self):
+        self.check(compare.NO_ANSWER, 'not the same twice', self.all_read(boot_mode=0x20), again=run(codes=[]))
+
+    def test_a_core_that_starts_nothing(self):
+        self.check(compare.NO_ANSWER, 'starts no module', self.all_read(started=[]), run(started=[]))
+
+
+@unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
+class Command(unittest.TestCase):
+    PLACE = 0x48 + 24  # Of the data that a module checks
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        start = firmware.FOUR_GB - firmware.SIZE + self.PLACE
+        self.image = firmware.image(32, [
+            firmware.data(DATA, CONTENT + b'unused text'),
+            (ONE, 'Hangs', firmware.body(firmware.HANGS)), (TWO, 'MemoryInit', firmware.body(firmware.HANGS)),
+            (THREE, 'Verifier', firmware.body(firmware.checks(start, len(CONTENT), sum(CONTENT))))])
+
+    def file(self, name, content):
+        path = os.path.join(self.folder, name)
+        with open(path, 'wb') as file:
+            file.write(content)
+        return path
+
+    def run_it(self, *arguments):
+        out, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = command.main(['pei-core', *arguments])
+        return code, out.getvalue(), errors.getvalue()
+
+    def test_an_image_alone(self):
+        code, out, errors = self.run_it(self.file('original.bin', self.image))
+        self.assertEqual(code, 0, errors)
+        self.assertIn('Original: 3 modules started, memory installed, boot mode 0h (normal), ended: loop', out)
+        self.assertIn('Replaced: MemoryInit %s' % TWO, out)
+        self.assertIn('Left out: Hangs %s, as it is in an endless loop' % ONE, out)
+
+    def test_changed_images(self):
+        """Each has its own answer, and the exit code is the worst of them"""
+        images = {'bad.bin': firmware.with_byte(self.image, self.PLACE + 3),
+                  'unread.bin': firmware.with_byte(self.image, self.PLACE + len(CONTENT) + 2),
+                  # The sum stays, so the module that checks it finds nothing
+                  'swapped.bin': self.image.replace(CONTENT, CONTENT[::-1]), 'copy.bin': self.image}
+        paths = {name: self.file(name, content) for name, content in images.items()}
+        original = self.file('original.bin', self.image)
+        code, out, errors = self.run_it(original, *(x for path in paths.values() for x in ('--changed', path)))
+        self.assertEqual(code, 2, errors)
+        self.assertIn('%s: DIFFERENT\n  boot mode 20h (recovery) instead of 0h (normal)\n'
+                      '  1 changed byte at %Xh, read by Verifier' % (paths['bad.bin'], self.PLACE + 3), out)
+        self.assertIn('%s: NO ANSWER\n' % paths['unread.bin'], out)
+        self.assertIn('%s: SAME\n' % paths['swapped.bin'], out)
+        self.assertIn('%s: SAME\n  it is the same as the original' % paths['copy.bin'], out)
+
+    def test_a_changed_image_without_a_core(self):
+        """The others still have their answers"""
+        bad = self.file('bad.bin', firmware.with_byte(self.image, self.PLACE + 3))
+        damaged = self.file('damaged.bin', firmware.with_byte(self.image, 0x48))  # The header of the first file
+        for order in ((bad, damaged), (damaged, bad)):
+            changed = [x for path in order for x in ('--changed', path)]
+            original = self.file('original.bin', self.image)
+            code, out, errors = self.run_it(original, '--leave-out', ONE, '--memory-at', TWO, *changed)
+            self.assertEqual((code, errors), (2, ''))
+            self.assertIn('%s: DIFFERENT\n' % bad, out)
+            self.assertIn('%s: NO ANSWER\n  the image has no PEI core' % damaged, out)
+
+    def test_exit_codes(self):
+        given = '--leave-out', ONE, '--memory-at', TWO  # Then nothing has to be looked for, and it is quicker
+        original = self.file('original.bin', self.image)
+        for content, wanted in ((self.image.replace(CONTENT, CONTENT[::-1]), 0),
+                                (firmware.with_byte(self.image, self.PLACE + len(CONTENT) + 2), 3)):
+            self.assertEqual(self.run_it(original, *given, '--changed', self.file('new.bin', content))[0], wanted)
+
+    def test_what_can_not_be_used(self):
+        original = self.file('original.bin', self.image)
+        for arguments, text in (((original, '--changed', self.file('short.bin', self.image[:-1])), 'another size'),
+                                ((self.file('empty.bin', b''),), 'no PEI core'),
+                                ((self.file('text.bin', b'text' * 0x1000),), 'no PEI core'),
+                                ((os.path.join(self.folder, 'missing.bin'),), 'missing.bin'),
+                                ((original, '--leave-out', DATA), "isn't a module"),
+                                ((original, '--memory', '30000000=1'), 'something else'),
+                                ((original, '--memory', '3FFFF000=1'), 'something else'),
+                                ((original, '--memory-at', THREE.replace('3', '9')), "isn't a module"),
+                                ((original, '--leave-out', ONE, '--memory-at', ONE), 'both')):
+            with self.subTest(arguments=arguments):
+                code, out, errors = self.run_it(*arguments)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(text, errors)
+
+
+if __name__ == '__main__':
+    unittest.main()

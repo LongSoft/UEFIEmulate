@@ -6,6 +6,7 @@ import random
 import time
 import unittest
 import weakref
+from unittest import mock
 
 import modules
 from uefiemulate import loader
@@ -444,6 +445,25 @@ class Hardware(MachineTest):
                     self.assertEqual(machine.call(entry).value, 7)
                     self.assertEqual(list(machine.made_up), [name])
 
+    def test_chance_that_is_the_same(self):
+        """The random numbers of a machine can come from the emulator, in any register and of any width"""
+        cases = [(32, 'rdrand %%eax', 'eax', 32), (32, 'rdseed %%edi', 'edi', 32), (32, 'rdrand %%cx', 'ecx', 16),
+                 (64, 'rdrand %%rcx', 'rcx', 64), (64, 'rdrand %%r9', 'r9', 64), (64, 'rdseed %%r9d', 'r9', 32),
+                 (64, 'rdrand %%r10w', 'r10', 16), (64, 'rdrand %%edx', 'rdx', 32)]
+        for bits, text, register, width in cases:
+            with self.subTest(text=text, bits=bits):
+                # EAX is an output anyway, so it can't be in the list of what else changes
+                others = 'cc' if register == 'eax' else 'cc", "' + register
+                body = 'size v; u8 is; __asm__ volatile("mov $-1, %%REG; TEXT; setc %1; mov %%REG, %0" : "=a"(v),' \
+                       '"=m"(is) : : "OTHERS"); return is ? v : 0;'
+                for name, value in (('REG', register), ('TEXT', text), ('OTHERS', others)):
+                    body = body.replace(name, value)
+                machine, entry = self.machine(body, bits)
+                machine.chance = random.Random(5)
+                value = random.Random(5).getrandbits(width)
+                self.assertEqual(machine.call(entry).value, value | ((1 << bits) - (1 << 16) if width == 16 else 0))
+                self.assertEqual(list(machine.made_up), ['random numbers'])
+
     def test_segment_registers(self):
         """32-bit code can save and load them"""
         for body in ('push %%ds; pop %%es', 'mov %%ss, %%eax; mov %%eax, %%ss', 'mov %%ds, %%eax; mov %%eax, %%fs'):
@@ -649,6 +669,117 @@ class Functions(MachineTest):
 
             ending = machine.call(entry, machine.function('Twice', handler))
             self.assertEqual((ending.kind, ending.value), ('returned', 1000 * (31 + 1031) + 1031))
+
+
+class Suspects(unittest.TestCase):
+    """A loop that only the end of the time shows is seen at once where somebody saw it before"""
+    # It adds and takes away again, so it isn't one of the loops that are known by their look
+    SOURCE = 'size entry(size count) { for (volatile u32 i = 0; i < count; i++) {} __asm__ volatile(' \
+             '"mov $1, %%eax; 1: add $2, %%eax; sub $2, %%eax; jnz 1b" : : : "eax"); return 5; }'
+
+    def run_it(self, bits, count, seconds, *suspects):
+        machine = Machine(bits, lambda line: None)
+        self.addCleanup(machine.close)
+        machine.seconds = seconds
+        module = loader.load(modules.build(self.SOURCE, bits))
+        machine.map('module', module.base, module.content)
+        machine.watch(module.base, len(module.content))
+        for address in suspects:
+            machine.suspect(address)
+        start = time.monotonic()
+        return machine.call(module.entry, count), time.monotonic() - start
+
+    def test_a_loop_that_was_seen_before(self):
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                ending, _ = self.run_it(bits, 1000, 0.5)
+                self.assertEqual(ending.kind, 'loop', ending.reason)
+                again, took = self.run_it(bits, 1000, 20, ending.address)
+                self.assertEqual(again[:2], ending[:2], again.reason)
+                self.assertLess(took, 5)
+
+    def test_a_loop_that_ends(self):
+        """Only one that never ends counts, however often the code comes by"""
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                source = 'size entry(size count) { u32 n = 0; for (volatile u32 i = 0; i < count; i++) n += i;' \
+                         'return n; }'
+                module = loader.load(modules.build(source, bits))
+                machine = Machine(bits, lambda line: None)
+                self.addCleanup(machine.close)
+                machine.map('module', module.base, module.content)
+                for address in range(module.entry, module.entry + 64):
+                    machine.suspect(address)
+                self.assertEqual(machine.call(module.entry, 100000)[:2], ('returned', 100000 * 99999 // 2 & 0xFFFFFFFF))
+
+
+class Newcomers(MachineTest):
+    """Code that somebody wants to know of before it runs"""
+    CALLED = {32: b'\x8b\x44\x24\x04\x03\x44\x24\x08\xc3', 64: b'\x48\x8d\x04\x11\xc3'}  # Adds its two arguments
+
+    def calls(self, work):
+        """What a module returns that calls a function in new memory twice, where work(machine, address) is asked"""
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                source = 'size entry(size a, size b, size c) { size (*f)(size, size) = (size (*)(size, size))a;' \
+                         'return f(b, c) * 100 + f(b, c); }'
+                machine = Machine(bits, lambda line: None)
+                self.addCleanup(machine.close)
+                module = loader.load(modules.build(source, bits))
+                machine.map('module', module.base, module.content)
+                place = machine.allocate(16)
+                machine.write(place, self.CALLED[bits])
+                machine.newcomers = lambda address, _size, place=place, machine=machine: work(machine, address == place)
+                yield machine.call(module.entry, place, 3, 4)
+
+    def test_nobody_wants_to_know(self):
+        for ending in self.calls(lambda _machine, _is_it: None):
+            self.assertEqual(ending[:2], ('returned', 707), ending.reason)
+
+    def test_it_is_told_each_time(self):
+        told = []
+
+        def work(_machine, is_it, known=set()):
+            if is_it and _machine not in known:
+                known.add(_machine)
+                return lambda: told.append(_machine.bits)
+        for ending in self.calls(work):
+            self.assertEqual(ending[:2], ('returned', 707), ending.reason)
+        self.assertEqual(told, [32, 32, 64, 64])
+
+    def test_a_call_that_is_left_out(self):
+        def work(machine, is_it, known=set()):
+            if is_it and machine not in known:
+                known.add(machine)
+                return lambda: machine.skip_call(5)
+        for ending in self.calls(work):
+            self.assertEqual(ending[:2], ('returned', 505), ending.reason)
+
+
+    def test_code_behind_a_look(self):
+        """A look at a loop can end right in front of new code, which is told of all the same"""
+        source = 'size entry(size a, size b, size c) { size (*f)(size, size) = (size (*)(size, size))a; size sum = 0;' \
+                 'for (volatile u32 i = 0; i < 17; i++) sum += f(b, c);' \
+                 'f = (size (*)(size, size))(a + 16); return sum + f(b, c); }'
+        for bits in (32, 64):
+            module, code = loader.load(modules.build(source, bits)), self.CALLED[bits]
+            for steps in range(1, 50):
+                with self.subTest(bits=bits, steps=steps), mock.patch('uefiemulate.machine.LOOK_STEPS', steps):
+                    machine, told = Machine(bits, lambda line: None), []
+                    machine.map('module', module.base, module.content)
+                    place = machine.allocate(32)
+                    machine.write(place, code.ljust(16, b'\x90') + code)
+                    machine.suspect(place + len(code) - 1)  # The end of the function that comes first
+
+                    def newcomer(address, _size, told=told, known=set(), late=place + 16):
+                        if address == late and address not in known:
+                            known.add(address)
+                            return lambda: told.append(address)
+                        return None
+                    machine.newcomers = newcomer
+                    ending = machine.call(module.entry, place, 3, 4)
+                    machine.close()
+                    self.assertEqual((ending[:2], len(told)), (('returned', 126), 1), ending.reason)
 
 
 class Places(unittest.TestCase):

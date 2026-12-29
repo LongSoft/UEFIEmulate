@@ -47,6 +47,7 @@ MOST_NAMES = 300  # Of made up places. The others are counted together
 OTHERS = 'other places'
 FIRST_TRY, MORE = 1, 3  # Seconds that a call gets at first, and how much more the next time
 LOOK_STEPS = 256  # How many instructions the body of an endless loop can have
+PASSES = {16 << 4 * i for i in range(8)}  # At which times that code comes by a suspect() it is looked at
 ASK_AGAIN = 0.05  # Seconds
 JUMP, JUMP_IF_ZERO, JUMP_SIZE, ZERO_FLAG = 0xEB, 0x74, 2, 0x40
 # Short jumps backwards, and the instructions in a loop that change nothing and see nothing but the stack, by EBP or ESP
@@ -63,6 +64,13 @@ VECTORS = tuple(x86.UC_X86_REG_XMM0 + i for i in range(16))  # Half as many for 
 # What a module finds in the control registers of the FPU and of SSE, by the UEFI specification
 FPU_CONTROL, SSE_CONTROL = {32: 0x27F, 64: 0x37F}, 0x1F80
 FLAGS = 2  # At the start of a call: only the one that is always set
+ARITHMETIC_FLAGS, CARRY_FLAG = 0x8D5, 1
+# In the order of their numbers in an instruction
+ALL_REGISTERS = {
+    32: (x86.UC_X86_REG_EAX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_EBX, x86.UC_X86_REG_ESP,
+         x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI),
+    64: (x86.UC_X86_REG_RAX, x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RBX, x86.UC_X86_REG_RSP,
+         x86.UC_X86_REG_RBP, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDI, *(x86.UC_X86_REG_R8 + i for i in range(8)))}
 
 Registers = collections.namedtuple('Registers', 'mode size result upper count stack place arguments shadow others')
 REGISTERS = {
@@ -87,11 +95,11 @@ PENDING = object()  # What a handler returns when the module has to run before i
 Ending = collections.namedtuple('Ending', 'kind value address reason')
 
 
-def with_patience(limit, run):
+def with_patience(limit, run, first=FIRST_TRY):
     """What run(seconds) gives, called with more and more time until its ending is no 'limit'. The engine can be
     interrupted in the middle of an instruction, so a call can't go on after that, and everything has to start again.
     run() also gives the time that the call really had, which can be more"""
-    seconds = FIRST_TRY
+    seconds = first
     while True:
         result, seconds = run(min(seconds, limit))
         if result.ending.kind != 'limit' or seconds >= limit:
@@ -284,6 +292,12 @@ class Machine:
         # {place: how often it was used} by the module itself, and by code that is not the module's
         self.forget_made_up()
         self.is_own = lambda _address: True  # Whether the code at an address is the module's, as the phase says
+        # Asked for the (address, size) of each block of code that the engine didn't know: what to call each time before
+        # that block runs, or None. It can be asked again for a block, also when that already has something to call
+        self.newcomers = lambda _address, _size: None
+        self.on_set = lambda _name, _value: None  # Told of what the module writes to a port, an MSR or a register
+        self.chance = None  # A random.Random for random numbers that are the same in each run, or else the engine's
+        self.stack_top = STACK_TOP  # Where the stack of a call starts
         self.ignored_writes = 0  # Those to flash
         self._flash, self._devices = [], []
         self._unlocked = False  # Whether flash takes the write that _ignore_write makes now
@@ -493,6 +507,18 @@ class Machine:
         for at, handler, data in places:
             self._hook(address + at, handler, data)
 
+    def suspect(self, address):
+        """Says that another run was in an endless loop here. This one is then looked at when code comes by often, and
+        not only at the end of the time"""
+        passes = [0]
+
+        def on_pass(uc, *_):
+            passes[0] += 1
+            if passes[0] in PASSES and not self._is_suspect:
+                self._is_suspect = True
+                uc.emu_stop()
+        self.uc.hook_add(unicorn.UC_HOOK_CODE, on_pass, None, address, address)
+
     def _hook(self, address, handler, data):
         """A jump is looked at where it is, and for all others _on_place looks at what is there when it runs"""
         is_jump = handler == self._on_jump
@@ -516,7 +542,11 @@ class Machine:
             return
         places = [(address + at, handler, data) for at, handler, data in self._places(self._peek(address, block.size))
                   if (address + at, handler == self._on_jump) not in self._hooked]
-        if not places:
+        work = self.newcomers(address, block.size)
+        if work:
+            self.uc.hook_add(unicorn.UC_HOOK_CODE, lambda *_: work(), None, address, address)
+            self._starts_anew = True
+        elif not places:
             return
         self._copied += len(places)
         if self._copied > MOST_PLACES:
@@ -552,6 +582,7 @@ class Machine:
 
     def _set(self, values, number, name, value):
         """This is no change by itself. Only what the module reads afterwards can be one"""
+        self.on_set(name, value)
         if number not in values:
             self.make_up(name, values is self.memory)
         elif callable(values[number]):
@@ -626,9 +657,23 @@ class Machine:
         self.make_up('CPUID function %Xh' % uc.reg_read(x86.UC_X86_REG_EAX))
         return 0  # So that the instruction still runs
 
-    def _on_chance(self, _uc, _address, _size, _):
+    def _on_chance(self, uc, address, size, _):
         self.make_up('random numbers')
         self._changes += LOOK_STEPS
+        if self.chance is None:
+            return
+        content = bytes(self._peek(address, size))
+        prefixes, number = content[:-3], content[-1] & 7  # Behind them are 0Fh, C7h and the byte with the register
+        extension = prefixes[-1] if self.bits == 64 and prefixes and prefixes[-1] & 0xF0 == 0x40 else 0
+        register = ALL_REGISTERS[self.bits][number | (extension & 1) << 3]
+        width = 64 if extension & 8 else 16 if b'\x66' in prefixes else 32
+        value = self.chance.getrandbits(width)
+        if width == 16:
+            value |= uc.reg_read(register) & ~0xFFFF
+        uc.reg_write(register, value)  # One of 32 bits clears the upper half
+        flags = uc.reg_read(x86.UC_X86_REG_EFLAGS)
+        uc.reg_write(x86.UC_X86_REG_EFLAGS, flags & ~ARITHMETIC_FLAGS | CARRY_FLAG)
+        self.place = address + size
 
     def _on_time(self, uc, address, size, length):
         self.make_up('time stamp counter')
@@ -728,6 +773,13 @@ class Machine:
         self.place = CONTINUE
         return PENDING
 
+    def skip_call(self, value):
+        """Before the first instruction of a function: it returns this value, and nothing of it runs"""
+        stack = self.stack
+        self.uc.reg_write(self.registers.result, value)
+        self.uc.reg_write(self.registers.stack, stack + self.registers.size)
+        self.place = self.number(stack)
+
     def stop(self, kind, value=0, reason=''):
         """For a handler to return: nothing of the module runs any more. One for a port can also only call it. What
         happened first is the ending, as a call after a fault that the module makes to leave is no way out of it"""
@@ -773,7 +825,7 @@ class Machine:
     def _call(self, address, *arguments):
         self._frames.clear()
         self._ending = None
-        self._enter(STACK_TOP, END, address, arguments)
+        self._enter(self.stack_top, END, address, arguments)
         self._end = time.monotonic() + self.seconds
         while True:
             is_over = self._run(self._end - time.monotonic())

@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""What an image's own PEI core does with a changed image, beside what it does with the original"""
+import bisect
+import collections
+import uuid
+
+from uefiemulate import guids, hobs
+
+SAME, DIFFERENT, NO_ANSWER = 'same', 'different', 'no answer'
+MOST_PLACES, NEAR = 32, 0x40  # Places with changed bytes, and how many bytes can be between two of one place
+PIECE = 0x1000  # Bytes that are compared at once
+MOST_NAMED = 5  # Modules, HOBs and so on that are named for one reason
+BOOT_MODES = {0: 'normal', 0x11: 'waking up from S3', 0x12: 'update of the flash', 0x20: 'recovery'}
+
+# word is one of the three above. reasons are the sentences that say why, and places those about the changed bytes
+Answer = collections.namedtuple('Answer', 'word reasons places')
+# Where two images differ, with a 1 in changed for each byte that is another one
+Place = collections.namedtuple('Place', 'start end changed')
+
+
+def places(first, second):
+    """The Places where two images of one size differ. Many of them become a few larger ones"""
+    found = []
+    for piece in range(0, len(first), PIECE):
+        one, two = first[piece:piece + PIECE], second[piece:piece + PIECE]
+        if one != two:
+            for at in (piece + i for i, (a, b) in enumerate(zip(one, two)) if a != b):
+                if found and at - found[-1][1] < NEAR:
+                    found[-1][1] = at + 1
+                else:
+                    found.append([at, at + 1])
+    if len(found) > MOST_PLACES:
+        gaps = sorted(range(1, len(found)), key=lambda i: found[i - 1][1] - found[i][0])  # The largest gaps first
+        starts = [0, *sorted(gaps[:MOST_PLACES - 1]), len(found)]
+        found = [(found[a][0], found[b - 1][1]) for a, b in zip(starts, starts[1:])]
+    return [Place(start, end, bytes(a != b for a, b in zip(first[start:end], second[start:end])))
+            for start, end in found]
+
+
+def answer(original, again, changed, where):
+    """The Answer for a changed image. The first two runs are of the original, both with the same setup, and the third
+    is of the changed one. `where` is what places() gave for the two images"""
+    about, all_read = _about_places(changed, where)
+    late = next((run for run in (original, again, changed) if run.ending.kind == 'limit'), None)
+    if late:
+        reason = 'the time of a run was over, and --seconds gives it more: ' + late.ending.reason
+        return Answer(NO_ANSWER, [reason], about)
+    if not original.started:
+        return Answer(NO_ANSWER, ['the core of the original starts no module'], about)
+    if _ways(original, again) or _traces(original, again):
+        return Answer(NO_ANSWER, ['the runs of the original are not the same twice'], about)
+    if changed.core_file != original.core_file:
+        reason = 'its core is not the one of the original, which can not be found any more'
+        return Answer(NO_ANSWER, [reason], about)
+    if changed.volumes != original.volumes:
+        reason = 'its volumes with modules are not those of the original, and nobody knows what the core would be told'
+        return Answer(NO_ANSWER, [reason], about)
+    ways = _ways(original, changed)
+    if ways:
+        return Answer(DIFFERENT, ways, about)
+    traces = _traces(original, changed)
+    if traces:
+        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about)
+    if changed.boot_mode is None:
+        return Answer(NO_ANSWER, ['the core does not say its boot mode at the end'], about)
+    if not all_read:
+        return Answer(NO_ANSWER, ['all goes on as before, but no module read all of the changed bytes'], about)
+    return Answer(SAME, [], about)
+
+
+def _about_places(run, where):
+    """(a sentence about each place, whether modules read all changed bytes)"""
+    lines, all_read = [], True
+    for (start, end, changed), read in zip(where, run.reads):
+        count = sum(changed)
+        done = sum(a & b for a, b in zip(changed, read.done))
+        others = sum(a & b & ~c for a, b, c in zip(changed, read.copied, read.done))
+        all_read = all_read and done == count
+        line = '%d changed byte%s at %Xh' % (count, '' if count == 1 else 's', start)
+        if end - start > 1:
+            line += ' to %Xh' % end
+        # The core and unknown code are no modules
+        no_modules = [name for guid, name in ((run.core, 'the core'), (None, 'unknown code')) if guid in read.by]
+        if not read.is_visible:
+            line += ', at no address'
+        elif not done and not others:
+            line += ', read by nobody'
+        elif not done:
+            line += ', read only by ' + ' and '.join(no_modules)
+        else:
+            line += ', of which %d were read, by ' % done if done < count else ', read by '
+            line += _listed([name_of(run, guid) for guid in read.by if guid not in (None, run.core)])
+            if others:
+                line += ', and %d only by %s' % (others, ' and '.join(no_modules))
+        lines.append(line)
+    return lines, all_read
+
+
+def _listed(names):
+    more = len(names) - MOST_NAMED
+    return ', '.join(names[:MOST_NAMED]) + (' and %d more' % more if more > 0 else '')
+
+
+def name_of(run, guid):
+    """The name that the image gives to a file, or else its GUID"""
+    return run.names.get(guid) or guids.named(guid)
+
+
+def boot_mode_text(mode):
+    if mode is None:
+        return 'no boot mode'
+    return 'boot mode %Xh' % mode + (' (%s)' % BOOT_MODES[mode] if mode in BOOT_MODES else '')
+
+
+def ending_text(run):
+    """How a run ended, and in whose code"""
+    where = name_of(run, run.owner) if run.owner else 'unknown code'
+    return '%s in %s, %s' % (run.ending.kind, where, run.ending.reason or 'with %Xh' % run.ending.value)
+
+
+def _ways(original, changed):
+    """The sentences that say how the two runs went different ways"""
+    found = []
+    if changed.boot_mode != original.boot_mode and None not in (changed.boot_mode, original.boot_mode):
+        found.append('%s instead of %s' % (boot_mode_text(changed.boot_mode),
+                                           boot_mode_text(original.boot_mode).replace('boot mode ', '')))
+    if changed.has_memory != original.has_memory:
+        found.append('the core has %s memory' % ('now' if changed.has_memory else 'no'))
+    found += _other_modules(original, changed)
+    if changed.codes != original.codes:
+        at = next((i for i, (a, b) in enumerate(zip(original.codes, changed.codes)) if a != b),
+                  min(len(original.codes), len(changed.codes)))
+        now, before = ('%Xh' % codes[at][1] if at < len(codes) else 'nothing more'
+                       for codes in (changed.codes, original.codes))
+        found.append('port 80h shows %s instead of %s' % (now, before))
+    is_elsewhere = None not in (changed.owner, original.owner) and changed.owner != original.owner
+    if changed.ending.kind != original.ending.kind or is_elsewhere:
+        where = name_of(changed, changed.owner) if changed.owner else 'unknown code'
+        found.append('it ends in %s with a %s: %s' % (where, changed.ending.kind, changed.ending.reason))
+    return found
+
+
+def _other_modules(original, changed):
+    before, after = collections.Counter(original.started), collections.Counter(changed.started)
+    gone, new = before - after, after - before
+    moved = [guid for guid, where in gone if any(guid == one and where != place for one, place in new)]
+    found = ['%s starts in the %s, and not in the %s' % (name_of(changed, guid), after_it, before_it)
+             for guid in moved[:MOST_NAMED] for (one, after_it) in new for (other, before_it) in gone
+             if one == other == guid]
+    counts = [collections.Counter(guid for guid, _ in run.started) for run in (changed, original)]
+    more_or_less = [guid for guid in dict.fromkeys(guid for guid, _ in (*gone, *new))
+                    if guid not in moved and all(count[guid] for count in counts)]
+    for guid in more_or_less[:MOST_NAMED]:
+        now, was = (count[guid] for count in counts)
+        found.append('%s starts %d time%s instead of %d' % (name_of(changed, guid), now, '' if now == 1 else 's', was))
+    for run, starts, one, more in ((original, gone, "%s doesn't start", "%d more modules don't start"),
+                                   (changed, new, '%s starts, and did not before',
+                                    '%d more modules start that did not before')):
+        names = [name_of(run, start[0]) for start in dict.fromkeys(run.started)
+                 if starts[start] and start[0] not in (*moved, *more_or_less)]
+        found += [one % name for name in names[:MOST_NAMED]]
+        if len(names) > MOST_NAMED:
+            found.append(more % (len(names) - MOST_NAMED))
+    if not found and original.started != changed.started:
+        found.append('the modules start in another order')
+    return found
+
+
+def _traces(original, changed):
+    """The sentences about what was not the same without another way of the whole run"""
+    found = _changed_hobs(original, changed)
+    for run, other, text in ((changed, original, 'code of %s runs that did not run before'),
+                             (original, changed, 'code of %s does not run any more')):
+        owners = dict.fromkeys(_place_of(run, address) for address in _only_in(run.code, other.code))
+        if owners:
+            found.append(text % _listed(list(owners)))
+    if original.returned != changed.returned:
+        now, before = dict(changed.returned), dict(original.returned)
+        others = [guid for guid in now if guid in before and now[guid] != before[guid]]
+        found += ['%s returns %Xh instead of %Xh' % (name_of(changed, guid), now[guid], before[guid])
+                  for guid in others[:MOST_NAMED]] or ['the modules do not return the same']
+    names = [name for name in dict.fromkeys((*original.written, *changed.written))
+             if original.written.get(name) != changed.written.get(name)]
+    if names:
+        found.append('something else is written to ' + _listed(names))
+    return found
+
+
+def _only_in(first, second):
+    """The addresses of the blocks of code in the first set that aren't in blocks of the second one, one after another.
+    The engine doesn't always begin and end its blocks at the same places"""
+    ran = []  # The blocks of the second set, with those that touch each other as one
+    for address, size in sorted(second) if first != second else ():
+        if ran and address <= ran[-1][1]:
+            ran[-1][1] = max(ran[-1][1], address + size)
+        else:
+            ran.append([address, address + size])
+    starts = [start for start, _ in ran]
+    for address, size in sorted(first - second):
+        at = bisect.bisect_right(starts, address) - 1
+        if at < 0 or address + size > ran[at][1]:
+            yield address
+
+
+def _place_of(run, address):
+    """Whose code is at an address, for people"""
+    found = next((one.guid for one in run.places if one.start <= address < one.start + one.size), None)
+    return name_of(run, found) if found else 'an unknown file at %Xh' % (address // PIECE * PIECE)
+
+
+def _changed_hobs(original, changed):
+    """The sentences about HOBs that only one of the runs left, or left with another content"""
+    before, after = collections.Counter(original.hobs), collections.Counter(changed.hobs)
+    names = dict.fromkeys(_name_of_hob(*hob) for hob in (*(before - after), *(after - before)))
+    return ['another content of %s' % _listed(list(names))] if names else []
+
+
+def _name_of_hob(kind, content):
+    if kind == hobs.GUID_KIND and len(content) >= 16:
+        return 'the HOB ' + guids.named(str(uuid.UUID(bytes_le=content[:16])).upper())
+    return 'a HOB of the type %Xh' % kind

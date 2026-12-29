@@ -11,7 +11,7 @@ import sys
 import threading
 import uuid
 
-from uefiemulate import dxe, events, pei, report, smm, tree, utef_lines, volumes
+from uefiemulate import compare, core, dxe, events, guids, pei, phase, report, smm, tree, utef_lines, volumes
 from uefiemulate.report import WRONG
 
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
@@ -22,6 +22,8 @@ VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace(
 KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
 MOST_SECONDS = 24 * 60 * 60
+CORE_SECONDS = 300  # For a run of a PEI core, if the user wants no other time. Some hash the whole flash more than once
+NO_ANSWER = 3  # The exit code of pei-core if no image is different, and one has no answer
 INTERRUPTED = 130  # The exit code after Ctrl-C, as a shell has it
 
 # What the user named, with what is around it. line is what a stream says about the module, and problems are sentences
@@ -33,6 +35,13 @@ Exit code: 0 if it and all its notifications returned without an error, 2 if not
 that can't be used.'''
 EPILOG = '''All numbers but the seconds are hexadecimal: 1A0, 0x1A0 and 1A0h are the same. What nobody
 describes is 0 or missing for the module, and the output says so.'''
+
+
+CORE_DESCRIPTION = '''Runs the PEI core of an image, which starts the modules of the image by itself. Modules that wait
+for hardware are left out, and a stand-in takes the place of the one that makes the memory work. Changed images run in
+the same way as the original, and the answer for each is one of these: same, different, or no answer.
+Exit code: 2 if an image is different, 3 if none is and one has no answer, 0 if all are the same, and 1 for wrong
+arguments and files that can't be used. Without a changed image, 0 if the core got its memory, and 3 if not.'''
 
 
 class Unusable(Exception):
@@ -142,7 +151,30 @@ The handlers that it registers are listed. None of them is called unless --smi a
         add_driver_options(one)
         if kind == 'smm':
             add_call_options(one)
+    one = kinds.add_parser('pei-core', help='run the PEI core of an image, and compare changed images',
+                           description=CORE_DESCRIPTION, epilog=EPILOG)
+    add_core_options(one)
     return top
+
+
+def add_core_options(one):
+    one.add_argument('original', help='a firmware image, whose end is at 4 GB for the processor')
+    one.add_argument('--changed', action='append', default=[], metavar='IMAGE', help='a changed copy of the image')
+    one.add_argument('--leave-out', type=guid, action='append', default=[], metavar='GUID',
+                     help='a module that only returns 0. Others are still looked for')
+    one.add_argument('--memory-at', type=guid, metavar='GUID',
+                     help='the module whose place the stand-in for the memory training takes')
+    add_registers(one)
+    one.add_argument('--seconds', type=seconds, default=CORE_SECONDS, help='for each run, %d if not given'
+                     % CORE_SECONDS)
+    one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
+    one.add_argument('--utef', action='store_true', help=argparse.SUPPRESS)  # It is refused, with a reason
+
+
+def add_registers(one):
+    for name, what in (('msr', 'an MSR'), ('port', 'an I/O port'), ('memory', 'a register at an address')):
+        one.add_argument('--' + name, type=setting, action='append', default=[], metavar='N=VALUE',
+                         help='the value of ' + what)
 
 
 def add_call_options(one):
@@ -176,9 +208,7 @@ def add_options(one, interface):
     one.add_argument('module', help='a PE32 or TE file, or the GUID of a file in the image')
     one.add_argument('--image', help='a firmware image, whose end is at 4 GB for the module')
     one.add_argument('--at', type=number, metavar='ADDRESS', help='where in memory the module is')
-    for name, what in (('msr', 'an MSR'), ('port', 'an I/O port'), ('memory', 'a register at an address')):
-        one.add_argument('--' + name, type=setting, action='append', default=[], metavar='N=VALUE',
-                         help='the value of ' + what)
+    add_registers(one)
     one.add_argument('--stand-in', type=stand_in, action='append', default=[], metavar='GUID[=STATUS]',
                      help='give the module this %s, with' % interface +
                      ' functions that only return the status')
@@ -286,8 +316,85 @@ def runner_of(a, found, log):
     return runner(found.image, dxe.Options(**options), log, found.files)
 
 
+def compare_images(a):
+    """Runs the PEI core of the original and of each changed image, and prints what is different"""
+    if a.utef:
+        raise Unusable('pei-core has no output in UTEF yet')
+    if a.memory_at in a.leave_out:
+        raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
+    original, changed = read(a.original), [(path, read(path)) for path in a.changed]
+    for path, content in changed:
+        if len(content) != len(original):
+            raise Unusable('%s has another size than the original, %Xh bytes instead of %Xh'
+                           % (path, len(content), len(original)), report.WRONG_FILE)
+
+    def log(line):
+        if a.log:
+            print(line, file=sys.stderr)
+
+    def run_core(image, setup, places=()):
+        runner = core.Core(image, options, log, setup, places)
+        try:
+            return runner.run()
+        finally:
+            runner.close()
+    try:
+        options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), seconds=a.seconds)
+        known = core.Core(original, options, log).modules()
+        with ended_by_interrupt():
+            setup = core.find_setup(original, options, log, a.leave_out, a.memory_at)
+            first = run_core(original, setup)
+            known |= {guid for guid, _ in first.started}  # Also those in packed volumes
+            for guid in (*a.leave_out, *([a.memory_at] if a.memory_at else [])):
+                if guid not in known:
+                    raise Unusable("%s isn't a module that the core finds in the image" % guid)
+            print('\n'.join(core_lines(first, setup)), flush=True)
+            again, words = run_core(original, setup) if changed else None, []
+            for path, content in changed:
+                where = compare.places(original, content)
+                if not where:
+                    answer = compare.Answer(compare.SAME, ['it is the same as the original'], [])
+                else:
+                    try:
+                        changed_run = run_core(content, setup, where)
+                    except core.NoCore as error:
+                        answer = compare.Answer(compare.NO_ANSWER, [str(error)], [])
+                    else:
+                        setup = core.learned(setup, changed_run)._replace(seconds=setup.seconds)
+                        answer = compare.answer(first, again, changed_run, where)
+                words.append(answer.word)
+                lines = ['%s: %s' % (path, answer.word.upper()), *answer.reasons, *answer.places]
+                print('\n  '.join(lines), flush=True)
+    except core.NoCore as error:
+        raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
+    except ValueError as error:
+        raise Unusable(error) from None
+    if compare.DIFFERENT in words:
+        return report.ENDED_OTHERWISE
+    return NO_ANSWER if compare.NO_ANSWER in words or not changed and not first.has_memory else report.RETURNED
+
+
+def core_lines(run, setup):
+    """What the core of the original did, and what was not its own work"""
+    def named(guid):
+        name = run.names.get(guid)
+        return '%s %s' % (name, guid) if name else guids.named(guid)
+    lines = ['Original: %d modules started, %s, %s, ended: %s' % (
+        len({guid for guid, _ in run.started}), 'memory installed' if run.has_memory else 'no memory',
+        compare.boot_mode_text(run.boot_mode), compare.ending_text(run))]
+    if setup.training:
+        lines.append('Replaced: %s, by a stand-in that installs memory' % named(setup.training))
+    reasons = dict(setup.reasons)
+    lines += ['Left out: %s, as %s' % (named(guid), reasons.get(guid, 'the user wants it')) for guid in setup.left_out]
+    if run.made_up:
+        lines.append('Made up: %d registers and other things, which --log names' % len(run.made_up))
+    return lines
+
+
 def run(arguments):
     a = parser().parse_args(arguments)
+    if a.kind == 'pei-core':
+        return compare_images(a)
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')

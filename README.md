@@ -6,7 +6,9 @@ without a board, and for asking the code of a firmware what it thinks about a ch
 PEI modules, DXE drivers and SMM drivers work, 32-bit and 64-bit ones. The SMI handlers that an SMM driver registers are
 listed, and called only when the command asks for one with `--smi`.
 
-It doesn't start a whole firmware or an operating system. QEMU does that.
+It can also run the PEI core of an image, which starts the modules of the image by itself, and compare what it does with
+a changed copy of the image, see [Comparing images](#comparing-images). It doesn't start a whole firmware or an
+operating system. QEMU does that.
 
 ## Installing
 
@@ -147,6 +149,56 @@ drivers before it. Ctrl-C ends the run, but without a result.
 
 No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a tree of the
 image, the output says "Depends on: unknown" instead.
+
+## Comparing images
+
+```
+python3 -m uefiemulate pei-core original.bin --changed new.bin
+```
+
+This runs the PEI core of the original image, and then that of each changed one in the same way. So the firmware itself
+says whether it takes a change, before the image is on a board. The answer for each changed image is one of these:
+
+- **DIFFERENT:** other modules start, or in another order, the boot mode or a code on port 80h is another one, or the
+  run ends in another way. Many firmwares go to recovery, boot mode 20h, when a hash doesn't fit.
+- **SAME:** nothing of that, and modules of the image read each changed byte. The same code ran, the modules returned
+  the same, and the same values went to ports, MSRs and registers and into the HOBs. So nothing shows that a module
+  found something else in the changed bytes.
+- **NO ANSWER:** everything else, with the reason. Mostly no module read the changed bytes. What only the core reads
+  doesn't count, as it can copy a whole volume without a check. If other code ran, or something else was written, that
+  can be a verdict, but it can also just come from the other data. There is no answer either if a run took too long.
+
+Below the answer are the changed bytes, by their places in the image, and what read them.
+
+SAME doesn't say that the image starts on a board, only that its PEI phase took the same way here. The checks that come
+before PEI, by the processor or a security processor, and those of the DXE phase are not part of it. A module can also
+only note in memory what it found, for a later phase, and that isn't seen.
+
+A core can't run without a board as it is, so the original is tried first until most of its modules start:
+
+- **A module that never comes back,** mostly as it waits for hardware, is left out: it returns 0 at once.
+- **The module that makes the memory work** is replaced by a stand-in, which tells the core of 256 MB of memory.
+- **The handoff** from the code before the core is made up, in the form that the core takes.
+
+The output names the modules that were left out or replaced, and a check that one of them would have made is missing.
+The changed images run with the same choice, so a module that hangs only with a changed image is not left out. Then the
+answer is DIFFERENT, or NO ANSWER if the time was over first. Random numbers are the same in each run. All of this can
+take some minutes.
+
+| Option | What it does |
+|---|---|
+| `--changed IMAGE` | a changed copy of the image, of the same size. Can be given more than once |
+| `--leave-out GUID` | leaves this module out, besides those that are found. Can be given more than once |
+| `--memory-at GUID` | the module that the stand-in for the memory replaces |
+| `--msr`, `--port`, `--memory`, `--log` | as for a single module |
+| `--seconds N` | how long each run may take, 300 if not given. The runs that look for modules to leave out get 40 at most |
+
+Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
+
+The core has to be in a volume that isn't packed. The registers with values that fit a board are those of DXE drivers,
+see below. The exit code is 2 if an image is different, 3 if none is and one has no answer, 0 if all are the same, and 1
+for wrong arguments and files that can't be used. Without `--changed` it is 0 if the core got its memory, and 3 if not.
+There is no output in UTEF yet.
 
 ## What the result means
 
