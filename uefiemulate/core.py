@@ -4,7 +4,6 @@ import collections
 import dataclasses
 import random
 import re
-import struct
 import uuid
 
 import unicorn

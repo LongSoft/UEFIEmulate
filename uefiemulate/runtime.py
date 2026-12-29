@@ -4,7 +4,7 @@ import struct
 import uuid
 
 from uefiemulate.phase import (INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SECURITY_VIOLATION, SUCCESS, UNSUPPORTED,
-                               KeptOnce, Service)
+                               Service)
 
 # Attributes of a variable
 AT_BOOT, AT_RUNTIME, COUNTED, SIGNED, APPEND, NEWLY_SIGNED = 0x02, 0x04, 0x10, 0x20, 0x40, 0x80

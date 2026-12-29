@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """One processor with its memory, on which functions of a module run. What a real machine would have and this one
 doesn't is made up, and each such place is named in `made_up`"""
-import bisect
 import collections
 import contextlib
 import gc

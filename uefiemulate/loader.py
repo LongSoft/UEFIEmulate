@@ -30,40 +30,50 @@ class DamagedModule(ValueError):
 
 class _Headers:
     """What PE and TE files say in different places. `moved` is how far everything stands in front of the place that
-    the headers of a TE file state"""
+    the headers of a TE file state. sections has the (address, size, size in the file, place in the file) of each one,
+    `end` is where the last of them ends in memory, and `size` is what the module takes there. Raises struct.error if
+    the data ends too early"""
     def __init__(self, data):
-        self.moved = 0
+        self.moved = self.size = 0
         self.is_te = data[:2] == b'VZ'
         if self.is_te:
-            self.read_te(data)
+            at, count = self.read_te(data)
         elif data[:2] == b'MZ':
-            self.read_pe(data)
+            at, count = self.read_pe(data)
         else:
             raise DamagedModule('it starts with neither MZ nor VZ')
+        self.sections = [self.section(data, at + i * SECTION_HEADER.size) for i in range(count)]
+        self.end = max([address + size for address, size, _, _ in self.sections], default=0)
+        self.size = self.size or self.end  # A TE file doesn't say it
+
+    def section(self, data, at):
+        size, address, file_size, place = SECTION_HEADER.unpack_from(data, at)[1:5]
+        size = size or file_size  # Old tools leave the size in memory out
+        return address, size, min(file_size, size), place - self.moved
 
     def read_te(self, data):
+        """(where the headers of the sections are, how many there are)"""
         fields = TE_HEADER.unpack_from(data)
         self.bits = bits_of(fields[1])
-        self.section_count, self.subsystem, stripped = fields[2:5]
+        count, self.subsystem, stripped = fields[2:5]
         self.entry, self.base = fields[5], fields[7]
         self.relocations = fields[8:10]
         self.is_fixed = self.relocations == (0, 0)
-        self.sections = TE_HEADER.size
         if stripped < TE_HEADER.size:
             raise DamagedModule('it says that %Xh bytes were left out, which is less than its header' % stripped)
         self.moved = stripped - TE_HEADER.size
-        self.size = None  # Only the sections say it
-        self.headers_size = self.moved + self.sections + self.section_count * SECTION_HEADER.size
+        self.headers_size = stripped + count * SECTION_HEADER.size
+        return TE_HEADER.size, count
 
     def read_pe(self, data):
+        """The same"""
         start = struct.unpack_from('<I', data, 0x3C)[0]
         if data[start:start + 4] != PE_SIGNATURE:
             raise DamagedModule('it has no PE header')
-        machine, self.section_count, _, _, _, optional_size, marks = FILE_HEADER.unpack_from(data, start + 4)
+        machine, count, _, _, _, optional_size, marks = FILE_HEADER.unpack_from(data, start + 4)
         self.is_fixed = bool(marks & RELOCATIONS_REMOVED)
         self.bits = bits_of(machine)
         optional = start + 4 + FILE_HEADER.size
-        self.sections = optional + optional_size
         kind = struct.unpack_from('<H', data, optional)[0]
         if kind != {32: PE32, 64: PE32_PLUS}[self.bits]:
             raise DamagedModule('its header is of the kind %Xh, which its processor does not have' % kind)
@@ -77,6 +87,7 @@ class _Headers:
         self.relocations = (0, 0)
         if struct.unpack_from('<I', data, directories - 4)[0] > RELOCATION_DIRECTORY:
             self.relocations = struct.unpack_from('<2I', data, directories + 8 * RELOCATION_DIRECTORY)
+        return optional + optional_size, count
 
 
 def bits_of(machine):
@@ -88,28 +99,21 @@ def bits_of(machine):
 def _content(data, headers):
     """The bytes as they lie in memory, and whether each section is where it is in the file. A TE file starts where its
     header would be, had nothing been left out"""
-    sections = []
-    for i in range(headers.section_count):
-        fields = SECTION_HEADER.unpack_from(data, headers.sections + i * SECTION_HEADER.size)
-        size, address, file_size, place = fields[1:5]
-        # Old tools leave the size in memory out
-        sections.append((address, size or file_size, min(file_size, size or file_size), place - headers.moved))
-    end = max([address + size for address, size, _, _ in sections], default=0)
-    size = max(headers.size or end, headers.headers_size)
-    if end > size or size > MAX_SIZE:
-        raise DamagedModule('it would take %Xh bytes of memory' % max(end, size))
-    if sum(file_size for _, _, file_size, _ in sections) > MOST_COPIED * size:
+    size = max(headers.size, headers.headers_size)
+    if headers.end > size or size > MAX_SIZE:
+        raise DamagedModule('it would take %Xh bytes of memory' % max(headers.end, size))
+    if sum(file_size for _, _, file_size, _ in headers.sections) > MOST_COPIED * size:
         raise DamagedModule('its sections lie over each other')
     content = bytearray(size)
     header_bytes = data[:headers.headers_size - headers.moved]
     content[headers.moved:headers.moved + len(header_bytes)] = header_bytes
-    for address, _, file_size, place in sections:
+    for address, _, file_size, place in headers.sections:
         if file_size == 0:
             continue
         if place < 0 or place + file_size > len(data):
             raise DamagedModule('a section lies outside of the file')
         content[address:address + file_size] = data[place:place + file_size]
-    return content, all(address == place + headers.moved for address, _, size, place in sections if size)
+    return content, all(address == place + headers.moved for address, _, size, place in headers.sections if size)
 
 
 def _relocate(content, directory, distance):
@@ -148,12 +152,9 @@ def entry_and_size(data):
     in memory, both from the headers on. None if these are no headers"""
     try:
         headers = _Headers(data)
-        sections = [SECTION_HEADER.unpack_from(data, headers.sections + i * SECTION_HEADER.size)
-                    for i in range(headers.section_count)]
     except (DamagedModule, struct.error):
         return None
-    end = headers.size or max([address + size for _, size, address, *_ in sections], default=0)
-    return headers.entry - headers.moved, end - headers.moved
+    return headers.entry - headers.moved, headers.size - headers.moved
 
 
 def without_address(data):

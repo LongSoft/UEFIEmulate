@@ -111,6 +111,24 @@ class Loader(unittest.TestCase):
             struct.pack_into('<I', other, place, struct.unpack_from('<I', file, place)[0] + 0x200)
             self.assertFalse(loader.load(bytes(other)).is_flat)
 
+    def test_headers_in_memory(self):
+        """They say as much as the file does, also if an old tool left the sizes in memory out"""
+        for bits, file in self.files.items():
+            for data in (file, modules.terse(file)):
+                is_te = data[:2] == b'VZ'
+                header = 0 if is_te else struct.unpack_from('<I', data, 0x3C)[0]
+                table = 40 if is_te else header + 24 + struct.unpack_from('<H', data, header + 20)[0]
+                old = bytearray(data)
+                for i in range(data[4] if is_te else data[header + 6]):
+                    struct.pack_into('<I', old, table + 40 * i + 8, 0)
+                for one in (data, bytes(old)):
+                    module = loader.load(one)
+                    with self.subTest(bits=bits, is_te=is_te, is_old=one != data):
+                        self.assertEqual(loader.entry_and_size(one[:0x1000]),
+                                         (module.entry - module.file, module.base + len(module.content) - module.file))
+        self.assertIsNone(loader.entry_and_size(self.files[64][:0x100]))
+        self.assertIsNone(loader.entry_and_size(bytes(0x1000)))
+
     def test_nothing_to_relocate(self):
         """The file has no relocations either, but nobody has removed them"""
         file = modules.build('size entry(void) { return 7; }', 32, 0x500000)
