@@ -1328,6 +1328,36 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         path = self.file('module.efi', self.module('return 0;'))
         self.assertEqual(self.run_it(path, '--total-seconds', '60')[0], 0)
 
+    def test_total_seconds_that_nobody_gave(self):
+        """There is a limit all the same. It leaves room for some calls that take all of their time"""
+        path = self.file('module.efi', self.module('for (volatile u32 i = 0; ; i++) if (i == 0xFFFFFFFF) return 0;'))
+        with unittest.mock.patch.object(command, 'TOTAL_SECONDS', 0.5):
+            for given, text in ((['--seconds', '0.01'], 'still running after 0.01 s'),
+                                (['--seconds', '20', '--total-seconds', '0.3'], 'the time for the whole run was over')):
+                self.assertIn(text, self.run_it(path, *given)[1])
+            ends = []
+            for given in ([], ['--seconds', '0.01'], ['--seconds', '20'], ['--seconds', '20', '--total-seconds', '3']):
+                a = command.parser().parse_args(['pei', path, *given])
+                ends.append(round(command.end_of(a) - time.monotonic(), 1))
+        self.assertEqual(ends, [600, 0.5, 200, 3])
+
+    def test_each_changed_image_has_its_own_time(self):
+        """Many of them take no answer from the last ones, unless the user has a limit for all"""
+        image = images.volume([images.file(ONE, images.PEIM, images.section(images.PE32, self.module('return 0;')))],
+                              0x8000)
+        path, limits, start = self.file('image.bin', image), [], pei.Pei.__init__
+
+        def init(runner, image, options, *arguments):
+            limits.append(options.until)
+            time.sleep(0.02)
+            start(runner, image, options, *arguments)
+        for given, is_same in (([], False), (['--total-seconds', '60'], True)):
+            limits.clear()
+            with unittest.mock.patch.object(pei.Pei, '__init__', init):
+                self.run_it(ONE, '--image', path, '--flip', '7000', '--flip', '7001', *given)
+            self.assertEqual(len(limits), 4)  # The original once more for the comparison
+            self.assertEqual(max(limits) - min(limits) < 0.015, is_same, limits)
+
     def test_too_many_seconds(self):
         path = self.file('module.efi', self.module('return 0;'))
         for text in ('1e10', '86401', 'nan', '-1', '0'):

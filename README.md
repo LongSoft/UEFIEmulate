@@ -56,7 +56,7 @@ an item of a type that the emulator doesn't know yet, if it is a file, a section
 | `--stand-in GUID=reset` | the same, but its functions ask for a reset, which ends the run. So does the real `EFI_PEI_RESET_PPI`, `EF398D58-9DFD-4103-BF94-78C6F4FE712F`. With a status instead, a module can go on behind a reset, and look as if nothing was wrong |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take, a day (86400) at most |
-| `--total-seconds N` | how long all of it may take together, with the drivers that the module depends on. The run ends at the limit then, with a result. The time that UEFIExtract takes for the image isn't in it. No limit if not given |
+| `--total-seconds N` | how long all of it may take together, with the drivers that the module depends on. The run ends at the limit then, with a result. The time that UEFIExtract takes for the image isn't in it. If not given, the original and each changed image have an hour of their own, or ten times `--seconds` if that is more |
 | `--log` | prints on stderr what happens on the way |
 | `--uefiextract PROGRAM` | where UEFIExtract is. A name without a folder is looked for in the path of programs, and then in the current folder |
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |
@@ -256,7 +256,7 @@ take some minutes.
 | `--memory-at GUID` | the module that the stand-in for the memory replaces |
 | `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |
 | `--seconds N` | how long each run may take, 300 if not given. The runs that look for modules to leave out get 40 at most |
-| `--total-seconds N` | how long all runs may take together. The images that are left then have no answer. No limit if not given |
+| `--total-seconds N` | how long all runs may take together. The images that are left then have no answer. If not given, the original and each changed image have an hour of their own, or ten times `--seconds` if that is more |
 
 Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
 

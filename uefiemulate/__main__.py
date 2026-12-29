@@ -3,6 +3,7 @@
 import argparse
 import collections
 import contextlib
+import dataclasses
 import itertools
 import os
 import re
@@ -26,6 +27,8 @@ KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system 
 MOST_PROBLEMS = 5  # That are printed without --log
 MOST_SECONDS = 24 * 60 * 60
 MOST_COMPARED = 10  # Files with other code under the same GUID. Each can take 128 MB of memory
+# For all runs of an image if the user has no limit for them, and so many times --seconds if that is more
+TOTAL_SECONDS, TOTAL_CALLS = 60 * 60, 10
 TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
                           [])
 NOTHING_CHANGED = '--control needs a changed image, with --changed or --flip'
@@ -215,7 +218,8 @@ def add_image_options(one):
 
 
 def add_total(one, what):
-    one.add_argument('--total-seconds', type=seconds, metavar='SECONDS', help='for %s; no limit if not given' % what)
+    one.add_argument('--total-seconds', type=seconds, metavar='SECONDS', help='for %s. If not given, it is an hour '
+                     'for each image, or %d times --seconds if that is more' % (what, TOTAL_CALLS))
 
 
 def add_registers(one):
@@ -404,8 +408,8 @@ def show(problems, is_all):
 
 
 def end_of(a):
-    """When all runs are over, counted from now"""
-    return time.monotonic() + (a.total_seconds or float('inf'))
+    """When all runs are over, counted from now. Without a limit by the user, each image has its own"""
+    return time.monotonic() + (a.total_seconds or max(TOTAL_SECONDS, TOTAL_CALLS * a.seconds))
 
 
 def runner_of(a, found, log):
@@ -469,6 +473,7 @@ def compare_images(a):
                 setup = core.learned(setup, changed_run)._replace(seconds=setup.seconds)
                 return compare.answer(first, again, changed_run, where)
             for path, content in others:
+                options = options if a.total_seconds else dataclasses.replace(options, until=end_of(a))
                 where = compare.places(original, content)
                 if not where:
                     answer = compare.Answer(compare.SAME, ['it is the same as the original'], [])
@@ -511,6 +516,7 @@ def compare_runs(a, found, first):
             return compare.Answer(compare.NO_ANSWER, [str(error)], [])
     copies = ((path, copy_of(path, found.image)) for path in a.changed)
     for path, content in itertools.chain(copies, flipped(found.image, a.image, a.flip)):
+        a.until = a.until if a.total_seconds else end_of(a)
         answer = controlled(a, found.image, content, compare.places(found.image, content), ask)
         words.append(answer.word)
         show_answer(path, answer)

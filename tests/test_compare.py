@@ -430,6 +430,21 @@ class Command(unittest.TestCase):
         self.assertIn('Original: 3 modules started', out)
         self.assertIn('%s: NO ANSWER\n  %s\n%s: SAME\n' % (paths[1], reason, paths[2]), out)
 
+    def test_each_image_has_its_own_time(self):
+        """As for a single module: a limit for all is only there if the user wants one"""
+        given = self.file('original.bin', self.image), '--leave-out', ONE, '--memory-at', TWO
+        places = [x for i in range(3) for x in ('--flip', '%X' % (self.PLACE + i))]
+        limits, start = [], core.Core.__init__
+
+        def init(runner, image, options, *arguments):
+            limits.append(options.until)
+            start(runner, image, options, *arguments)
+        for more, count in (([], 4), (['--total-seconds', '300'], 1)):
+            limits.clear()
+            with mock.patch.object(core.Core, '__init__', init):
+                self.assertEqual(self.run_it(*given, *places, *more)[0], 2)
+            self.assertEqual(len(set(limits)), count)
+
     def test_flipped_byte_and_no_memory(self):
         """Then the exit code is that of the answer, as with --changed"""
         given, real = (self.file('original.bin', self.image), '--leave-out', ONE, '--memory-at', TWO), core.Core.run
