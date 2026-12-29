@@ -80,10 +80,12 @@ def processor_setting(text):
 
 
 def stand_in(text):
-    """(GUID, status) for a PPI"""
+    """(GUID, status) for a PPI, or RESET as the status"""
     name, sign, status = text.partition('=')
     if not GUID.fullmatch(name):
         raise argparse.ArgumentTypeError('%r is no GUID' % name)
+    if status.lower() == phase.RESET:
+        return name.upper(), phase.RESET
     return name.upper(), number(status) if sign else 0
 
 

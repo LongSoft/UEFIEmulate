@@ -24,6 +24,7 @@ MOST_LIVING = 100000  # Events, and protocols on handles, that are there at one 
 REGISTERS = 0xC0000000  # From here on up to 4 GB is only what the chipset puts there, but for the flash
 STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
 MOST_LOGGED_CALLS = 100  # Calls of one stand-in function that are logged. The others are left out of the log
+RESET = 'reset'  # What the functions of a stand-in do, instead of a status: they ask for a reset
 WIDTHS = (1, 2, 4, 8)
 GUID_SIZE = 16
 LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32, 'cpuid': 1 << 32}  # The numbers of registers end there
@@ -45,7 +46,7 @@ class Options:
     ports: dict = dataclasses.field(default_factory=dict)  # {number: value}, as the next two
     msrs: dict = dataclasses.field(default_factory=dict)
     memory: dict = dataclasses.field(default_factory=dict)
-    # {GUID of an interface: the status that its functions give, or answer(number of the function, arguments)}
+    # {GUID of an interface: the status that its functions give, RESET, or answer(number of the function, arguments)}
     stand_ins: dict = dataclasses.field(default_factory=dict)
     seconds: float = 60  # For the entry, and for each notification
     address: int = None  # Where the module is, if not where the emulator puts it
@@ -254,6 +255,8 @@ class Phase:
                 elif calls[0] == MOST_LOGGED_CALLS + 1:
                     self.lines.append('%s is called again and again: the calls after %d are not logged'
                                       % (name, MOST_LOGGED_CALLS))
+                if answer == RESET:
+                    return self._reset()
                 return answer(number, arguments) if callable(answer) else answer
             self.machine.put(interface + i * size, self._new_function(name, work))
         self.lines.append('the %s %s is a stand-in' % (self.INTERFACE, guid))

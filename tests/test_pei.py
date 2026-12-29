@@ -706,6 +706,9 @@ class StandIns(Pei):
         def answer(number, arguments):
             asked.append((number, arguments[1]))
             return 10 * number + arguments[1]
+        for result in self.results(self.BODY, stand_ins={ONE: phase.RESET}):
+            self.assertEqual((result.ending.kind, result.ending.reason), ('reset', 'it asked for a reset'))
+            self.assertEqual(result.stand_ins, [ONE])
         for result in self.results(self.BODY, stand_ins={ONE: answer}):
             self.assertEqual((result.ending.value, result.stand_ins), (1 + 30 + 2, [ONE]))
         self.assertEqual(asked, [(0, 1), (3, 2)] * len(self.BITS))

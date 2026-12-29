@@ -47,7 +47,8 @@ if it is in the path of programs. Data that UEFIExtract can't unpack is named on
 |---|---|
 | `--msr N=VALUE`, `--port N=VALUE`, `--memory ADDRESS=VALUE` | the value of a register. One in memory can be anywhere that isn't taken |
 | `--cpuid FUNCTION=EAX,EBX,ECX,EDX` | what this function of CPUID gives, such as `--cpuid 1=40651`. The registers that are left out keep the values of the engine, and are still "Made up" |
-| `--stand-in GUID[=STATUS]` | gives the module a PPI or protocol whose functions only return the status |
+| `--stand-in GUID[=STATUS]` | gives the module a PPI or protocol whose functions only return the status, 0 if not given |
+| `--stand-in GUID=reset` | the same, but its functions ask for a reset, which ends the run. So does the real `EFI_PEI_RESET_PPI`, `EF398D58-9DFD-4103-BF94-78C6F4FE712F`. With a status instead, a module can go on behind a reset, and look as if nothing was wrong |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take, a day (86400) at most |
 | `--log` | prints on stderr what happens on the way |
