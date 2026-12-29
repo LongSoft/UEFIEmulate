@@ -14,6 +14,9 @@ import threading
 import time
 import uuid
 
+import unicorn
+
+import uefiemulate
 from uefiemulate import (compare, core, core_stream, dxe, events, guids, loader, pei, phase, report, smm, tree,
                          utef_lines, volumes)
 from uefiemulate.machine import AllOver
@@ -160,6 +163,8 @@ def seconds(text):
 
 def parser():
     top = Parser(prog='uefiemulate', description='Runs single UEFI modules on an emulated processor.')
+    top.add_argument('--version', action='version', version='UEFIEmulate %s with Unicorn %s' % (
+        uefiemulate.__version__, unicorn.__version__))
     kinds = top.add_subparsers(dest='kind', required=True, metavar='KIND', parser_class=Parser)
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
     add_options(one, 'PPI')

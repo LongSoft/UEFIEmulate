@@ -26,6 +26,8 @@ Then run it in this folder with `.venv/bin/python -m uefiemulate`. On Windows th
 `py -m venv .venv`, and the programs are in `.venv\Scripts` instead of `.venv/bin`. On Windows for ARM it has to be a
 Python for x64, as there is no package of `unicorn` for ARM.
 
+`--version` prints the version of UEFIEmulate and that of Unicorn, as a result depends on both.
+
 ## Running a module
 
 ```

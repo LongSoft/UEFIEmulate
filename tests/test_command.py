@@ -4,6 +4,7 @@ import io
 import itertools
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -293,6 +294,15 @@ class Command(unittest.TestCase):
         path = self.file('image.bin', self.twice(self.module('return 1;'), self.module('return 2;'))[0])
         _, _, errors = self.run_it(ONE, '--image', path, '--flip', '8100', '--flip', '8200')
         self.assertEqual(errors.count('more than one file'), 1)
+
+    def test_version(self):
+        """The one that is in the streams too, and that of the engine"""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ended:
+            command.main(['--version'])
+        self.assertEqual(ended.exception.code, 0)
+        self.assertRegex(out.getvalue(), r'^UEFIEmulate %s with Unicorn \d+(\.\d+)+\n$' %
+                         re.escape(uefiemulate.__version__))
 
     def test_image_with_many_damaged_volumes(self):
         """The user learns why it isn't used, whoever looks at it first"""
