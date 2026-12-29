@@ -12,7 +12,7 @@ import unittest.mock
 
 import images
 import trees
-from uefiemulate import tree, utef
+from uefiemulate import tree, utef, volumes
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -246,11 +246,17 @@ print(found.files[0].module, found.problems)
 
 class NewTypes(unittest.TestCase):
     """A later UEFIExtract has types of items that nobody knows here. What such an item could hide is named"""
-    def read(self, new, *files, known=(), **more):
+    def read(self, new, *files, known=(), other=(), **more):
         """The tree of these files, in which the items at the paths in `new` have other types, and nothing that only
-        the types of today have. Those at the paths in `known` stay as they are and get the fields in `more`"""
+        the types of today have. Those at the paths in `known` stay as they are and get the fields in `more`, and the
+        sections at the paths in `other` have no kind of section in their header"""
         content, data = trees.tree(images.volume(files, 0x10000))
         lines = [json.loads(line) for line in content.splitlines()]
+        data = bytearray(data)
+        for line in lines:
+            if line.get('path') in other:
+                data[line['at'] + 3] = 0
+        lines[0].update(data=trees.described(data), image=trees.described(data[:lines[0]['image']['size']]))
         for line in lines:
             item = line.get('item', line)  # A message points to one
             if item.get('path') in new:
@@ -259,7 +265,7 @@ class NewTypes(unittest.TestCase):
                     item.pop(name, None)
             if line.get('path') in known:
                 line.update(more)
-        return tree.read(b''.join(json.dumps(line).encode() + b'\n' for line in lines), data)
+        return tree.read(b''.join(json.dumps(line).encode() + b'\n' for line in lines), bytes(data))
 
     def test_file(self):
         """A driver in it is no file here"""
@@ -293,9 +299,32 @@ class NewTypes(unittest.TestCase):
                 self.assertEqual(len(found.problems), 1)
                 self.assertIn('kind-of-file', found.problems[0])
 
+    def test_items_without_fields(self):
+        """Their own headers tell what they are, whatever is known around them and in them"""
+        plain, alone = [driver(ONE, b'MZ one'), images.file(TWO, images.RAW, b'raw')], [driver(ONE, b'MZ one')]
+        packed = [images.file(ONE, images.DXE_DRIVER, images.packed(images.section(images.PE32, b'MZ one')))]
+        behind = [driver(ONE, b'\0\0\0\0MZ one')]  # The code has an item of its own then
+        for files, *paths in ((plain, '0.0.0.0'), (plain, '0.0.0', '0.0.0.0'), (plain, '0.0', '0.0.0', '0.0.0.0'),
+                              (alone, '0', '0.0', '0.0.0', '0.0.0.0'), (plain, '0.0.1'), (packed, '0.0.0.0.0'),
+                              (packed, '0.0.0.0', '0.0.0.0.0'), (behind, '0.0.0.0'), (behind, '0.0.0.0.1')):
+            with self.subTest(paths=paths):
+                problems = self.read({path: 'kind-of-%d' % path.count('.') for path in paths}, *files).problems
+                named = [text.split()[2] for text in problems]
+                self.assertEqual([path for path in named if path != '0'], [path for path in paths if path != '0'])
+
+    def test_large_section(self):
+        """Its size is in another place"""
+        section = images.section(images.PE32, b'MZ one', is_large=True)
+        found = self.read({'0.0.0.0': 'kind-of-section'}, images.file(ONE, images.DXE_DRIVER, section))
+        self.assertEqual([text.split()[2] for text in found.problems], ['0.0.0.0'])
+
     def test_nothing_to_miss(self):
         """An item without any of that is no problem, and so is one with a whole volume in it"""
-        self.assertEqual(self.read({'0.0.0.0.0': 'kind-of-gap'}, driver(ONE, b'\0\0\0\0MZ one')).problems, [])
+        for gap in (bytes(4), images.volume([], 0x1000)[:0x64], bytes(20) + b'\x20' + bytes(11), b'VZ',
+                    images.file(TWO, volumes.PAD, bytes(8))):
+            with self.subTest(gap=gap):
+                found = self.read({'0.0.0.0.0': 'kind-of-gap'}, driver(ONE, gap + b'MZ one'))
+                self.assertEqual(found.problems, [])
         found = self.read({'0': 'kind-of-image'}, driver(ONE, b'MZ one'))
         self.assertEqual(([f.module for f in found.files], found.problems), ([b'MZ one'], []))
 
@@ -318,7 +347,7 @@ class NewTypes(unittest.TestCase):
         damaged = bytearray(images.packed(b'content'))
         damaged[24:30] = bytes(6)
         around = images.file(FOUR, images.VOLUME, images.packed(bytes(damaged)))
-        found = self.read({'0.0.0.0': 'kind-of-store', '0.0.0.0.0': 'free-space'}, around)
+        found = self.read({'0.0.0.0': 'kind-of-store', '0.0.0.0.0': 'free-space'}, around, other=('0.0.0.0',))
         self.assertEqual(len(found.problems), 1)
         self.assertNotIn(FOUR, found.problems[0])
         for text in ('zlib', '0.0.0.0.0', 'kind-of-store', 'which file'):

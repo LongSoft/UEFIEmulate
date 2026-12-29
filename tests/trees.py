@@ -47,13 +47,15 @@ class _Tree:
     def sections(self, file, path, content, start, base, outer):
         at = row = 0
         while at + 4 <= len(content):
-            size, kind = int.from_bytes(content[at:at + 3], 'little'), content[at + 3]
-            body = content[at + 4:at + size]
+            size, kind, start_of_body = int.from_bytes(content[at:at + 3], 'little'), content[at + 3], 4
+            if size == 0xFFFFFF:
+                size, start_of_body = int.from_bytes(content[at + 4:at + 8], 'little'), 8
+            body = content[at + start_of_body:at + size]
             above, place = '%s.%d' % (path, row), start + at
             if kind == images.GUID_DEFINED:
                 self.unpack(file, above, place, body, base, outer)
             else:
-                header = 20 if kind == images.SUBTYPE_GUID else 4
+                header = 20 if kind == images.SUBTYPE_GUID else start_of_body
                 item = self.add(above, base, outer, 'section', place, header, size - header, number=kind)
                 if kind == images.NAME:
                     item['text'] = file['text'] = body.decode('utf-16-le').rstrip('\0')

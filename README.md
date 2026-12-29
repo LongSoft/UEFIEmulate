@@ -41,7 +41,8 @@ nothing is. The output says so.
 
 A module in packed data needs UEFIExtract of [UEFITool](https://github.com/LongSoft/UEFITool) 0.42 or later, which
 finds all files of an image. The emulator runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or
-if it is in the path of programs. Data that UEFIExtract can't unpack is named on stderr, as the module may be in it.
+if it is in the path of programs. Data that UEFIExtract can't unpack is named on stderr, as the module may be in it. So is
+an item of a type that the emulator doesn't know yet, if it is a file, a section or a volume by its header.
 
 | Option | What it does |
 |---|---|

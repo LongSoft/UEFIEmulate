@@ -9,11 +9,15 @@ import tempfile
 
 from uefiemulate import utef
 from uefiemulate.utef_fields import FILES, SECTIONS, TYPES, VOLUMES
-from uefiemulate.volumes import FILE_HEADER, LARGE_SECTION, LARGE_SECTION_HEADER, SECTION_HEADER
+from uefiemulate.volumes import (DATA_SUM, FILE_HEADER, FILE_STATE, FILE_TYPE, LARGE_SECTION, LARGE_SECTION_HEADER, PAD,
+                                 SECTION_HEADER, SIGNATURE, SIGNATURE_OFFSET, VOLUME_SIZE)
+from uefiemulate.volumes import content as content_of_file
 
 DXE_DEPEX, PEI_DEPEX, SMM_DEPEX, RAW, CODE = 0x13, 0x1B, 0x1C, 0x19, (0x10, 0x12)
 ALL_SECTIONS = 0  # Stands for sections of any kind
 LARGE_SECTION_MARK = LARGE_SECTION.to_bytes(3, 'little')
+KINDS_OF_SECTIONS = frozenset((1, 2, 3, *range(0x10, 0x1D)))
+MARKS_OF_CODE = b'MZ', b'VZ'  # What PE and TE files begin with
 PEIM, DXE_DRIVER, SMM_DRIVER, COMBINED_SMM_DRIVER = 0x06, 0x07, 0x0A, 0x0C
 DEPEXES = {PEIM: PEI_DEPEX, DXE_DRIVER: DXE_DEPEX, SMM_DRIVER: SMM_DEPEX, COMBINED_SMM_DRIVER: SMM_DEPEX}
 SECONDS = 600  # A large image takes a few
@@ -160,7 +164,7 @@ def _tree(stream, data):
             if same not in known:
                 known.add(same)
                 files.append(file)
-    return Tree(files, volumes, _problems(stream, items), stream.start['image'])
+    return Tree(files, volumes, _problems(stream, items, content), stream.start['image'])
 
 
 def _key(line):
@@ -168,10 +172,46 @@ def _key(line):
     return utef.place_of(line), line['type']
 
 
-def _can_hide(items):
-    """The items of unknown types that can be a file, a section, a volume or an update of microcode. They have a field
-    that only those have, or a section without its file in them, or a file without its volume"""
+def _is_volume(content):
+    """Whether a volume begins with these bytes, also one with a wrong checksum. A part of one is none"""
+    return (content[SIGNATURE_OFFSET:SIGNATURE_OFFSET + len(SIGNATURE)] == SIGNATURE
+            and int.from_bytes(content[VOLUME_SIZE:VOLUME_SIZE + 8], 'little') <= len(content))
+
+
+def _is_file(content):
+    """Whether these bytes have the header of a file of their size. Nobody misses a pad file"""
+    if len(content) < FILE_HEADER or content[FILE_TYPE] == PAD:
+        return False
+    start, size = content_of_file(content, 0)
+    is_right = not (sum(content[:start]) - content[DATA_SUM] - content[FILE_STATE]) & 0xFF
+    return is_right and start + size == len(content)
+
+
+def _is_section(content):
+    """The same for a section"""
+    if len(content) < SECTION_HEADER or content[SECTION_HEADER - 1] not in KINDS_OF_SECTIONS:
+        return False
+    size = content[SECTION_HEADER:LARGE_SECTION_HEADER] if content[:3] == LARGE_SECTION_MARK else content[:3]
+    return int.from_bytes(size, 'little') == len(content)
+
+
+def _is_code(item, content, around):
+    """Whether it is the code of the section around it, which begins with something else"""
+    return (around['type'] in SECTIONS and around.get('number') in CODE and content[:2] in MARKS_OF_CODE
+            and item['at'] > around['at'] + around['header'])
+
+
+def _can_hide(items, content_of):
+    """The items of unknown types that can be a file, a section, a volume, code or an update of microcode. They have a
+    field that only those have, or a header, or a section without its file in them, or a file without its volume"""
     by_path, found, seen = {item['path']: item for item in items}, set(), set()
+    volumes = {item['at'] for item in items if item['type'] in VOLUMES}  # What is around one can begin with it
+    for item in items:
+        if item['type'] not in TYPES:
+            path, content = item['path'], content_of(item)
+            if (_is_volume(content) and item['at'] not in volumes or _is_file(content) or _is_section(content)
+                    or '.' in path and _is_code(item, content, by_path[path.rpartition('.')[0]])):
+                found.add(path)
     for item in items:
         path, kind = item['path'], item['type']
         if kind not in TYPES and not MARKS.isdisjoint(item):
@@ -186,7 +226,7 @@ def _can_hide(items):
     return [item for item in items if item['path'] in found]
 
 
-def _problems(stream, items):
+def _problems(stream, items, content_of):
     by_path = {item['path']: item for item in items}
     found = []
 
@@ -201,7 +241,7 @@ def _problems(stream, items):
                 return '%s (nobody knows in which file, as %s has the unknown type %s)' % (path, above, kind)
             above = above.rpartition('.')[0]
         return path
-    for item in _can_hide(items):
+    for item in _can_hide(items, content_of):
         path, where = item['path'], place(item['path'])
         found.append('the item %s%s has the type %s, which is not known here. Files and modules in it can be missing'
                      % (path, '' if where == path else ' in ' + where, item['type']))
