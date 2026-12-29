@@ -2,6 +2,7 @@
 import copy
 import json
 import os
+import time
 import unittest.mock
 
 import drivers
@@ -1083,6 +1084,27 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
     if (*(u8*)buffer) return all->boot->signal(event);
     return all->boot->wait(1, &timer, &number);
 }'''
+
+    def test_the_end_of_the_whole_run(self):
+        """It can come in a handler, and the one behind it isn't called"""
+        more = """
+static Smm* table;
+static volatile u32 count;
+static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
+{
+    (void)handle; (void)context; (void)buffer; (void)bytes;
+    while (count != 0xFFFFFFFF) count++;
+    return 0;
+}"""
+        for bits in self.BITS:
+            with self.subTest(bits=bits):
+                runner = self.start(GUID_HANDLER, more, bits)
+                runner.options.until = runner.machine.until = time.monotonic() + 0.3
+                for _ in range(2):
+                    found = runner.smi(ONE)
+                    self.assertEqual((found.ending.kind, found.ending.reason),
+                                     ('limit', 'the time for the whole run was over'))
+                self.assertLess(time.monotonic() - runner.options.until, 10)
 
     def test_chain_without_end(self):
         """The call ends at the limit, as an entry does, and the next one is as on a new runner"""

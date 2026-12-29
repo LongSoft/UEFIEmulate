@@ -4,7 +4,7 @@ import collections
 import re
 
 from uefiemulate import phase
-from uefiemulate.machine import Ending
+from uefiemulate.machine import AllOver, Ending, is_all_over
 from uefiemulate.phase import INVALID_PARAMETER, NOT_READY, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED
 
 # Bits of an event's kind, and two kinds that stand for a group
@@ -156,9 +156,12 @@ class Events:
                 return self.machine.call(event.function, *event.arguments)
             seconds, self.machine.seconds = self.machine.seconds, self.options.needed_seconds
             try:
-                return self.machine.call(event.function, *event.arguments)
+                ending = self.machine.call(event.function, *event.arguments)
             finally:
                 self.machine.seconds = seconds
+            if is_all_over(ending):
+                raise AllOver(ending)
+            return ending
 
     def _note_ending(self, event, cause, ending):
         """The module's endings are kept, and in a call those of all drivers. In the run, a notification of a driver

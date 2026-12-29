@@ -906,6 +906,17 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
         self.assertEqual(code, 0)
         self.assertIn('the boot mode becomes 11h', errors)
 
+    def test_total_seconds(self):
+        path = self.file('module.efi', self.module('for (volatile u32 i = 0; ; i++) if (i == 0xFFFFFFFF) return 0;'))
+        code, out, errors = self.run_it(path, '--total-seconds', '0.5')
+        self.assertEqual((code, errors), (2, ''))
+        self.assertIn('the time for the whole run was over', out)
+        code, lines = self.stream(path, '--total-seconds', '0.5')
+        self.assertEqual((code, [line['ending'] for line in lines if line['kind'] == 'call']), (2, ['limit']))
+        self.assertEqual(self.run_it(path, '--total-seconds', '0')[0], 1)
+        path = self.file('module.efi', self.module('return 0;'))
+        self.assertEqual(self.run_it(path, '--total-seconds', '60')[0], 0)
+
     def test_too_many_seconds(self):
         path = self.file('module.efi', self.module('return 0;'))
         for text in ('1e10', '86401', 'nan', '-1', '0'):

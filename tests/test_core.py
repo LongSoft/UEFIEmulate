@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -8,6 +9,7 @@ import images
 import modules
 from uefiemulate import core, phase
 from uefiemulate.compare import Place
+from uefiemulate.machine import AllOver
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 DATA = 'DDDD0000-0000-4000-8000-000000000000'
@@ -194,6 +196,27 @@ class Starts(Core):
             tries.side_effect = [mock.DEFAULT] * 3  # Never more, also if the code is wrong
             self.assertEqual(runner.run().ending.kind, 'limit')
             self.assertEqual(tries.call_count, 1)
+
+    def test_the_end_of_all_runs(self):
+        """A run that it ends gives no result, also if only the questions behind the run are left"""
+        polls = 'u32 v; for (;;) __asm__ volatile("inl %1, %0" : "=a"(v) : "d"((u16)0x408));'
+        image = firmware.image(64, [self.module(ONE, 'Polls', polls), self.module(TWO, 'MemoryInit')])
+        begin = time.monotonic()
+        with self.assertRaises(AllOver):
+            core.find_setup(image, phase.Options(until=begin + 1), lambda line: None)
+        self.assertLess(time.monotonic() - begin, 20)
+        runner = core.Core(image, phase.Options(until=begin), lambda line: None)
+        self.addCleanup(runner.close)
+        with mock.patch.object(runner, '_ask_for_hobs', return_value=(None, [])), self.assertRaises(AllOver):
+            runner.run()
+        image = firmware.image(64, [self.module(TWO, 'MemoryInit')])
+        runner = core.Core(image, phase.Options(), lambda line: None, MEMORY_SETUP)
+        self.addCleanup(runner.close)
+
+        def over(*_):
+            runner.machine.until = 0
+        with mock.patch.object(runner, '_owner', side_effect=over), self.assertRaises(AllOver):
+            runner.run()
 
     def test_the_place_of_a_module(self):
         """What was left out of a TE file is not in the flash, where another file is in front of it"""

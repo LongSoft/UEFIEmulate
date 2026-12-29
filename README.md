@@ -51,6 +51,7 @@ if it is in the path of programs. Data that UEFIExtract can't unpack is named on
 | `--stand-in GUID=reset` | the same, but its functions ask for a reset, which ends the run. So does the real `EFI_PEI_RESET_PPI`, `EF398D58-9DFD-4103-BF94-78C6F4FE712F`. With a status instead, a module can go on behind a reset, and look as if nothing was wrong |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take, a day (86400) at most |
+| `--total-seconds N` | how long all of it may take together, with the drivers that the module depends on. The run ends at the limit then, with a result. The time that UEFIExtract takes for the image isn't in it. No limit if not given |
 | `--log` | prints on stderr what happens on the way |
 | `--uefiextract PROGRAM` | where UEFIExtract is. A name without a folder is looked for in the path of programs, and then in the current folder |
 | `--tree FILE`, `--tree-data FILE` | what `UEFIExtract IMAGE utef --data FILE` wrote before, instead of running it. The image is in it. The first can be a pipe |
@@ -149,7 +150,8 @@ among the other drivers of the image:
 Many of them fail without their hardware. What they did until then stays, and the output says how each one ended, except
 for a needed driver that takes too long: the run starts again without it, and the output lists it as ending at the
 limit. In an image with many of these, a run can take many minutes, as each one adds its 50 seconds and those of the
-drivers before it. Ctrl-C ends the run, but without a result.
+drivers before it. `--total-seconds` limits all of that, and the output then says in which driver the run ended. Ctrl-C
+ends the run too, but without a result.
 
 No line with "Depends on" means that all protocols were there, not that they work as on a board. Without a tree of the
 image, the output says "Depends on: unknown" instead.
@@ -196,6 +198,7 @@ take some minutes.
 | `--memory-at GUID` | the module that the stand-in for the memory replaces |
 | `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |
 | `--seconds N` | how long each run may take, 300 if not given. The runs that look for modules to leave out get 40 at most |
+| `--total-seconds N` | how long all runs may take together. The images that are left then have no answer. No limit if not given |
 
 Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
 

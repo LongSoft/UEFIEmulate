@@ -10,7 +10,8 @@ import uuid
 import unicorn
 
 from uefiemulate import hardware, hobs, loader, phase, volumes
-from uefiemulate.machine import FIRST_TRY, PAGE, Arguments, BadPointer, Ending, NoMemory, with_patience
+from uefiemulate.machine import (FIRST_TRY, PAGE, AllOver, Arguments, BadPointer, Ending, NoMemory, is_all_over,
+                                 with_patience)
 from uefiemulate.pei import INTERRUPTS, LAST, SIGNATURE, TABLE_HEADER
 
 CORE_KIND, MODULE_KINDS = 4, (6, 8)  # The types of files. The second kind of module is a DXE driver too
@@ -185,6 +186,8 @@ class Core(hardware.Hardware, phase.Phase):
             ending = machine.call(self.module.entry, handoff, ppis)
         except NoMemory as error:
             ending = Ending('fault', 0, machine.place, 'no memory is left for %s' % error)
+        if is_all_over(ending):  # What it did until then can't be compared
+            raise AllOver(ending)
         machine.newcomers, machine.on_set = lambda _address, _size: None, lambda _name, _value: None
         reads = [Read(bytes(done), bytes(copied), tuple(by), visible) for done, copied, by, visible in reads]
         self._written[FLASH] = machine.ignored_writes
@@ -444,6 +447,8 @@ class Core(hardware.Hardware, phase.Phase):
             for number, at in ((GET_HOBS, place), (GET_BOOT_MODE, place + size)):
                 machine.put(at, 0)
                 ending = machine.call(machine.number(table + TABLE_HEADER.size + number * size), self._services, at)
+                if is_all_over(ending):
+                    raise AllOver(ending)
                 if (ending.kind, ending.value) != ('returned', phase.SUCCESS):
                     return nothing
             left = self._hobs_at(machine.number(place))

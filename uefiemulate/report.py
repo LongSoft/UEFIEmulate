@@ -155,10 +155,10 @@ def _dxe_text(result):
     lines += ['Ran before: %s%s: %s' % (names[driver.guid], ' for the protocol ' + driver.wanted_for
                                         if driver.wanted_for else '', text_of(driver.ending, result.bits))
               for driver in result.drivers]
-    if result.unmet is None:  # No tree says what the module needs, so nothing is known about it
-        lines += ['Depends on: ' + UNKNOWN]
+    if result.unmet is None:
+        lines += ['Depends on: ' + (result.unmet_because or UNKNOWN)]
     lines += ['Depends on: protocol %s, which nobody installs' % guid for guid in result.unmet or []]
-    lines += ['Depends on: ' + result.unmet_because] if result.unmet_because else []
+    lines += ['Depends on: ' + result.unmet_because] if result.unmet_because and result.unmet is not None else []
     lines += _codes_text(result.statuses, result.status_times, result.ports, result.codes_left)
     lines += ['Installed: protocol ' + guid for guid in result.installed]
     lines += ['Found: protocol %s of %s' % (guid, names.get(provider, provider) or 'the emulator')
@@ -245,8 +245,8 @@ def _dxe_lines(result, module):
             lines.append(_notification(cause, ending, result.bits, numbers[owner]))
     lines += _interfaces('unmet', result.unmet or [], module=MAIN)
     if result.unmet is None:
-        lines.append(_message('dependencies-unknown', 'Depends on: ' + UNKNOWN, module=MAIN))
-    if result.unmet_because:
+        lines.append(_message('dependencies-unknown', 'Depends on: ' + (result.unmet_because or UNKNOWN), module=MAIN))
+    elif result.unmet_because:
         lines.append(_message('never-starts', 'Depends on: ' + result.unmet_because, 'warning', module=MAIN))
     lines += _interfaces('installed', result.installed, module=MAIN)
     for guid, provider in result.found:

@@ -4,13 +4,14 @@ import io
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import firmware
 import modules
 from uefiemulate import __main__ as command
 from uefiemulate import compare, core
 from uefiemulate.compare import Place
-from uefiemulate.machine import Ending
+from uefiemulate.machine import AllOver, Ending
 
 ONE, TWO, THREE = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3))
 DATA = 'DDDD0000-0000-4000-8000-000000000000'
@@ -262,6 +263,28 @@ class Command(unittest.TestCase):
             self.assertEqual((code, errors), (2, ''))
             self.assertIn('%s: DIFFERENT\n' % bad, out)
             self.assertIn('%s: NO ANSWER\n  the image has no PEI core' % damaged, out)
+
+    def test_the_end_of_all_runs(self):
+        """What isn't known then is no answer. An image that is the same needs no run"""
+        reason = 'the time for all runs was over, and --total-seconds gives them more'
+        paths = [self.file('original.bin', self.image)]
+        paths += [self.file('bad.bin', firmware.with_byte(self.image, self.PLACE + 3)), self.file('copy', self.image)]
+        arguments = (paths[0], '--leave-out', ONE, '--memory-at', TWO, '--changed', paths[1], '--changed', paths[2])
+        code, out, errors = self.run_it(*arguments, '--total-seconds', '0.001')
+        self.assertEqual((code, errors), (3, ''))
+        self.assertEqual(out, 'Original: nothing is known, as %s\n%s: NO ANSWER\n  %s\n%s: NO ANSWER\n  %s\n'
+                         % (reason, paths[1], reason, paths[2], reason))
+        real = command.core.Core.run
+
+        def run(runner):
+            if runner.places:
+                raise AllOver(None)
+            return real(runner)
+        with mock.patch.object(command.core.Core, 'run', run):
+            code, out, errors = self.run_it(*arguments)
+        self.assertEqual((code, errors), (3, ''))
+        self.assertIn('Original: 3 modules started', out)
+        self.assertIn('%s: NO ANSWER\n  %s\n%s: SAME\n' % (paths[1], reason, paths[2]), out)
 
     def test_exit_codes(self):
         given = '--leave-out', ONE, '--memory-at', TWO  # Then nothing has to be looked for, and it is quicker

@@ -4,7 +4,7 @@ import collections
 import uuid
 
 from uefiemulate import depex, loader
-from uefiemulate.machine import Ending, NoMemory, TooManyPlaces
+from uefiemulate.machine import AllOver, Ending, NoMemory, TooManyPlaces, is_all_over
 from uefiemulate.tree import COMBINED_SMM_DRIVER, DXE_DEPEX, DXE_DRIVER, SMM_DEPEX, SMM_DRIVER
 
 A_PRIORI = 'FC510EE7-FFDC-11D4-BD41-0080C73C8881'  # The file with the list of drivers that run before all others
@@ -180,6 +180,8 @@ class Needed:
         finally:
             self.nested -= 1
         driver = Driver(file.guid, file.name, wanted_for, ending, file.reference)
+        if is_all_over(ending):
+            raise AllOver(ending)
         if ending.kind == 'limit':
             raise TooLong(key, driver)
         self._note_driver(key, driver)

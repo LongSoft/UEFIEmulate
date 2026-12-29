@@ -9,9 +9,11 @@ import shutil
 import signal
 import sys
 import threading
+import time
 import uuid
 
 from uefiemulate import compare, core, dxe, events, guids, pei, phase, report, smm, tree, utef_lines, volumes
+from uefiemulate.machine import AllOver
 from uefiemulate.report import WRONG
 
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
@@ -22,6 +24,8 @@ VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace(
 KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
 MOST_SECONDS = 24 * 60 * 60
+TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
+                          [])
 CORE_SECONDS = 300  # For a run of a PEI core, if the user wants no other time. Some hash the whole flash more than once
 NO_ANSWER = 3  # The exit code of pei-core if no image is different, and one has no answer
 INTERRUPTED = 130  # The exit code after Ctrl-C, as a shell has it
@@ -181,8 +185,13 @@ def add_core_options(one):
     add_registers(one)
     one.add_argument('--seconds', type=seconds, default=CORE_SECONDS, help='for each run, %d if not given'
                      % CORE_SECONDS)
+    add_total(one, 'all runs together')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
     one.add_argument('--utef', action='store_true', help=argparse.SUPPRESS)  # It is refused, with a reason
+
+
+def add_total(one, what):
+    one.add_argument('--total-seconds', type=seconds, metavar='SECONDS', help='for %s; no limit if not given' % what)
 
 
 def add_registers(one):
@@ -229,6 +238,7 @@ def add_options(one, interface):
                      help='give the module this %s, with' % interface +
                      ' functions that only return the status')
     one.add_argument('--seconds', type=seconds, default=60, help='for each call of the module, 60 if not given')
+    add_total(one, 'the whole run, with all drivers that the module depends on')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
     one.add_argument('--utef', action='store_true', help='print the result in the format UTEF, for programs')
     one.add_argument('--uefiextract', metavar='PROGRAM', help='the program UEFIExtract, which finds modules in packed '
@@ -321,9 +331,14 @@ def show(problems, is_all):
         print('uefiemulate: %d more like this, --log shows them' % (len(problems) - MOST_PROBLEMS), file=sys.stderr)
 
 
+def end_of(a):
+    """When all runs are over, counted from now"""
+    return time.monotonic() + (a.total_seconds or float('inf'))
+
+
 def runner_of(a, found, log):
     options = {'ports': dict(a.port), 'msrs': dict(a.msr), 'memory': dict(a.memory), 'stand_ins': dict(a.stand_in),
-               'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'address': a.at}
+               'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'until': end_of(a), 'address': a.at}
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid,
                                                 installed_only=a.installed_only, hardware=a.hardware, **options),
@@ -358,7 +373,7 @@ def compare_images(a):
             runner.close()
     try:
         options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
-                                seconds=a.seconds)
+                                seconds=a.seconds, until=end_of(a))
         known = core.Core(original, options, log).modules()
         with ended_by_interrupt():
             setup = core.find_setup(original, options, log, a.leave_out, a.memory_at)
@@ -368,22 +383,29 @@ def compare_images(a):
                 if guid not in known:
                     raise Unusable("%s isn't a module that the core finds in the image" % guid)
             print('\n'.join(core_lines(first, setup)), flush=True)
-            again, words = run_core(original, setup) if changed else None, []
+            again, words = None, []
             for path, content in changed:
                 where = compare.places(original, content)
                 if not where:
                     answer = compare.Answer(compare.SAME, ['it is the same as the original'], [])
                 else:
                     try:
+                        again = again or run_core(original, setup)
                         changed_run = run_core(content, setup, where)
                     except core.NoCore as error:
                         answer = compare.Answer(compare.NO_ANSWER, [str(error)], [])
+                    except AllOver:
+                        answer = TOO_LATE
                     else:
                         setup = core.learned(setup, changed_run)._replace(seconds=setup.seconds)
                         answer = compare.answer(first, again, changed_run, where)
                 words.append(answer.word)
-                lines = ['%s: %s' % (path, answer.word.upper()), *answer.reasons, *answer.places]
-                print('\n  '.join(lines), flush=True)
+                show_answer(path, answer)
+    except AllOver:
+        print('Original: nothing is known, as %s' % TOO_LATE.reasons[0])
+        for path, _ in changed:
+            show_answer(path, TOO_LATE)
+        return NO_ANSWER
     except core.NoCore as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
@@ -391,6 +413,10 @@ def compare_images(a):
     if compare.DIFFERENT in words:
         return report.ENDED_OTHERWISE
     return NO_ANSWER if compare.NO_ANSWER in words or not changed and not first.has_memory else report.RETURNED
+
+
+def show_answer(path, answer):
+    print('\n  '.join(['%s: %s' % (path, answer.word.upper()), *answer.reasons, *answer.places]), flush=True)
 
 
 def core_lines(run, setup):

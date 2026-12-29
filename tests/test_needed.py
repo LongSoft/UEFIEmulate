@@ -151,6 +151,25 @@ class Needed(drivers.Drivers):
             self.assertEqual(self.ran(result), [(TWO, ONE, 'limit'), (THREE, ONE, 'returned')])
             self.assertEqual((result.ending[:2], result.unmet), (('returned', 0), []))
 
+    def test_the_end_of_the_whole_run(self):
+        """It comes in the second driver that takes long. The run doesn't start again without it, nothing is said of the
+        drivers behind it, and the ending names it"""
+        endless = 'volatile u32 a = 0; for (;;) { a++; if (a == 0xFFFFFFFF) break; } ' + INSTALL % 'ONE'
+        longer = 'static volatile int more[900] = { 1 }; more[1]++; ' + endless
+        last = 'static volatile int most[1800] = { 1 }; most[1]++; ' + INSTALL % 'ONE'
+        for bits in self.BITS:
+            module, image = self.image(bits, 'return 0;', push(ONE), (TWO, endless, None), (THREE, longer, None),
+                                       (FOUR, last, None))
+            started = time.monotonic()
+            result = self.run_one(module, image, needed_seconds=1, until=started + 1.7)[1]
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(self.ran(result), [(TWO, ONE, 'limit')])
+            self.assertEqual(result.ending.kind, 'limit')
+            self.assertIn('the time for the whole run was over, in the driver %s' % THREE, result.ending.reason)
+            self.assertIsNone(result.unmet)
+            self.assertIn('Depends on: unknown, as the run was over before the module\n', report.as_text(result) + '\n')
+            self.assertEqual(report.exit_code(result), report.ENDED_OTHERWISE)
+
     def test_unusable_driver(self):
         """One for another processor, and a damaged one"""
         for bits in self.BITS:
@@ -382,6 +401,20 @@ class Needed(drivers.Drivers):
         self.assertEqual([(ending.kind, ending.reason) for _, ending, _ in result.notifications_before],
                          [('limit', 'it was still running after 0.5 s')])
         self.assertEqual(report.exit_code(result), report.RETURNED)
+        # The end of the whole run in it is the end of the module too, as nothing can run after it
+        result = self.pair(main, other, until=time.monotonic() + 1.5, events=('end-of-dxe', 'ready-to-boot'))
+        self.assertEqual((result.ending.kind, result.notifications_before), ('limit', []))
+        self.assertIn('the time for the whole run was over, in the driver %s' % TWO, result.ending.reason)
+
+    def test_what_was_done_at_the_end_of_the_whole_run(self):
+        """The last try is the result, and not another one that has no time at all"""
+        main = drivers.build('out8(0x80, 0x33); for (volatile u32 i = 0; i != 0xFFFFFFFF; i++); return 0;', PORTS)
+        other = drivers.build('void* h = 0; return boot->install(&h, &TWO, 0, 0);', PORTS)
+        with unittest.mock.patch.object(machine, 'FIRST_TRY', 0.1):
+            result = self.pair(main, other, until=time.monotonic() + 1)
+        self.assertEqual((result.ending.kind, result.ending.reason),
+                         ('limit', 'the time for the whole run was over'))
+        self.assertEqual(result.ports, [(0x80, 0x33)])
 
     def test_tail_call_in_a_notification_of_a_driver_before(self):
         """A notification of a driver before the module that ends by jumping into a service is that driver's call: the

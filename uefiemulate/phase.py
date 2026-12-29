@@ -49,6 +49,7 @@ class Options:
     # {GUID of an interface: the status that its functions give, RESET, or answer(number of the function, arguments)}
     stand_ins: dict = dataclasses.field(default_factory=dict)
     seconds: float = 60  # For the entry, and for each notification
+    until: float = float('inf')  # When everything is over, as time.monotonic() tells it
     address: int = None  # Where the module is, if not where the emulator puts it
     cpuid: dict = dataclasses.field(default_factory=dict)  # {function: values of EAX, EBX, ECX and EDX, or fewer}
 
@@ -156,7 +157,7 @@ class Phase:
         self.close()
         self.lines = Kept()
         self.machine = Machine(bits, self.lines.append)
-        self.machine.seconds = seconds
+        self.machine.seconds, self.machine.until = seconds, self.options.until
         self.machine.msrs.update(self.options.msrs)
         self.machine.memory.update(self.options.memory)
         self.machine.ports.update(self.options.ports)

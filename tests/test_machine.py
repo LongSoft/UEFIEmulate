@@ -615,6 +615,16 @@ class Functions(MachineTest):
         ending = machine.call(entry, machine.function('Work', work))
         self.assertEqual((ending.kind, ending.reason), ('limit', 'it was still running after 0.2 s'))
 
+    def test_the_end_of_all_calls(self):
+        """The one that it ends says so, and none that comes later runs for long"""
+        machine, entry = self.machine('for (volatile u32 i = 0; ; i++) if (i == 0xFFFFFFFF) return 1;')
+        machine.seconds, machine.until = 30, time.monotonic() + 0.3
+        started = time.monotonic()
+        for _ in range(3):
+            ending = machine.call(entry)
+            self.assertEqual((ending.kind, ending.reason), ('limit', 'the time for the whole run was over'))
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_arguments_of_a_size(self):
         """Smaller ones can have anything above them, and a 64-bit one takes two places in 32-bit code"""
         seen = []

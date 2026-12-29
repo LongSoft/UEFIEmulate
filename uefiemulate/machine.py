@@ -97,6 +97,20 @@ PENDING = object()  # What a handler returns when the module has to run before i
 Ending = collections.namedtuple('Ending', 'kind value address reason')
 
 
+ALL_OVER = 'the time for the whole run was over'  # The reason of a 'limit' that ends more than one call
+
+
+class AllOver(Exception):
+    """Nothing can run any more, and `ending` is where the last call was. For what is not the module's own code"""
+    def __init__(self, ending):
+        super().__init__(ending)
+        self.ending = ending
+
+
+def is_all_over(ending):
+    return ending.kind == 'limit' and ending.reason.startswith(ALL_OVER)
+
+
 def with_patience(limit, run, first=FIRST_TRY):
     """What run(seconds) gives, called with more and more time until its ending is no 'limit'. The engine can be
     interrupted in the middle of an instruction, so a call can't go on after that, and everything has to start again.
@@ -104,7 +118,7 @@ def with_patience(limit, run, first=FIRST_TRY):
     seconds = first
     while True:
         result, seconds = run(min(seconds, limit))
-        if result.ending.kind != 'limit' or seconds >= limit:
+        if result.ending.kind != 'limit' or seconds >= limit or is_all_over(result.ending):
             return result
         seconds *= MORE
 
@@ -295,6 +309,7 @@ class Machine:
     def __init__(self, bits, log):
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
         self.seconds = 60  # For each call
+        self.until = float('inf')  # When all calls are over, as time.monotonic() tells it
         self._told = None  # The listener of an SMI, which hears of what the services read and write
         self._quiet = 0  # How many quietly() keep it from hearing now
         self._last_read = None  # The (address, size) of the last read of an instruction that it heard of
@@ -826,7 +841,8 @@ class Machine:
             raise _TimeOver
 
     def _too_late(self):
-        return Ending('limit', 0, self.place, 'it was still running after %g s' % self.seconds)
+        reason = ALL_OVER if self._end == self.until else 'it was still running after %g s' % self.seconds
+        return Ending('limit', 0, self.place, reason)
 
     def processor(self):
         """What the next call finds in the registers of the processor, for set_processor()"""
@@ -854,7 +870,7 @@ class Machine:
         self._frames.clear()
         self._ending = None
         self._enter(self.stack_top, END, address, arguments)
-        self._end = time.monotonic() + self.seconds
+        self._end = min(time.monotonic() + self.seconds, self.until)
         while True:
             is_over = self._run(self._end - time.monotonic())
             if self._ending:

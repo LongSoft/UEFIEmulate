@@ -9,8 +9,8 @@ import uuid
 import zlib
 
 from uefiemulate import events, handles, hardware, loader, needed, phase, provided, runtime, tables
-from uefiemulate.machine import (FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, STACK, STACK_TOP, BadPointer, Ending, NoMemory,
-                                 Pools, TooManyPlaces)
+from uefiemulate.machine import (FUNCTIONS, FUNCTIONS_SIZE, KIND, PAGE, STACK, STACK_TOP, AllOver, BadPointer, Ending,
+                                 NoMemory, Pools, TooManyPlaces)
 from uefiemulate.phase import (ACCESS_DENIED, ALREADY_STARTED, BUFFER_TOO_SMALL, INVALID_PARAMETER, LOAD_ERROR,
                                NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, UNSUPPORTED, Service)
 
@@ -41,7 +41,8 @@ Result = collections.namedtuple('Result', 'ending notifications statuses ports s
 # made_up_before and stand_ins_before are what drivers before the module made up, and the module did not ask for.
 # notifications_before are the (name, ending, GUID) of the failed notifications of those drivers: they don't count
 # unmet_because says why the module would not start though no protocol is missing, or what is wrong with what it depends
-# on, or is ''. left_out has the number of the entries that a list is too long for, by the name of its field.
+# on, or why unmet is None though there is a tree, or is ''. left_out has the number of the entries that a list is too
+# long for, by the name of its field.
 # status_times says how often each of the statuses came
 
 
@@ -127,6 +128,10 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
                                self._service_table(RUNTIME, RUNTIME_SERVICES))
             self._start_volumes()
             ending = self._with_driver(self._start(started))
+        except AllOver as error:
+            ending = self._with_driver(error.ending)
+            if self.unmet is None and self.main.file is not None:
+                self.unmet_because = 'unknown, as the run was over before the module'
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         return Result(*map(phase.plain, (  # A call that comes later changes nothing in it
