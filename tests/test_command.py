@@ -304,6 +304,35 @@ class Command(unittest.TestCase):
         self.assertRegex(out.getvalue(), r'^UEFIEmulate %s with Unicorn \d+(\.\d+)+\n$' %
                          re.escape(uefiemulate.__version__))
 
+    def test_wrong_sum_of_a_content(self):
+        """A real core may not find the file, so the user learns of it: once if the image has it, and else with the
+        answer about the changed copy"""
+        body = 'u32 sum = 0; for (int i = 0; i < 16; i++) sum += ((const volatile u8*)(size)%#x)[i];' \
+               'return sum;'
+        text = ' wrong checksum of %s content%s'
+        for count in (1, 2):
+            data = [images.file(guid, images.RAW, b'1' * 0x20, has_sum=True) for guid in (TWO, THREE)[:count]]
+            image = images.volume(data, 0x1000)
+            places = [0x48 + 0x38 * i for i in range(count)]
+            module = self.file('module.efi', self.module(body % (0x100000000 - 0x1000 + places[0] + 24)))
+            flips = [x for place in places for x in ('--flip', '%X' % (place + 24))]
+            code, out, errors = self.run_it(module, '--image', self.file('image.bin', image), *flips)
+            self.assertEqual((code, errors), (2, ''))
+            self.assertEqual([line[:len('  the file at 48h')] for line in out.split('\n') if 'checksum' in line],
+                             ['  the file at %Xh' % place for place in places])
+            self.assertEqual(out.count(text % ('its', ' now. ')), count)
+            for place in places:
+                image = image[:place + 24] + b'2' + image[place + 25:]
+            path = self.file('image.bin', image)
+            code, out, errors = self.run_it(module, '--image', path, '--flip', 'F00')
+            self.assertEqual((errors.count('checksum'), out.count('checksum')), (1, 0))
+            whose = ('its', '. ') if count == 1 else ('their', ', the first one at 48h. ')
+            self.assertIn(text % whose, errors)
+            with contextlib.redirect_stderr(io.StringIO()):
+                found = self.messages(self.stream(module, '--image', path)[1])
+            self.assertEqual([line['text'] for line in found if 'checksum' in line['text']],
+                             [errors[len('uefiemulate: in the image: '):-1]])
+
     def test_image_with_many_damaged_volumes(self):
         """The user learns why it isn't used, whoever looks at it first"""
         image = struct.pack('<Q', 0xFFE) + b'_FVH\0\0\0\0'

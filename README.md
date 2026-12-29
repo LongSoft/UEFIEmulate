@@ -45,6 +45,12 @@ The image is where the module sees the flash, with its end at 4 GB. If a volume 
 such volume is the end, and what follows it is left out. Of an image over 64 MB only the last 64 MB are at an address,
 and of one below 4 KB nothing is. The output says so.
 
+A file can have a checksum of its content, or else a fixed value in its place. If that is wrong, a core of EDK II finds
+neither this file nor what is behind it in its volume. The emulator still finds them, as some cores do, and a line on
+stderr says so. The answer about a changed image has such a line if the checksum is right in the original. Volumes with
+the first version of the file system aren't checked, as EDK II doesn't know them, and `pei-core` leaves it to the core
+of the image.
+
 A module in packed data needs UEFIExtract of [UEFITool](https://github.com/LongSoft/UEFITool) 0.42 or later, which
 finds all files of an image. The emulator runs it if `--uefiextract` or the variable `UEFIEXTRACT` names the program, or
 if it is in the path of programs. Data that UEFIExtract can't unpack is named on stderr, as the module may be in it. So is

@@ -309,6 +309,25 @@ def doubt_about(guid, item, code, others):
     return '%s is in more than one file, and %s. The one at %s runs' % (guid, what, place)
 
 
+def about_sums(places, now=''):
+    """A sentence about the files at these places, whose content has a wrong checksum"""
+    if len(places) == 1:
+        return 'the file at %Xh has a wrong checksum of its content%s. A core of EDK II finds neither it nor what is ' \
+               'behind it in its volume, but the emulator does' % (places[0], now)
+    return '%d files have a wrong checksum of their content%s, the first one at %Xh. A core of EDK II finds neither ' \
+           'them nor what is behind them in their volumes, but the emulator does' % (len(places), now, places[0])
+
+
+def with_sums(answer, wrong, content):
+    """The answer about a changed image, with a line if checksums are wrong there that aren't among the `wrong` ones of
+    the original"""
+    try:
+        new = [place for place in volumes.with_wrong_sum(content) if place not in wrong]
+    except volumes.DamagedImage:  # Then nothing could run, and the answer says so
+        return answer
+    return answer._replace(places=[*answer.places, about_sums(new, ' now')]) if new else answer
+
+
 def tree_of(image, a, wanted):
     """The tree of an image, from files if the user gave some, or from UEFIExtract. `wanted` is the module that it is
     needed for"""
@@ -480,7 +499,9 @@ def compare_runs(a, found, first, copies):
         finally:
             runner.close()
     runs = changed.ModuleRuns(found, first, find, run_with, a.until, limit_of(a))
-    return show_answers(a, changed.answers(runs, copies, a.control))
+    wrong = set(volumes.with_wrong_sum(found.image))
+    return show_answers(a, ((name, content, with_sums(answer, wrong, content), ran)
+                            for name, content, answer, ran in changed.answers(runs, copies, a.control)))
 
 
 def limit_of(a):
@@ -542,6 +563,10 @@ def run(arguments):
         show([found.doubt], a.log)
     copies = copies_of(a, found.image, a.image) if wanted else []
     try:
+        wrong = volumes.with_wrong_sum(found.image)
+        if wrong:
+            found.problems.append(about_sums(wrong))
+            show(found.problems[-1:], a.log)
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except volumes.DamagedImage as error:
         raise Unusable('%s: %s' % (a.image or a.tree, error), report.WRONG_FILE) from None

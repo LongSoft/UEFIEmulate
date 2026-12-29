@@ -117,6 +117,24 @@ class Volumes(unittest.TestCase):
         self.assertEqual(self.files(volume), [(ONE, images.RAW), (TWO, images.RAW)])
         self.assertEqual(volumes.content(volume, 0x48, images.FFS3), (0x48 + 32, 0x20))
 
+    def test_wrong_sums_of_contents(self):
+        """As in EDK II, also of pad files, but not of deleted ones. 5Ah and AAh stand for no sum"""
+        def changed(place, value, kind=images.RAW, **more):
+            one = bytearray(images.file(ONE, kind, b'1' * 0x20, **more))
+            one[place] = value
+            return bytes(one)
+        for one, is_wrong in ((images.file(ONE, images.RAW, b'1' * 0x20, has_sum=True), False),
+                              (changed(0x30, 0, has_sum=True), True), (changed(0x11, 0, has_sum=True), True),
+                              (changed(0x30, 0, volumes.PAD, has_sum=True), True),
+                              (changed(0x30, 0, has_sum=True, is_large=True), True),
+                              (images.file(ONE, images.RAW, b'1' * 0x20, has_sum=True, is_large=True), False),
+                              (changed(0x17, 0xE8), False), (changed(0x30, 0), False), (changed(0x11, 0x5A), False),
+                              (changed(0x11, 0), True)):
+            for system in (images.FFS3, volumes.FFS1):
+                image = images.volume([images.file(TWO, images.RAW, b'2' * 8), one], 0x1000, system)
+                self.assertEqual(volumes.with_wrong_sum(bytes(0x1000) + image),
+                                 [0x1068] if is_wrong and system == images.FFS3 else [])
+
     def test_deleted_file_with_a_wrong_sum(self):
         """The core only looks at the size of a deleted one"""
         for wrong, state, expected in ((1, 0xE8, [TWO]), (1, 0xF8, []), (0, 0xF8, [ONE, TWO])):

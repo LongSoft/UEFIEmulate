@@ -40,17 +40,19 @@ def sections(*parts):
     return result
 
 
-def file(guid, kind, content, is_large=False, attributes=0):
+def file(guid, kind, content, is_large=False, attributes=0, has_sum=False):
     header_size = 32 if is_large else 24
     size = header_size + len(content)
     if is_large:
         attributes |= LARGE
+    if has_sum:
+        attributes |= 0x40
     header = bytearray(uuid.UUID(guid).bytes_le + struct.pack('<4B', 0, 0, kind, attributes))
     header += (0 if is_large else size).to_bytes(3, 'little') + b'\0'
     if is_large:
         header += struct.pack('<Q', size)
     header[16] = -sum(header) & 0xFF
-    header[17], header[23] = 0xAA, 0xF8
+    header[17], header[23] = -sum(content) & 0xFF if has_sum else 0xAA, 0xF8
     return bytes(header) + content
 
 

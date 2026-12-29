@@ -19,6 +19,7 @@ MOST_WRONG = 10000  # Places with the signature of a volume and without one
 FILE_HEADER, LARGE_FILE_HEADER, FILE_ALIGNMENT = 24, 32, 8
 HEADER_SUM, DATA_SUM, FILE_TYPE, FILE_ATTRIBUTES, FILE_SIZE, FILE_STATE = 0x10, 0x11, 0x12, 0x13, 0x14, 0x17
 LARGE_FILE = 1
+SUMMED, FIXED_SUMS = 0x40, (0x5A, 0xAA)  # Whether the content has a checksum, and what is at its place if it has none
 LARGE_ALIGNMENT, ALIGNMENT_SHIFT = 2, 3
 ALIGNMENTS, LARGE_ALIGNMENTS = (0, 4, 7, 9, 10, 12, 15, 16), (17, 18, 19, 20, 21, 22, 23, 24)
 PAD = 0xF0
@@ -147,7 +148,25 @@ def content(image, file, system=None):
 
 
 def files(image, volume):
-    """[(offset, GUID, type)] of the files in a volume, without pad files and deleted ones. The list ends in front of
+    """[(offset, GUID, type)] of the files in a volume, without pad files and deleted ones"""
+    return [(at, _guid(image, at), kind) for at, _, _, kind in _files(image, volume) if kind != PAD]
+
+
+def with_wrong_sum(image):
+    """The places of the files whose content has a wrong checksum. In EDK II a core stops at them. It doesn't know the
+    first version of the file system, where the checksum has another meaning"""
+    return [at for volume in volumes(image) if file_system(image, volume) != FFS1
+            for at, start, size, _ in _files(image, volume) if not _is_content_right(image, at, start, size)]
+
+
+def _is_content_right(image, file, start, size):
+    if image[file + FILE_ATTRIBUTES] & SUMMED:
+        return not (sum(image[start:start + size]) + image[file + DATA_SUM]) & 0xFF
+    return image[file + DATA_SUM] in FIXED_SUMS
+
+
+def _files(image, volume):
+    """[(offset, place and size of the content, type)] of the files that are there. The list ends in front of
     a file with a damaged header. As for the core, only the size of a deleted one has to make sense, and a large file
     in version 2 of the file system is passed over. The list also ends in front of a file that is larger than the rest
     of the volume, which a core can still find"""
@@ -170,8 +189,8 @@ def files(image, volume):
         if is_there and not _is_header_whole(image, at, start - at):
             break
         is_known = system == FFS3 or start - at == FILE_HEADER
-        if is_there and is_known and kind != PAD:
-            found.append((at, _guid(image, at), kind))
+        if is_there and is_known:
+            found.append((at, start, size, kind))
         at = volume + _aligned(start + size - volume, FILE_ALIGNMENT)
     return found
 
