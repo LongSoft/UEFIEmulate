@@ -635,6 +635,10 @@ class Calls(drivers.Drivers):
             runner, result = self.run_one(module)
             self.assertEqual(result.ending.value, 0)
             self.assertEqual(runner.call(ONE, 1, 40, 2)[:2], ('returned', 42))
+            self.assertEqual(runner.call(ONE, 1, runner.interface(ONE.lower()), 0).value, runner.interface(ONE))
+            self.assertEqual((runner.interface(ONE) > 0, runner.interface(TWO)), (True, 0))
+            loaded = '5B1B31A1-9562-11D2-8E3F-00A0C969723B'  # The emulator makes it for each driver
+            self.assertEqual((len(runner.handles.of(loaded)) > 0, runner.interface(loaded)), (True, 0))
             self.assertEqual(runner.call(ONE, 2, 40)[:2], ('returned', 80))
             for guid, number in ((TWO, 1), (ONE, 0)):
                 with self.assertRaises(ValueError):

@@ -300,6 +300,7 @@ from uefiemulate import dxe, pei, tree
 runner = pei.Pei(image, pei.Options(boot_mode=0x11), print)
 result = runner.run(module)
 print(result.ending.kind, result.statuses, result.made_up)
+print(runner.call(guid, 0, runner.services))
 runner.close()
 
 files = tree.extract(image, 'UEFIExtract')
@@ -309,9 +310,11 @@ print(result.ending, result.unmet, runner.call(guid, 0, argument))
 runner.close()
 ```
 
-`image` and `module` are bytes. `call()` calls a function of a protocol that the driver installed, by its number in the
-interface. A protocol that an SMM driver installed inside SMM is not found by it, and `call()` raises `ValueError` for
-it. `close()` frees the memory of the emulated machine, which is a lot.
+`image` and `module` are bytes. `call()` calls a function of a PPI or protocol that the module installed, by its number
+in the interface. Its arguments are numbers. `runner.interface(guid)` is the address of the interface itself, which many
+functions want, and `runner.machine.allocate(size)` and `runner.machine.write(address, data)` put data into memory. A
+protocol that an SMM driver installed inside SMM is not found by it, and `call()` raises `ValueError` for it. `close()`
+frees the memory of the emulated machine, which is a lot.
 
 For an SMM driver, `runner.smi(which, buffer=b'', registers=None)` calls its SMI handlers after `run()`, as `--smi`
 does. It raises `ValueError` if no handler is registered for `which`, and else returns an `Smi`:

@@ -124,6 +124,30 @@ class Pei(hardware.Hardware, phase.Phase):
                 ending = self._call(None, owner, module.entry, file, self.services)
         return self._notify_until(ending, self._next_notification)
 
+    def interface(self, guid):
+        """The address of a PPI that the module installed, which its functions often want, or 0"""
+        guid = phase.canonical_guid(guid)
+        return next((ppi.address for ppi in self.ppis if ppi.guid == guid and ppi.owner == MAIN), 0)
+
+    def call(self, guid, number, *arguments):
+        """Runs a function of a PPI that the module installed, and gives its Ending"""
+        guid, found = phase.canonical_guid(guid), self.interface(guid)
+        address = 0  # An interface of NULL, or one that cannot be read, has no function
+        if found:
+            try:
+                with self.machine.quietly():
+                    address = self.machine.number(found + number * self.machine.registers.size)
+            except BadPointer:
+                pass
+        if not any(start <= address < end and owner == MAIN for start, end, owner in self._places):
+            raise ValueError('the module has no function %d in the PPI %s' % (number, guid))
+        with self._each_call():
+            self.inside, self.shown = [(guid, MAIN)], {}
+            try:
+                return self.machine.call(address, *arguments)
+            finally:
+                self.inside = [(None, MAIN)]
+
     # The modules before the module
 
     def _file(self, guid, tree):

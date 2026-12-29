@@ -825,6 +825,8 @@ class Reads(Pei):
             self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
             at = len(image) - 0x8000
             self.assertEqual(result.reads, [(at + 0x20, 4, FOUR), (at + 0x30, 1, FOUR), (at + 0x40, 1, '')])
+            with self.assertRaisesRegex(ValueError, 'the module has no function 0 in the PPI ' + ONE):
+                runner.call(ONE, 0)  # It is the other one's
 
     def test_too_many(self):
         with unittest.mock.patch.object(phase, 'MOST_READS', 5):
@@ -846,6 +848,65 @@ class Reads(Pei):
             text = report.as_text(result._replace(reads=reads))
             self.assertEqual([line for line in text.split('\n') if line.startswith('Read')],
                              ['Read: ' + one for one in lines])
+
+
+class Calls(Pei):
+    MORE = """
+static size add(size a, size b) { post(5); return a + b; }
+static size asks(Pei pei)
+{
+    void* found;
+    (*pei)->report(pei, 1, 0x55, 0, 0, 0);
+    return (*pei)->locate(pei, &TWO, 0, 0, &found);
+}
+static void* const table[] = { (void*)add, (void*)asks, (void*)0x10 };
+static const Guid LETTERS = { 0xABCDEF00, 0, 0x4000, { 0x80 } };
+static const Descriptor given[] = { { PPI, &LETTERS, (void*)table }, { PPI | LAST, &THREE, 0 } };
+"""
+
+    def test_ppi_of_another_module(self):
+        """Only the module's own functions are called, whoever gave the PPI"""
+        more = 'static size mine(void) { return %d; } static void* table[] = { (void*)mine };' \
+               'static Descriptor given[] = { { PPI, &ONE, table }, { PPI | LAST, &TWO, table } };'
+        source = '%s\n%s\nsize entry(const u8* file, Pei pei)\n{\n    (void)file; (void)post; (void)same;' \
+                 '(void)THREE;\n    %s\n}\n'
+        for bits in self.BITS:
+            before = modules.build(source % (HEADER, more % 7, 'return (*pei)->install(pei, given);'), bits)
+            module = modules.build(source % (
+                HEADER, more % 8, '(*pei)->locate(pei, &TWO, 0, 0, &given[1].what);'
+                                  'return (*pei)->install(pei, given);'), bits)
+            image = flash(images.file(FOUR, images.PEIM, images.section(images.PE32, before)))
+            runner = pei.Pei(image, pei.Options(first=(FOUR,)), print)
+            self.addCleanup(runner.close)
+            self.assertEqual(runner.run(module).ending[:2], ('returned', 0))
+            self.assertEqual(runner.call(ONE, 0)[:2], ('returned', 8))
+            self.assertNotEqual(runner.interface(ONE), 0)
+            self.assertEqual(runner.interface(THREE), 0)
+            with self.assertRaisesRegex(ValueError, 'the module has no function 0 in the PPI ABCD0000-'):
+                runner.call('abcd0000-0000-4000-8000-000000000000', 0)
+            with self.assertRaisesRegex(ValueError, 'the module has no function 0 in the PPI ' + TWO):
+                runner.call(TWO, 0)
+
+    def test_function_of_a_ppi(self):
+        """It works after the run, also in small letters, and changes nothing in the result"""
+        for bits in self.BITS:
+            runner = pei.Pei(b'', pei.Options(seconds=5), print)
+            self.addCleanup(runner.close)
+            result = runner.run(modules.build(
+                '%s\n%s\nsize entry(const u8* file, Pei pei)\n{\n    (void)file; (void)same; (void)ONE;'
+                'return (*pei)->install(pei, given);\n}\n' % (HEADER, self.MORE), bits,
+                options=['-Wno-unused-const-variable']))
+            before, own = repr(result), 'ABCDEF00-0000-4000-8000-000000000000'
+            self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
+            self.assertEqual(runner.call(own.lower(), 0, 40, 2)[:2], ('returned', 42))
+            self.assertEqual([value for _, value in runner.codes], [5])
+            self.assertEqual(runner.call(own, 0, runner.interface(own.lower()), 0).value, runner.interface(own))
+            self.assertEqual(runner.call(own, 1, runner.services).value & 0xFF, 14)
+            self.assertEqual((list(runner.statuses), list(runner.missing), runner.codes), ([(1, 0x55)], [TWO], []))
+            self.assertEqual(repr(result), before)
+            for guid, number in ((own, 2), (own, 3), (TWO, 0), (THREE, 0)):
+                with self.assertRaisesRegex(ValueError, 'the module has no function %d in the PPI %s' % (number, guid)):
+                    runner.call(guid, number)
 
 
 class Notifications(Pei):

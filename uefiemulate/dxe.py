@@ -233,14 +233,18 @@ class Dxe(needed.Needed, events.Events, runtime.Runtime, tables.Tables, provided
         ending = self.machine.call(function, *arguments)
         return self._past_limit() or ending if ending.kind == 'returned' else ending
 
+    def interface(self, guid):
+        """The address of a protocol that the module installed, which its functions often want, or 0"""
+        found = self.handles.of(phase.canonical_guid(guid))
+        return next((one.address for one in found if one.owner and one.owner.is_main), 0)
+
     def call(self, guid, number, *arguments):
         """Runs a function of a protocol that the module installed, and gives its Ending"""
-        guid = phase.canonical_guid(guid)
-        found = [one for one in self.handles.of(guid) if one.owner and one.owner.is_main]
+        guid, found = phase.canonical_guid(guid), self.interface(guid)
         address = 0  # An interface of NULL, or one that cannot be read, has no function
-        if found and found[0].address:
+        if found:
             try:
-                address = self.machine.number(found[0].address + number * self.machine.registers.size)
+                address = self.machine.number(found + number * self.machine.registers.size)
             except BadPointer:
                 pass
         if not self._in_main(address):
