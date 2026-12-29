@@ -280,10 +280,11 @@ def read(path, most=-1):
 def unpacked_module(image, guid):
     """(code, line) of the first file with this GUID that has some, without a look into packed data, or None"""
     for volume in volumes.volumes(image):
+        system = volumes.file_system(image, volume)
         for at, name, _ in volumes.files(image, volume):
-            content = volumes.code(image, at) if name == guid else None
+            content = volumes.code(image, at, system) if name == guid else None
             if content:
-                start, size = volumes.content(image, at)
+                start, size = volumes.content(image, at, system)
                 place = [{'at': at, 'size': start + size - at}]
                 return content, {'item': {'place': place, 'type': 'file', 'guid': guid}}
     return None

@@ -17,8 +17,9 @@ def _end(image):
     for start in reversed(volumes.volumes(image)):
         end = start + volumes.volume_size(image, start)
         files = volumes.files(image, start)
-        if files and files[-1][1] == volumes.VOLUME_TOP and sum(volumes.content(image, files[-1][0])) == end:
-            return end
+        if files and files[-1][1] == volumes.VOLUME_TOP:
+            if sum(volumes.content(image, files[-1][0], volumes.file_system(image, start))) == end:
+                return end
     return len(image)
 
 
@@ -40,7 +41,8 @@ class Flash:
         self._files = {v: [(self.base + at, guid, kind) for at, guid, kind in volumes.files(self.image, v)]
                        for v in self.volumes}
         self._places = {v: [file[0] for file in files] for v, files in self._files.items()}
-        self._all_places = {place for places in self._places.values() for place in places}
+        systems = {v: volumes.file_system(self.image, v) for v in self.volumes}
+        self._systems = {place: systems[v] for v, places in self._places.items() for place in places}
 
     def _starts_the_processor(self, volume):
         start = self.base + volume
@@ -89,27 +91,35 @@ class Flash:
         can have the same bytes"""
         found = []
         for address, name, _ in sorted(file for files in self._files.values() for file in files):
-            start, size = volumes.content(self.image, address - self.base)
+            start, size = self.content(address)
             if self.image.find(data, start, start + size) >= 0:
                 if not guid or name == guid:
                     return address
                 found.append(address)
         return found[0] if found else None
 
+    def content(self, file):
+        """The place in the image of what a file has behind its header, and its size"""
+        return volumes.content(self.image, self.file(file), self.system(file))
+
+    def system(self, file):
+        """The version of the file system that a file is in, or None if there is no file at the address"""
+        return self._systems.get(file)
+
     def section(self, file, kind):
         """The address of what the first section of a kind has behind its header, or None"""
         offset = self.file(file)
-        found = None if offset is None else volumes.section(self.image, offset, kind)
+        found = None if offset is None else volumes.section(self.image, offset, kind, self.system(file))
         return None if found is None else self.base + found
 
     def code(self, file):
         """The bytes of the module in a file, or None"""
-        return volumes.code(self.image, self.file(file))
+        return volumes.code(self.image, self.file(file), self.system(file))
 
     def reference(self, file, guid):
         """What points to a file of the image in a stream"""
         at = self.file(file)
-        start, size = volumes.content(self.image, at)
+        start, size = self.content(file)
         return {'place': [{'at': self.place + at, 'size': start + size - at}], 'type': 'file', 'guid': guid}
 
     def volume(self, address):
@@ -119,4 +129,4 @@ class Flash:
 
     def file(self, address):
         """The same for a file"""
-        return self.offset(address) if address in self._all_places else None
+        return self.offset(address) if address in self._systems else None

@@ -571,7 +571,7 @@ class Pei(hardware.Hardware, phase.Phase):
         if offset is None:
             return self._error(INVALID_PARAMETER)
         image = self.flash.image
-        start, length = volumes.content(image, offset)
+        start, length = self.flash.content(file)
         attributes = volumes.alignment(image, offset) | MAPPED_FILE
         if image[offset + volumes.FILE_ATTRIBUTES] & FIXED:
             attributes |= FIXED_FILE

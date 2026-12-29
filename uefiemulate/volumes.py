@@ -100,46 +100,59 @@ def alignment(image, file):
     return powers[attributes >> ALIGNMENT_SHIFT & 7]
 
 
-def _is_large(image, file):
-    """The usual size of a large file is 0. In the first version the same attribute has another meaning"""
-    return bool(image[file + FILE_ATTRIBUTES] & LARGE_FILE) and _number(image, file + FILE_SIZE, 3) == 0
+def file_system(image, volume):
+    """The GUID that says which version it has"""
+    return _guid(image, volume + FILE_SYSTEM)
 
 
-def content(image, file):
-    """The (offset, size) of what a file has behind its header"""
-    if _is_large(image, file):
-        return file + LARGE_FILE_HEADER, _number(image, file + FILE_HEADER, 8) - LARGE_FILE_HEADER
+def _is_header_whole(image, file, size):
+    """Whether the sum of a file's header is right. Two of its bytes don't count"""
+    return not (sum(image[file:file + size]) - image[file + DATA_SUM] - image[file + FILE_STATE]) & 0xFF
+
+
+def _is_large(image, file, system):
+    """The mark alone says it, whatever is at the usual place of the size. In the first version of the file system the
+    same mark has another meaning. If nobody knows the version, one with a size there counts as such a file, unless
+    the sum of the short header is wrong"""
+    if system == FFS1 or not image[file + FILE_ATTRIBUTES] & LARGE_FILE:
+        return False
+    return bool(system) or not _number(image, file + FILE_SIZE, 3) or not _is_header_whole(image, file, FILE_HEADER)
+
+
+def content(image, file, system=None):
+    """The (offset, size) of what a file has behind its header. `system` is the version of the file system around it, as
+    file_system() gives it. The size of a large one has eight bytes, but the core only uses four"""
+    if _is_large(image, file, system):
+        return file + LARGE_FILE_HEADER, _number(image, file + FILE_HEADER, 4) - LARGE_FILE_HEADER
     return file + FILE_HEADER, _number(image, file + FILE_SIZE, 3) - FILE_HEADER
 
 
 def files(image, volume):
     """[(offset, GUID, type)] of the files in a volume, without pad files and deleted ones. The list ends in front of
-    a file with a damaged header"""
+    a file with a damaged header. As for the core, only the size of a deleted one has to make sense, and a large file
+    in version 2 of the file system is passed over. The list also ends in front of a file that is larger than the rest
+    of the volume, which a core can still find"""
     end = volume + volume_size(image, volume)
-    system = _guid(image, volume + FILE_SYSTEM)
+    system = file_system(image, volume)
     if end == volume or system not in (FFS1, FFS2, FFS3):
         return []
     found = []
     at = volume + _aligned(_first_file(image, volume), FILE_ALIGNMENT)
     erased = 0xFF if _number(image, volume + VOLUME_ATTRIBUTES, 4) & ERASED_TO_ONES else 0
     while at + FILE_HEADER <= end:
-        header = image[at:at + FILE_HEADER]
-        state = header[FILE_STATE] ^ erased
+        state, kind = image[at + FILE_STATE] ^ erased, image[at + FILE_TYPE]
+        start, size = content(image, at, system)
         if state == HEADER_CONSTRUCTION or HEADER_INVALID <= state < 2 * HEADER_INVALID:
-            at += FILE_HEADER
+            at = start
             continue
-        is_large = _is_large(image, at)
-        if not DATA_VALID <= state < HEADER_INVALID or is_large and (
-                system != FFS3 or at + LARGE_FILE_HEADER > end):
+        if not DATA_VALID <= state < HEADER_INVALID or size < 0 or start + size > end:
             break
-        covered = image[at:at + (LARGE_FILE_HEADER if is_large else FILE_HEADER)]
-        if (sum(covered) - header[DATA_SUM] - header[FILE_STATE]) & 0xFF:
+        is_there = state < DELETED
+        if is_there and not _is_header_whole(image, at, start - at):
             break
-        start, size = content(image, at)
-        if size < 0 or start + size > end:
-            break
-        if state < DELETED and header[FILE_TYPE] != PAD:
-            found.append((at, _guid(image, at), header[FILE_TYPE]))
+        is_known = system == FFS3 or start - at == FILE_HEADER
+        if is_there and is_known and kind != PAD:
+            found.append((at, _guid(image, at), kind))
         at = volume + _aligned(start + size - volume, FILE_ALIGNMENT)
     return found
 
@@ -148,9 +161,9 @@ def _guid(image, offset):
     return str(uuid.UUID(bytes_le=bytes(image[offset:offset + 16]))).upper()
 
 
-def _find_section(image, file, kind):
+def _find_section(image, file, kind, system):
     """The (offset, size) of what the first section of a kind has behind its header, or None"""
-    start, size = content(image, file)
+    start, size = content(image, file, system)
     at, end = start, start + size
     while at + SECTION_HEADER <= end:
         section_size, header_size = _number(image, at, 3), SECTION_HEADER
@@ -164,18 +177,18 @@ def _find_section(image, file, kind):
     return None
 
 
-def section(image, file, kind):
+def section(image, file, kind, system=None):
     """The place of what the first section of a kind has behind its header, or None"""
-    found = _find_section(image, file, kind)
+    found = _find_section(image, file, kind, system)
     return found and found[0]
 
 
-def code(image, file):
+def code(image, file, system=None):
     """The bytes of the module in a file, or None"""
-    return next(filter(None, (section_content(image, file, kind) for kind in CODE_SECTIONS)), None)
+    return next(filter(None, (section_content(image, file, kind, system) for kind in CODE_SECTIONS)), None)
 
 
-def section_content(image, file, kind):
+def section_content(image, file, kind, system=None):
     """The bytes of the first section of a kind, or None"""
-    found = _find_section(image, file, kind)
+    found = _find_section(image, file, kind, system)
     return found and bytes(image[found[0]:sum(found)])

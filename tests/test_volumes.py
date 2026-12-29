@@ -3,6 +3,7 @@ import random
 import struct
 import time
 import unittest
+import uuid
 
 import images
 from uefiemulate import volumes
@@ -65,7 +66,52 @@ class Volumes(unittest.TestCase):
         volume = images.volume(content, 0x1000, images.FFS3)
         self.assertEqual(self.files(volume), [(ONE, images.RAW), (TWO, images.RAW)])
         self.assertEqual(volumes.content(volume, 0x48), (0x48 + 32, 0x200))
-        self.assertEqual(self.files(images.volume(content, 0x1000, images.FFS2)), [])
+
+    def test_large_file_in_version_2(self):
+        """The core passes over it, and goes on behind its end"""
+        content = [images.file(ONE, images.RAW, b'1' * 0x200, is_large=True), images.file(TWO, images.RAW, b'2')]
+        self.assertEqual(self.files(images.volume(content, 0x1000, images.FFS2)), [(TWO, images.RAW)])
+
+    def test_file_with_both_sizes(self):
+        """The mark alone says that a file is large, whatever the usual place of the size has"""
+        inner = images.file(THREE, images.RAW, b'3')
+        for size in (0x100, 0x10F0):  # The sum of the second one's bytes is 0, so both headers have a right sum
+            large = self.header(ONE, 0x40, size)
+            content = large + bytes(0x40 - 32) + inner + bytes(size - 0x40 - len(inner))
+            volume = images.volume([content, images.file(TWO, images.RAW, b'2')], 0x8000, images.FFS3)
+            with self.subTest(size=size):
+                self.assertEqual(self.files(volume), [(ONE, images.RAW), (TWO, images.RAW)])
+                self.assertEqual(volumes.content(volume, 0x48, images.FFS3), (0x48 + 32, size - 32))
+
+    def header(self, guid, short, size, state=0xF8, wrong=0):
+        """The header of a file with the mark of a large one, and with both sizes"""
+        header = bytearray(uuid.UUID(guid).bytes_le + bytes([0, 0, images.RAW, 1]) + short.to_bytes(3, 'little') + b'\0'
+                           + struct.pack('<Q', size))
+        header[0x10] = (wrong - sum(header)) & 0xFF
+        header[0x17] = state
+        return bytes(header)
+
+    def test_large_file_of_an_impossible_size(self):
+        """The core has only four bytes for it, whatever is in the other four"""
+        large = self.header(ONE, 0, 0x40 + (1 << 32)) + bytes(0x20)
+        volume = images.volume([large, images.file(TWO, images.RAW, b'2')], 0x1000, images.FFS3)
+        self.assertEqual(self.files(volume), [(ONE, images.RAW), (TWO, images.RAW)])
+        self.assertEqual(volumes.content(volume, 0x48, images.FFS3), (0x48 + 32, 0x20))
+
+    def test_deleted_file_with_a_wrong_sum(self):
+        """The core only looks at the size of a deleted one"""
+        for wrong, state, expected in ((1, 0xE8, [TWO]), (1, 0xF8, []), (0, 0xF8, [ONE, TWO])):
+            one = bytearray(images.file(ONE, images.RAW, b'1' * 0x20))
+            one[0x10], one[0x17] = (one[0x10] + wrong) & 0xFF, state
+            volume = images.volume([bytes(one), images.file(TWO, images.RAW, b'2')], 0x1000)
+            self.assertEqual([guid for guid, _ in self.files(volume)], expected)
+
+    def test_unfinished_large_header(self):
+        """It takes the place of a large one"""
+        for state in (0xFE, 0xDE):
+            for system in (images.FFS2, images.FFS3):
+                content = self.header(ONE, 0, 0x20, state) + images.file(TWO, images.RAW, b'2')
+                self.assertEqual(self.files(images.volume([content], 0x1000, system)), [(TWO, images.RAW)])
 
     def test_first_version(self):
         """Its files are never large. The attribute that says so later has another meaning here"""
