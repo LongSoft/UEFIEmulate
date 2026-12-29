@@ -4,7 +4,7 @@ import struct
 import uuid
 import zlib
 
-from uefiemulate import hobs, volumes
+from uefiemulate import hobs
 from uefiemulate.flash import FOUR_GB
 from uefiemulate.machine import PAGE
 from uefiemulate.phase import GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES, SUCCESS, Service
@@ -113,9 +113,8 @@ class Tables:
             self.hobs.add(hobs.RESOURCE_KIND, bytes(GUID_SIZE) + struct.pack('<2I2Q', 0, PRESENT_MEMORY, region.start,
                                                                              region.end - region.start))
         self.hobs.add(hobs.PROCESSOR_KIND, struct.pack('<2B6x', ADDRESS_BITS, PORT_BITS))
-        for volume in () if self.options.late_volumes else self.flash.order:
-            self.hobs.add(hobs.VOLUME_KIND, struct.pack('<2Q', self.flash.base + volume,
-                                                        volumes.volume_size(self.flash.image, volume)))
+        if not self.options.late_volumes:
+            self.hobs.add_volumes(self.flash)
         content = settings(self.tree)
         if content and not self.hobs.add(hobs.GUID_KIND, content):
             self.lines.append('the settings of the image for PEI are too large for a HOB')

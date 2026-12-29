@@ -834,6 +834,20 @@ class Reads(Pei):
                 self.assertEqual((len(result.reads), result.left_out), (5, {'reads': 0x100 - 5}))
                 self.assertIn('Not listed: 251 more places of the image that were read', report.as_text(result))
 
+    def test_hobs_of_volumes(self):
+        """If the user wants them, the module finds each volume in the list. It didn't leave them there itself"""
+        image = images.volume([], 0x3000) + images.volume([], 0x5000)
+        body = 'u8* at; (*pei)->get_hobs(pei, (void**)&at); size count = 0;' \
+               'for (; *(u16*)at != 0xFFFF; at += *(u16*)(at + 2)) if (*(u16*)at == 5) { count++;' \
+               '    if (*(u16*)(at + 2) != 24 || ((u32*)*(size*)(at + 8))[10] != 0x4856465F) return 0x100;' \
+               '    post((u8)(*(u32*)(at + 16) >> 12)); }' \
+               'u8* own; (*pei)->create_hob(pei, 4, 32, (void**)&own); return count;'
+        for given, count, sizes in (({}, 0, []), ({'volume_hobs': True}, 2, [5, 3])):
+            for result in self.results(body, image=image, **given):
+                self.assertEqual((result.ending[:2], [value for _, value in result.ports]),
+                                 (('returned', count), sizes))
+                self.assertEqual([kind for kind, _ in result.hobs], [4])
+
     def test_text(self):
         """Places near each other are one, the largest are listed, and the others are counted"""
         result = self.results('return 0;', reads=True)[0]

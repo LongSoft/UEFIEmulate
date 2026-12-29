@@ -78,6 +78,7 @@ Only for `pei`:
 | `--boot-mode N` | the boot mode, 0 if not given |
 | `--first GUID` | runs this module of the image before the module, as the PEI core would have done. Its PPIs, HOBs and notifications stay, as does the boot mode. Can be given more than once, and they run in that order. The module that keeps the PCDs is one that many others need |
 | `--hardware` | gives the module the timers, serial ports and clock that DXE drivers have, see [below](#what-the-result-means). Without it they are 0, and a module that waits for a timer waits for ever |
+| `--volume-hobs` | puts a HOB for each volume of the image into the list of HOBs, as many boards do before the module runs. Some modules that check a volume look for it there, and read from address 0 if there is none |
 | `--installed-only` | runs no notification whose PPI nobody installs. Without this option it runs at the end, with a stand-in. The PPI is then "Not found", if `--stand-in` doesn't give it |
 
 Only for `dxe` and `smm`:
@@ -286,8 +287,8 @@ around it: "first used in the code from".
 
 Some things are different from a board without a line in the output:
 
-- **The list of HOBs** of a PEI module has only its first one, for the handoff. HOBs about memory, the processor or
-  volumes are missing.
+- **The list of HOBs** of a PEI module has only its first one, for the handoff, and with `--volume-hobs` those of the
+  volumes. HOBs about memory and the processor are missing.
 - **Control registers** and the descriptor tables are the ones of the engine.
 - **Notifications** run as the PEI core runs them. One whose PPI nobody installs runs at the end, with a stand-in,
   or with `--installed-only` not at all.

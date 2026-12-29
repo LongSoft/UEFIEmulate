@@ -2,6 +2,8 @@
 """The list of HOBs, by which PEI tells DXE what it knows"""
 import struct
 
+from uefiemulate.volumes import volume_size
+
 HOB_HEADER, HANDOFF = struct.Struct('<2HI'), struct.Struct('<2HI2I5Q')
 ALIGNMENT, LARGEST = 8, 0xFFF8
 HANDOFF_KIND, RESOURCE_KIND, GUID_KIND, VOLUME_KIND, PROCESSOR_KIND, END_KIND = 1, 3, 4, 5, 6, 0xFFFF
@@ -47,6 +49,11 @@ class Hobs:
         if address is not None:
             self.machine.write(address + HOB_HEADER.size, content)
         return address is not None
+
+    def add_volumes(self, flash):
+        """One for each volume that the processor sees, in the order of the PEI core. Whether there was room for all"""
+        return all([self.add(VOLUME_KIND, struct.pack('<2Q', flash.base + volume, volume_size(flash.image, volume)))
+                    for volume in flash.order])
 
     def contents(self):
         """[(type, content)] of all behind the first one, up to one whose size is damaged"""

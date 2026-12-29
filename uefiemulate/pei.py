@@ -58,13 +58,14 @@ class Options(phase.Options):
     installed_only: bool = False  # No notification gets a stand-in for a PPI that nobody installs
     first: tuple = ()  # The GUIDs of modules of the image that run before the module
     reads: object = False  # Whether the result says what was read of the image, or of which places
+    volume_hobs: bool = False  # Whether the list of HOBs has one for each volume of the image
 
     # The boot mode is first, so Options(0x11) sets it
     def __init__(self, boot_mode=0, *options, named='', installed_only=False, hardware=False, first=(),
-                 reads=False, **others):
+                 reads=False, volume_hobs=False, **others):
         super().__init__(*options, **others)  # Then the others, in the order of the fields of the phase
         self.boot_mode, self.named = boot_mode, phase.canonical_guid(named) if named else ''
-        self.installed_only, self.hardware = installed_only, hardware
+        self.installed_only, self.hardware, self.volume_hobs = installed_only, hardware, volume_hobs
         self.first, self.reads = tuple(phase.canonical_guid(guid) for guid in first), reads
 
 
@@ -100,7 +101,8 @@ class Pei(hardware.Hardware, phase.Phase):
         reads = self._reads()
         left = phase.left_out(notifications=self.endings, statuses=self.statuses, missing=self.missing,
                               notifications_before=self.endings_before, reads=getattr(reads, 'left', 0))
-        hobs = [(kind, content, self._hobs_before.get(at, MAIN)) for at, kind, content in self.hobs.places()]
+        hobs = [(kind, content, self._hobs_before.get(at, MAIN)) for at, kind, content in self.hobs.places()
+                if at >= self._first_hob]
         own, others = [one[:2] for one in hobs if one[2] == MAIN], [one for one in hobs if one[2] != MAIN]
         # A call that comes later changes nothing in it
         return Result(ending, list(self.endings), list(self.statuses), self.codes, dict(self.used),
@@ -302,6 +304,9 @@ class Pei(hardware.Hardware, phase.Phase):
         for system in (volumes.FFS2, volumes.FFS3):
             self._make_ppi(system, self._table(VOLUME_SERVICES, end=VOLUME_PPI_END))
         self.hobs = hobs.Hobs(machine, HOBS_SIZE, self.boot_mode)
+        if self.options.volume_hobs and not self.hobs.add_volumes(self.flash):
+            self.lines.append('the list of HOBs has no room for all volumes')
+        self._first_hob = self.hobs.end  # Those in front of it are no module's
 
     # PPIs and notifications
 
