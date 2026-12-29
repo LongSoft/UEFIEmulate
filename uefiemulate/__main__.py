@@ -26,6 +26,7 @@ MOST_PROBLEMS = 5  # That are printed without --log
 MOST_SECONDS = 24 * 60 * 60
 TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
                           [])
+NOTHING_CHANGED = '--control needs a changed image, with --changed or --flip'
 CORE_SECONDS = 300  # For a run of a PEI core, if the user wants no other time. Some hash the whole flash more than once
 NO_ANSWER = 3  # The exit code of pei-core if no image is different, and one has no answer
 INTERRUPTED = 130  # The exit code after Ctrl-C, as a shell has it
@@ -199,6 +200,8 @@ def add_core_options(one):
 def add_flip(one):
     one.add_argument('--flip', type=number, action='append', default=[], metavar='PLACE',
                      help='the same as --changed, with a copy whose byte at this place has all bits the other way')
+    one.add_argument('--control', action='store_true', help='if a changed image takes no other way, damage it at each '
+                     'changed place, one after another. It only stays the same if each of these is noticed')
 
 
 def add_image_options(one):
@@ -321,6 +324,14 @@ def copy_of(path, original):
     return content
 
 
+def controlled(a, original, content, where, ask):
+    """The Answer that `ask` gives for a changed image, after a control if the user wants one"""
+    answer = ask(content, where)
+    if a.control and (answer.word == compare.SAME or answer.differs and answer.word == compare.NO_ANSWER):
+        return compare.with_control(answer, original, content, where, ask)
+    return answer
+
+
 def flipped(original, path, places):
     """(name, content) of a copy for each place, made only when it is asked for, as an image can be large"""
     for place in places:
@@ -399,6 +410,8 @@ def compare_images(a):
         raise Unusable('pei-core has no output in UTEF yet')
     if a.memory_at in a.leave_out:
         raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
+    if a.control and not (a.changed or a.flip):
+        raise Unusable(NOTHING_CHANGED)
     original = read(a.original)
     changed = [(path, copy_of(path, original)) for path in a.changed]
     others = itertools.chain(changed, flipped(original, a.original, a.flip))
@@ -426,21 +439,24 @@ def compare_images(a):
                     raise Unusable("%s isn't a module that the core finds in the image" % guid)
             print('\n'.join(core_lines(first, setup)), flush=True)
             again, words = None, []
+
+            def ask(content, where):
+                nonlocal again, setup
+                try:
+                    again = again or run_core(original, setup)
+                    changed_run = run_core(content, setup, where)
+                except core.NoCore as error:
+                    return compare.Answer(compare.NO_ANSWER, [str(error)], [])
+                except AllOver:
+                    return TOO_LATE
+                setup = core.learned(setup, changed_run)._replace(seconds=setup.seconds)
+                return compare.answer(first, again, changed_run, where)
             for path, content in others:
                 where = compare.places(original, content)
                 if not where:
                     answer = compare.Answer(compare.SAME, ['it is the same as the original'], [])
                 else:
-                    try:
-                        again = again or run_core(original, setup)
-                        changed_run = run_core(content, setup, where)
-                    except core.NoCore as error:
-                        answer = compare.Answer(compare.NO_ANSWER, [str(error)], [])
-                    except AllOver:
-                        answer = TOO_LATE
-                    else:
-                        setup = core.learned(setup, changed_run)._replace(seconds=setup.seconds)
-                        answer = compare.answer(first, again, changed_run, where)
+                    answer = controlled(a, original, content, where, ask)
                 words.append(answer.word)
                 show_answer(path, answer)
     except AllOver:
@@ -465,16 +481,20 @@ def compare_runs(a, found, first):
         finally:
             runner.close()
     again, words = None, []
-    copies = ((path, copy_of(path, found.image)) for path in a.changed)
-    for path, content in itertools.chain(copies, flipped(found.image, a.image, a.flip)):
-        where, began = compare.places(found.image, content), time.monotonic()
+
+    def ask(content, where):
+        nonlocal again
+        began = time.monotonic()
         try:
             other = named(argparse.Namespace(**{**vars(a), 'image': path, 'content': content}))
             a.until += time.monotonic() - began  # What UEFIExtract takes does not count
             again = again or run_with(found, False)[0]
-            answer = compare.answer_of_module(first, again, *run_with(other, [place[:2] for place in where]), where)
+            return compare.answer_of_module(first, again, *run_with(other, [place[:2] for place in where]), where)
         except (Unusable, tree.NoTree, ValueError) as error:
-            answer = compare.Answer(compare.NO_ANSWER, [str(error)], [])
+            return compare.Answer(compare.NO_ANSWER, [str(error)], [])
+    copies = ((path, copy_of(path, found.image)) for path in a.changed)
+    for path, content in itertools.chain(copies, flipped(found.image, a.image, a.flip)):
+        answer = controlled(a, found.image, content, compare.places(found.image, content), ask)
         words.append(answer.word)
         show_answer(path, answer)
     return code_of(words)
@@ -516,6 +536,8 @@ def run(arguments):
     changed = '--changed' if getattr(a, 'changed', []) else '--flip' if getattr(a, 'flip', []) else ''
     if changed and (a.utef or a.tree or not a.image):
         raise Unusable('%s needs the original as --image, and does not go with --utef or --tree' % changed)
+    if getattr(a, 'control', False) and not changed:
+        raise Unusable(NOTHING_CHANGED)
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
     if smi is None and (buffer_file or registers):
         raise Unusable('--buffer and --register go with --smi, which calls the handlers')

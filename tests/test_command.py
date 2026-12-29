@@ -610,6 +610,53 @@ class Command(unittest.TestCase):
         self.assertIn('Byte %Xh flipped: NO ANSWER' % (len(image) - 1), out)
         self.assertEqual(seen, [image, image[:-1] + bytes([image[-1] ^ 0xFF])])
 
+    def test_control(self):
+        """A verdict in a HOB counts too, as the changed image left the same one"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        path, two = self.file('image.bin', image), self.changed(image, 0x18003, 0x19003)
+        hob = 'u8* hob; (*pei)->create_hob(pei, 4, 32, (void**)&hob); for (int i = 0; i < 24; i++) hob[8 + i] = 0;' \
+              'hob[8] = %s; return 0;'
+        look = self.SUMS + 'u32 other = *(volatile u8*)(size)0xFFFF9003u;'
+        fine = 'sum != 0x40 * 0xFF && sum != 0x40 * 0xFF - 0x10'
+        both = '(%s) || (other != 0xFF && other != 0xEF)' % fine
+        for check, code, word, lines in (
+                (both, 0, 'SAME', ['a damaged byte at 18003h is noticed: only now: Left: HOB',
+                                   'a damaged byte at 19003h is noticed: only now: Left: HOB']),
+                (fine, 3, 'NO ANSWER', ['a damaged byte at 18003h is noticed: only now: Left: HOB',
+                                        'a damaged byte at 19003h is not noticed'])):
+            with self.subTest(check=check):
+                module = self.file('module.efi', self.module(look + hob % ('(%s) + (other & 0)' % check)))
+                self.assertIn(': SAME\n', self.run_it(module, '--image', path, '--changed', two)[1])
+                found, out, errors = self.run_it(module, '--image', path, '--changed', two, '--control')
+                self.assertEqual((found, errors), (code, ''), out)
+                self.assertIn('%s: %s\n' % (two, word), out)
+                for line in lines:
+                    self.assertIn('\n  ' + line, out)
+
+    def test_control_after_no_answer(self):
+        """It is only for an image that is the same"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        arguments = [self.file('module.efi', self.module(self.SUMS + 'return sum & 0;')), '--image',
+                     self.file('image.bin', image), '--flip', '19003']
+        self.assertEqual(self.run_it(*arguments, '--control'), self.run_it(*arguments))
+
+    def test_control_with_a_broken_image(self):
+        """What can't run says nothing about the changed bytes"""
+        code = modules.terse(self.module('return 0;'))
+        image = images.volume([images.file(TWO, images.PEIM, images.section(images.TE, code))], 0x20000)
+        path, real = self.file('image.bin', image), command.named
+
+        def named(a):
+            if a.content and a.content[0x18003] not in (0xFF, 0xEF):
+                raise command.Unusable('it is broken')
+            return real(a)
+        module = self.file('module.efi', self.module(self.SUMS + 'return sum & 0;'))
+        with unittest.mock.patch.object(command, 'named', named):
+            code, out, _ = self.run_it(module, '--image', path, '--changed', self.changed(image, 0x18003), '--control')
+        self.assertEqual(code, 3, out)
+        self.assertIn(': NO ANSWER\n  it is the same, but the control has no answer for each place\n', out)
+        self.assertIn('\n  a damaged byte at 18003h: it is broken\n', out)
+
     def test_more_than_one_changed_image(self):
         """The exit code is that of the most telling answer, and the original's result comes first"""
         image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
@@ -727,6 +774,7 @@ class Command(unittest.TestCase):
                                 (['--image', path, '--changed', path, '--tree', path], 'not go with --utef or --tree'),
                                 (['--image', path, '--changed', short], 'another size'),
                                 (['--flip', '0'], '--flip needs the original as --image'),
+                                (['--image', path, '--control'], '--control needs'),
                                 (['--image', path, '--flip', '0', '--tree', path], 'not go with'),
                                 (['--image', path, '--flip', '1FFFF', '--flip', '20000'],
                                  '%s has no byte at 20000h' % path)):

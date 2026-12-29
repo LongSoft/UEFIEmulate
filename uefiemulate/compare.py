@@ -13,14 +13,16 @@ MOST_NAMED = 5  # Modules, HOBs and so on that are named for one reason
 MOST_LINES = 10  # Lines of a result that are not the same
 BOOT_MODES = {0: 'normal', 0x11: 'waking up from S3', 0x12: 'update of the flash', 0x20: 'recovery'}
 
-# word is one of the three above. reasons are the sentences that say why, and places those about the changed bytes
-Answer = collections.namedtuple('Answer', 'word reasons places')
+# word is one of the three above. reasons are the sentences that say why, and places those about the changed bytes.
+# differs says whether anything but the bytes was another than with the original, or is None if nobody knows
+Answer = collections.namedtuple('Answer', 'word reasons places differs', defaults=(None,))
 # Where two images differ, with a 1 in changed for each byte that is another one
 Place = collections.namedtuple('Place', 'start end changed')
 # What modules that ran alone read of the changed places, in the form of a core.Run
 Readers = collections.namedtuple('Readers', 'reads core names')
 Read = collections.namedtuple('Read', 'done copied by is_visible')
 MODULE = 'module'  # In the place of the GUID of a core, as there is none
+ONLY_NOW = 'only now: '  # Before a line that only the result for the changed image has
 # How the lines of a result begin that say which way a module took. The others can only come from other data
 WAYS = 'Ended', 'Notification', 'Ran before', 'Status code', 'Port', 'Boot mode', 'Installed'
 
@@ -64,15 +66,15 @@ def answer(original, again, changed, where):
         return Answer(NO_ANSWER, [reason], about)
     ways = _ways(original, changed)
     if ways:
-        return Answer(DIFFERENT, ways, about)
+        return Answer(DIFFERENT, ways, about, True)
     traces = _traces(original, changed)
     if traces:
-        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about)
+        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about, True)
     if changed.boot_mode is None:
         return Answer(NO_ANSWER, ['the core does not say its boot mode at the end'], about)
     if not all_read:
-        return Answer(NO_ANSWER, ['all goes on as before, but no module read all of the changed bytes'], about)
-    return Answer(SAME, [], about)
+        return Answer(NO_ANSWER, ['all goes on as before, but no module read all of the changed bytes'], about, False)
+    return Answer(SAME, [], about, False)
 
 
 def answer_of_module(original, again, changed, flash, where):
@@ -90,12 +92,46 @@ def answer_of_module(original, again, changed, flash, where):
         return Answer(NO_ANSWER, ['the runs of the original are not the same twice'], about)
     ways, traces = _other_lines(original, changed)
     if ways:
-        return Answer(DIFFERENT, ways, about)
+        return Answer(DIFFERENT, ways, about, True)
     if traces:
-        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about)
+        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about, True)
     if not all_read:
-        return Answer(NO_ANSWER, ['all goes on as before, but not all of the changed bytes were read'], about)
-    return Answer(SAME, [], about)
+        return Answer(NO_ANSWER, ['all goes on as before, but not all of the changed bytes were read'], about, False)
+    return Answer(SAME, [], about, False)
+
+
+def with_control(answer, original, content, where, ask):
+    """The Answer for a changed image that takes no other way, after a control: a run with a damaged byte for each
+    changed place. `content` is that of the changed image, and ask(content, places) gives the Answer for another one.
+    SAME stays only if each damaged byte is noticed. As the changed bytes made no difference at all, any difference
+    counts, also one in a HOB. If they did make one, only another way counts, and there is one more reason then, but
+    still no answer"""
+    is_same, lines, found = answer.word == SAME, [], []
+    for place in where:
+        damaged_content, at = damaged(original, content, place)
+        one = ask(damaged_content, where)  # The same bytes as before are not those of the original
+        found.append(one.differs if is_same else one.word == DIFFERENT)
+        reason = next((line for line in one.reasons if line.startswith(ONLY_NOW)), ''.join(one.reasons[:1]))
+        what = ' is noticed: ' + reason if found[-1] else ': ' + reason if one.differs is None else \
+            ' is not noticed' if is_same else ' leads to no other way'
+        lines.append('a damaged byte at %Xh' % at + what)
+    answer = answer._replace(places=answer.places + lines)
+    if not is_same:
+        more = ['but each damaged byte makes it go another way, and this image does not'] if all(found) else []
+        return answer._replace(reasons=answer.reasons + more)
+    if all(found):
+        return answer
+    reason = 'not every damaged byte is noticed, so maybe nobody checks the changed ones' if False in found else \
+        'the control has no answer for each place'
+    return Answer(NO_ANSWER, ['it is the same, but ' + reason], answer.places)
+
+
+def damaged(original, changed, place):
+    """(a copy of the changed image, where it has another byte): the first changed one of a place, with a value that
+    neither of the images has there"""
+    at = place.start + place.changed.index(1)
+    value = next(value for value in (changed[at] ^ 0xFF, changed[at] ^ 0x0F) if value != original[at])
+    return changed[:at] + bytes([value]) + changed[at + 1:], at
 
 
 def _endings(result):
@@ -121,7 +157,7 @@ def _other_lines(original, changed):
     """Two lists of sentences about the lines that only one of the results has: those about the way that the module
     took, and the others"""
     before, now = (collections.Counter(_lines_of(result)) for result in (original, changed))
-    found = [('no longer: ', line) for line in before - now] + [('only now: ', line) for line in now - before]
+    found = [('no longer: ', line) for line in before - now] + [(ONLY_NOW, line) for line in now - before]
     lists = [], []
     for word, line in found:
         lists[not line.startswith(WAYS)].append(word + line)

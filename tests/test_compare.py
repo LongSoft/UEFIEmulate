@@ -199,6 +199,60 @@ class Answers(unittest.TestCase):
     def test_an_original_that_is_never_the_same(self):
         self.check(compare.NO_ANSWER, 'not the same twice', self.all_read(boot_mode=0x20), again=run(codes=[]))
 
+    def test_differs(self):
+        """What a control asks: whether anything went on in another way, or None if nobody knows"""
+        for changed, wanted in ((dict(boot_mode=0x20), True), (dict(hobs=[(4, b'other')]), True), ({}, False),
+                                (dict(core_file='other'), None), (dict(volumes=[1]), None),
+                                (dict(boot_mode=None), None)):
+            with self.subTest(changed=changed):
+                found = compare.answer(run(), run(), self.all_read(**changed), self.WHERE)
+                self.assertIs(found.differs, wanted)
+        self.assertIs(compare.answer(run(), run(), run(reads=[read(bytes(4))]), self.WHERE).differs, False)
+
+    def test_with_control(self):
+        """The worst of what the control found. No answer for one place doesn't hide that another isn't noticed"""
+        where, original, content = [Place(0, 1, b'\1'), Place(100, 101, b'\1')], bytes(101), b'\1' + bytes(99) + b'\1'
+        for found, word, text in (([True, True], compare.SAME, ''), ([True, False], compare.NO_ANSWER, 'not every'),
+                                  ([False, None], compare.NO_ANSWER, 'not every'),
+                                  ([None, True], compare.NO_ANSWER, 'has no answer for each place')):
+            with self.subTest(found=found):
+                asked, left = [], list(found)
+
+                def ask(damaged, places):
+                    asked.append((damaged, places))
+                    return compare.Answer(compare.DIFFERENT, ['why'], [], left.pop(0))
+                answer = compare.with_control(compare.Answer(compare.SAME, [], ['read']), original, content, where, ask)
+                self.assertEqual((answer.word, answer.places[0], len(answer.places)), (word, 'read', 3))
+                self.assertIn(text, ''.join(answer.reasons))
+                self.assertEqual(asked, [(b'\xFE' + content[1:], where), (content[:100] + b'\xFE', where)])
+
+    def test_with_control_and_no_answer(self):
+        """If the changed image left something else, only another way of a damaged one says something"""
+        where, content = [Place(0, 1, b'\1'), Place(100, 101, b'\1')], b'\1' + bytes(99) + b'\1'
+        other = compare.Answer(compare.NO_ANSWER, ['another HOB'], ['read'], True)
+        way = compare.Answer(compare.DIFFERENT, ['another way'], [], True)
+        late = compare.Answer(compare.NO_ANSWER, ['too late'], [])
+        same = compare.Answer(compare.SAME, [], [], False)
+        for found, more, last in (([way, way], 1, 'is noticed: another way'), ([way, late], 0, ': too late'),
+                                  ([way, other], 0, 'leads to no other way'),
+                                  ([way, same], 0, 'leads to no other way')):
+            with self.subTest(found=found):
+                left = list(found)
+                answer = compare.with_control(other, bytes(101), content, where, lambda *arguments: left.pop(0))
+                self.assertEqual((answer.word, len(answer.reasons)), (compare.NO_ANSWER, 1 + more))
+                self.assertEqual(len(answer.places), 3)
+                self.assertTrue(answer.places[2].startswith('a damaged byte at 64h'))
+                self.assertTrue(answer.places[2].endswith(last), answer.places[2])
+
+    def test_damaged(self):
+        """The first changed byte of a place, with a value that neither of the images has there"""
+        place = compare.Place(2, 6, bytes([0, 1, 0, 1]))
+        for one, two in ((0x10, 0x20), (0x00, 0xFF), (0xFF, 0x00)):
+            original, changed = (bytes([value, 7, 7, value, 7, value]) for value in (one, two))
+            content, at = compare.damaged(original, changed, place)
+            self.assertEqual((at, content[:3], content[4:]), (3, changed[:3], changed[4:]))
+            self.assertNotIn(content[3], (one, two))
+
     def test_a_core_that_starts_nothing(self):
         self.check(compare.NO_ANSWER, 'starts no module', self.all_read(started=[]), run(started=[]))
 
@@ -277,6 +331,58 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn('%s: NO ANSWER\n  the time for all runs was over' % names[1], out)
 
+    def test_control(self):
+        """SAME only stays if a damaged byte at each changed place is noticed"""
+        original, end = self.file('original.bin', self.image), self.PLACE + len(CONTENT)
+        given = original, '--leave-out', ONE, '--memory-at', TWO, '--control'
+        swapped = self.file('swapped.bin', self.image.replace(CONTENT, CONTENT[::-1]))
+        code, out, errors = self.run_it(*given, '--changed', swapped)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertRegex(out, r'swapped\.bin: SAME\n  \d+ changed bytes at %Xh to %Xh, read by Verifier\n'
+                         r'  a damaged byte at %Xh is noticed: boot mode 20h \(recovery\) instead of 0h \(normal\)\n$'
+                         % (self.PLACE, end, self.PLACE))
+        # Another answer needs no control, and an image that is the same has nothing to damage
+        copy, count, real = self.file('copy.bin', self.image), [], command.core.Core.run
+
+        def run(runner):
+            count.append(runner)
+            return real(runner)
+        with mock.patch.object(command.core.Core, 'run', run):
+            code, out, _ = self.run_it(*given, '--changed', copy, '--flip', '%X' % (self.PLACE + 3))
+        self.assertEqual((code, 'damaged' in out), (2, False))
+        self.assertIn('copy.bin: SAME\n  it is the same as the original\n', out)
+        runs = len(count)
+        with mock.patch.object(command.core.Core, 'run', run):
+            self.run_it(*given[:-1], '--changed', copy, '--flip', '%X' % (self.PLACE + 3))
+        self.assertEqual(len(count) - runs, runs)
+
+    def test_control_that_nobody_notices(self):
+        """Then the answer is that there is none. The same if the time for all runs was over before"""
+        start = firmware.FOUR_GB - firmware.SIZE + self.PLACE
+        looks = 'u32 sum = 0; for (size i = 0; i < 4; i++) sum += ((const volatile u8*)(size)%#x)[i]; return sum & 0;'
+        image = firmware.image(32, [firmware.data(DATA, CONTENT), (TWO, 'MemoryInit', firmware.body(firmware.HANGS)),
+                                    (THREE, 'Looks', firmware.body(looks % start))])
+        given = self.file('original.bin', image), '--memory-at', TWO, '--flip', '%X' % self.PLACE
+        name = 'Byte %Xh flipped' % self.PLACE
+        self.assertIn(name + ': SAME\n', self.run_it(*given)[1])
+        code, out, errors = self.run_it(*given, '--control')
+        self.assertEqual((code, errors), (3, ''))
+        self.assertIn('%s: NO ANSWER\n  it is the same, but not every damaged byte is noticed, so maybe nobody checks '
+                      'the changed ones\n  1 changed byte at %Xh, read by Looks\n'
+                      '  a damaged byte at %Xh is not noticed\n' % (name, self.PLACE, self.PLACE), out)
+        real, looked = command.core.Core.run, []
+
+        def run(runner):
+            looked.extend([runner] if runner.places else [])
+            if len(looked) > 1:
+                raise AllOver(None)
+            return real(runner)
+        with mock.patch.object(command.core.Core, 'run', run):
+            code, out, _ = self.run_it(*given, '--control')
+        self.assertEqual(code, 3)
+        self.assertIn('%s: NO ANSWER\n  it is the same, but the control has no answer for each place\n' % name, out)
+        self.assertIn('  a damaged byte at %Xh: the time for all runs was over' % self.PLACE, out)
+
     def test_a_changed_image_without_a_core(self):
         """The others still have their answers"""
         bad = self.file('bad.bin', firmware.with_byte(self.image, self.PLACE + 3))
@@ -311,6 +417,38 @@ class Command(unittest.TestCase):
         self.assertIn('Original: 3 modules started', out)
         self.assertIn('%s: NO ANSWER\n  %s\n%s: SAME\n' % (paths[1], reason, paths[2]), out)
 
+    def test_flipped_byte_and_no_memory(self):
+        """Then the exit code is that of the answer, as with --changed"""
+        given, real = (self.file('original.bin', self.image), '--leave-out', ONE, '--memory-at', TWO), core.Core.run
+        with mock.patch.object(core.Core, 'run', lambda runner: real(runner)._replace(has_memory=False)):
+            self.assertEqual(self.run_it(*given)[0], 3)
+            self.assertEqual(self.run_it(*given, '--flip', '%X' % (self.PLACE + 3))[0], 2)
+
+    def test_control_and_another_hob(self):
+        """A copy of the bytes is there, so the answer can't be SAME. But the control says what a damaged byte does"""
+        start = firmware.FOUR_GB - firmware.SIZE + self.PLACE
+        copies = 'u8* hob; (*pei)->create_hob(pei, 4, 16, (void**)&hob);' \
+                 'for (int i = 0; i < 8; i++) hob[8 + i] = ((const volatile u8*)(size)%#x)[i];' % start
+        for more, reasons in ((firmware.checks(start, len(CONTENT), sum(CONTENT)),
+                               ['  but each damaged byte makes it go another way, and this image does not',
+                                '  a damaged byte at %Xh is noticed: boot mode 20h (recovery) instead of 0h (normal)']),
+                              (firmware.checks(start + 1, 1, 0, 'post(1);') + ' (void)sum;',
+                               ['  a damaged byte at %Xh leads to no other way'])):
+            with self.subTest(more=more):
+                image = firmware.image(32, [
+                    firmware.data(DATA, CONTENT), (TWO, 'MemoryInit', firmware.body(firmware.HANGS)),
+                    (THREE, 'Verifier', firmware.body(copies + more))])
+                original = self.file('original.bin', image)
+                swapped = self.file('swapped.bin', image.replace(CONTENT, CONTENT[::-1]) if len(reasons) > 1 else
+                                    firmware.with_byte(image, self.PLACE))
+                code, out, errors = self.run_it(original, '--memory-at', TWO, '--changed', swapped, '--control')
+                self.assertEqual((code, errors), (3, ''))
+                lines = out[out.index('swapped.bin: '):].split('\n')
+                self.assertEqual(lines[:3], ['swapped.bin: NO ANSWER', '  another content of a HOB of the type 4h',
+                                             '  that can be a verdict, or only come from the other data'])
+                self.assertEqual([line for line in lines[3:] if 'damaged' in line],
+                                 [line % self.PLACE if '%' in line else line for line in reasons])
+
     def test_exit_codes(self):
         given = '--leave-out', ONE, '--memory-at', TWO  # Then nothing has to be looked for, and it is quicker
         original = self.file('original.bin', self.image)
@@ -326,6 +464,7 @@ class Command(unittest.TestCase):
                                 ((os.path.join(self.folder, 'missing.bin'),), 'missing.bin'),
                                 ((original, '--leave-out', DATA), "isn't a module"),
                                 ((original, '--flip', '%X' % len(self.image)), 'has no byte at'),
+                                ((original, '--control'), '--control needs'),
                                 ((original, '--memory', '30000000=1'), 'something else'),
                                 ((original, '--memory', '3FFFF000=1'), 'something else'),
                                 ((original, '--memory-at', THREE.replace('3', '9')), "isn't a module"),

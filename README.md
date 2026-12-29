@@ -66,6 +66,7 @@ For `pei` and `dxe`:
 | `--reads` | lists what was read of the image, by places in the file, and by which module. What a service of the emulator looks at to find a file isn't in it. A module that hashes much takes far longer with it, so `--seconds` may have to give it more time |
 | `--changed IMAGE` | runs the same with a changed copy of the image, of the same size, and [compares](#comparing-images). Can be given more than once |
 | `--flip PLACE` | the same with a copy that the emulator makes: the byte at this place of the file has all bits the other way. Can be given more than once, each for a copy of its own |
+| `--control` | if a changed image takes no other way, runs it again with a damaged byte at each changed place, see [Comparing images](#comparing-images) |
 
 Only for `pei`:
 
@@ -203,6 +204,17 @@ checks that come before PEI, by the processor or a security processor, are not p
 the DXE phase aren't either. A module can also only note in memory what it found, for a later phase, and that isn't
 seen.
 
+So SAME can also mean that nobody checks the changed bytes. `--control` finds that out: it damages the changed image at
+each changed place, one byte at a time, and runs it again. SAME stays only if each damaged byte is noticed, which is any
+difference from the original, also in a HOB. Otherwise the answer is NO ANSWER. The lines below it say which places were
+noticed, and how. Look at that: damaged code can fail, and damaged packed data can't be unpacked, without anybody
+checking it. The control takes one more run for each place, 32 at most. If there are more, those near to each other
+count as one place, and the control says nothing about the rest of it.
+
+If a hash is made anew, it can be in a HOB too, as the core copies the volume that it is in. Then the answer can't be
+SAME. The control runs all the same, and says if each damaged byte makes the firmware go another way, and the changed
+image doesn't. That is a good sign, but still NO ANSWER, as what is in the HOB can also be a verdict.
+
 ### A single module
 
 A module that checks something can tell its verdict in many ways: by a status code and an endless loop, by the boot
@@ -216,9 +228,8 @@ another file:
 ```
 
 The answers come behind the result for the original, with the lines of the result that aren't the same. A module that is
-named by its GUID, and the modules that run before it, are those of the changed image. SAME is no proof that nobody
-checks the bytes: a module that runs without the others can read something and never come to a verdict, for which
-`pei-core` is better.
+named by its GUID, and the modules that run before it, are those of the changed image. A module that runs without the
+others can read something and never come to a verdict. Then `--control` gives NO ANSWER, and `pei-core` may do better.
 
 ### The PEI core
 
@@ -237,6 +248,7 @@ take some minutes.
 |---|---|
 | `--changed IMAGE` | a changed copy of the image, of the same size. Can be given more than once |
 | `--flip PLACE` | the same with a copy whose byte at this place of the file has all bits the other way. Can be given more than once, each for a copy of its own |
+| `--control` | if a changed image takes no other way, runs it again with a damaged byte at each changed place, see [Comparing images](#comparing-images) |
 | `--leave-out GUID` | leaves this module out, besides those that are found. Can be given more than once |
 | `--memory-at GUID` | the module that the stand-in for the memory replaces |
 | `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |
