@@ -50,11 +50,15 @@ class Hobs:
 
     def contents(self):
         """[(type, content)] of all behind the first one, up to one whose size is damaged"""
+        return [(kind, content) for _, kind, content in self.places()]
+
+    def places(self):
+        """The same with their addresses in front"""
         found, at = [], self.start + HANDOFF.size
         while at < self.end:
             kind, size, _ = HOB_HEADER.unpack(self.machine.read(at, HOB_HEADER.size))
             if size < HOB_HEADER.size or at + size > self.end:
                 break
-            found.append((kind, self.machine.read(at + HOB_HEADER.size, size - HOB_HEADER.size)))
+            found.append((at, kind, self.machine.read(at + HOB_HEADER.size, size - HOB_HEADER.size)))
             at += size
         return found

@@ -7,7 +7,8 @@ import uuid
 
 from uefiemulate import hardware, hobs, loader, phase, volumes
 from uefiemulate.flash import FOUR_GB, Flash  # noqa: F401, as programs that use this module look for Flash here
-from uefiemulate.machine import PAGE, Ending, NoMemory
+from uefiemulate.machine import FUNCTIONS, FUNCTIONS_SIZE, PAGE, BadPointer, Ending, NoMemory, TooManyPlaces
+from uefiemulate.needed import Driver
 from uefiemulate.phase import (ALREADY_STARTED, DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES,
                                SUCCESS, WIDTHS, Service)
 
@@ -26,18 +27,24 @@ VOLUME_PPI_END = struct.pack('<4sI', b'PFVI', 0x10030)  # The signature and the 
 # The PPIs by which the PEI core hears of a volume, in their old and their new form
 VOLUME_PPIS = ('49EDB1C1-BF21-4761-BB12-EB0031AABB39', 'EA7CA24B-DED5-4DAD-A389-BF827E8F9B38')
 
-Ppi = collections.namedtuple('Ppi', 'guid descriptor address')
-Notification = collections.namedtuple('Notification', 'guid descriptor function can_wait')
+MAIN = ''  # The owner of what the module does. That of what a module before it does is its GUID
+Ppi = collections.namedtuple('Ppi', 'guid descriptor address owner')  # The owner is None for one of the emulator's own
+Notification = collections.namedtuple('Notification', 'guid descriptor function can_wait owner')
+# A module of the image, with the address of its file in the flash or None. reference points to it in a stream
+File = collections.namedtuple('File', 'guid name code address content reference')
 
 # ending is how the module ended, in its entry or in a notification. notifications has the (GUID, ending) of each one
 # that ran, statuses the (type, value) of each code of ReportStatusCode, ports the (port, value) of codes for a display.
 # services and made_up say how often each was used. stand_ins are the GUIDs of PPIs that the emulator made up, and
 # missing of those that the module didn't get. What the module left are the boot_mode, the GUIDs of its ppis, and its
 # hobs, each with its (type, content). left_out has the number of the entries that a list is too long for, by the name
-# of its field. status_times says how often each of the statuses came
+# of its field. status_times says how often each of the statuses came. drivers are the modules that ran before it, and
+# notifications_before the (GUID, ending, GUID of the module) of their notifications that failed: they don't count.
+# hobs_before has the (type, content, GUID of the module) of the HOBs that they made, as they were at the end
 Result = collections.namedtuple('Result', 'ending notifications statuses ports services stand_ins missing made_up '
                                           'ignored_writes boot_mode ppis hobs bits made_up_before stand_ins_before '
-                                          'codes_left left_out status_times')
+                                          'codes_left left_out status_times drivers notifications_before '
+                                          'hobs_before')
 
 
 @dataclasses.dataclass
@@ -47,54 +54,150 @@ class Options(phase.Options):
     named: str = ''
     hardware: bool = False  # The module gets the timers and other registers that DXE drivers have
     installed_only: bool = False  # No notification gets a stand-in for a PPI that nobody installs
+    first: tuple = ()  # The GUIDs of modules of the image that run before the module
 
     # The boot mode is first, so Options(0x11) sets it
-    def __init__(self, boot_mode=0, *options, named='', installed_only=False, hardware=False, **others):
+    def __init__(self, boot_mode=0, *options, named='', installed_only=False, hardware=False, first=(),
+                 **others):
         super().__init__(*options, **others)  # Then the others, in the order of the fields of the phase
         self.boot_mode, self.named = boot_mode, phase.canonical_guid(named) if named else ''
         self.installed_only, self.hardware = installed_only, hardware
+        self.first = tuple(phase.canonical_guid(guid) for guid in first)
 
 
 class Pei(hardware.Hardware, phase.Phase):
     INTERFACE = 'PPI'
 
-    def __init__(self, image, options, log):
+    def __init__(self, image, options, log, tree=None):
+        """`tree` has the modules in packed data that can run before the module"""
         if options.boot_mode >= 1 << 32:
             raise ValueError('the boot mode %Xh has more than 32 bits' % options.boot_mode)
         super().__init__(image, options, log)
+        self._first = [self._file(guid, tree) for guid in options.first]
 
     def _try(self, data, seconds):
         module = loader.load(data)
         self._make_machine(module.bits, seconds)
         self.boot_mode = self.options.boot_mode
-        self.ppis, self.notifications, self.waiting, self.told, self.made = [], [], collections.deque(), set(), set()
-        self.endings, self.inside, self.starts_again = phase.Kept(), [], False
+        self.ppis, self.notifications, self.waiting, self.told = [], [], collections.deque(), set()
+        self.endings, self.endings_before, self.count = phase.Kept(), phase.Kept(), 0
+        self.inside, self.starts_again = [(None, MAIN)], False  # The (GUID, owner) of each notification that runs
+        self.drivers, self._places = [], []  # Those before the module, and the (start, end, GUID) of their code
+        self._hobs_before, self._copies = {}, {}  # {address: GUID} of their HOBs, and {address: content} of files
         module = self._place(module, data)
         file = self.flash.file_around(data, self.options.named) or self._make_file(module, data)
         self._make_tables()
         try:
-            ending = self._start(module, data, file)
+            ending = self._start_first() or self._start(module, data, file)
         except NoMemory as error:
             ending = Ending('fault', 0, self.machine.place, 'no memory is left for %s' % error)
         if ending.kind == 'returned':
             ending = self.entry_ending
-        installed = [ppi.guid for ppi in self.ppis if ppi.descriptor not in self.made]
-        left = phase.left_out(notifications=self.endings, statuses=self.statuses, missing=self.missing)
+        installed = [ppi.guid for ppi in self.ppis if ppi.owner == MAIN]
+        left = phase.left_out(notifications=self.endings, statuses=self.statuses, missing=self.missing,
+                              notifications_before=self.endings_before)
+        hobs = [(kind, content, self._hobs_before.get(at, MAIN)) for at, kind, content in self.hobs.places()]
+        own, others = [one[:2] for one in hobs if one[2] == MAIN], [one for one in hobs if one[2] != MAIN]
         return Result(ending, list(self.endings), list(self.statuses), self.codes, self.used, self.stand_ins,
                       list(self.missing), dict(self.machine.made_up), self.machine.ignored_writes, self.boot_mode,
-                      installed, self.hobs.contents(), module.bits, dict(self.machine.made_up_before),
-                      self.stand_ins_before, self.codes_left, left, dict(self.status_times))
+                      installed, own, module.bits, dict(self.machine.made_up_before),
+                      self.stand_ins_before, self.codes_left, left, dict(self.status_times),
+                      self.drivers, list(self.endings_before), others)
 
-    def _start(self, module, data, file):
+    def _start(self, module, data, file, owner=MAIN):
         """Runs the entry and all that follows. The notifications that are due come before a second start in memory"""
-        ending = self._call(None, module.entry, file, self.services)
+        self.starts_again = False
+        self._note_place(module, owner)
+        ending = self._call(None, owner, module.entry, file, self.services)
         if self.starts_again:
             ending = self._notify_until(ending, self._next_waiting)
             if ending.kind == 'returned':
                 if not module.is_fixed:
                     module = self._put_into_memory(data)
-                ending = self._call(None, module.entry, file, self.services)
+                    self._note_place(module, owner)
+                ending = self._call(None, owner, module.entry, file, self.services)
         return self._notify_until(ending, self._next_notification)
+
+    # The modules before the module
+
+    def _file(self, guid, tree):
+        """The File of a module in the flash, or else in packed data"""
+        for volume in self.flash.order:
+            for address, name, _ in self.flash.files(self.flash.base + volume):
+                code = self.flash.code(address) if name == guid else None
+                if code:
+                    return File(guid, '', code, address, b'', self.flash.reference(address, guid))
+        for file in tree.files if tree else ():
+            if file.guid == guid and file.module:
+                return File(guid, file.name, file.module, None, bytes(file.content), file.reference)
+        raise ValueError('%s has no module that could run first' % guid)
+
+    def _start_first(self):
+        """Runs them. What one did until it failed stays. Returns the Ending of one that took all the time, or None"""
+        for file in self._first:
+            try:
+                module = loader.load(file.code)
+                if module.bits != self.machine.bits:
+                    raise loader.DamagedModule('it is for another kind of processor')
+                if file.address is None or not (module.is_flat and self.flash.holds(module.file, file.code)):
+                    module = self._put_into_memory(file.code)
+            except (loader.DamagedModule, TooManyPlaces) as error:
+                self.drivers.append(Driver(file.guid, file.name, '', Ending('fault', 0, 0, str(error)), file.reference))
+                continue
+            ending = self._start(module, file.code, file.address or self._copy_of(file), file.guid)
+            if ending.kind == 'limit':
+                return ending
+            self.drivers.append(Driver(file.guid, file.name, '', self.entry_ending, file.reference))
+        return None
+
+    def _copy_of(self, file):
+        """The address of a file from packed data, which can look for its own sections"""
+        address = self.machine.allocate(len(file.content))
+        self.machine.write(address, file.content)
+        self._copies[address] = file.content
+        return address
+
+    def _note_place(self, module, owner):
+        self._places.append((module.file, module.base + len(module.content), owner))
+
+    def _owner_at(self, address):
+        """Whose code is at an address. What lies in no module belongs to the one that runs now"""
+        return next((owner for start, end, owner in self._places if start <= address < end), self.inside[-1][1])
+
+    def _caller(self):
+        """Who called the service that runs now, as the return address on the stack says"""
+        stack, size = self.machine.stack, self.machine.registers.size
+        if not self._first or self.machine.is_device(stack) or self.machine.is_device(stack + size - 1):
+            return self.inside[-1][1]
+        try:
+            with self.machine.quietly():
+                return self._owner_at(self.machine.number(stack))
+        except BadPointer:
+            return self.inside[-1][1]
+
+    def _is_own(self, address):
+        if not self._first:
+            return True
+        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+            return self._is_own_call()
+        return self._owner_at(address) == MAIN
+
+    def _is_own_call(self):
+        return self._caller() == MAIN
+
+    def _who_shows(self):
+        return self._owner_at(self.machine.place)
+
+    def _is_listed(self, _name, _entry, owner):
+        return owner == MAIN
+
+    def _note_use(self, name):
+        if self._is_own_call():
+            super()._note_use(name)
+
+    def _note_missing(self, guid):
+        if self._is_own_call():
+            self.missing.append(guid)
 
     def _notify_until(self, ending, next_one):
         """Runs one notification after another, until there is none or one doesn't return"""
@@ -102,9 +205,13 @@ class Pei(hardware.Hardware, phase.Phase):
             due = next_one()
             if due is None:
                 break
-            ending = self._call(due[0].guid, due[0].function, self.services, due[0].descriptor, due[1].address)
-            if len(self.endings) > MOST_NOTIFICATIONS:
-                ending = Ending('limit', 0, ending.address, 'it asks for one notification after another')
+            notification, ppi = due
+            one = self._call(notification.guid, notification.owner, notification.function, self.services,
+                             notification.descriptor, ppi.address)
+            if self.count > MOST_NOTIFICATIONS:
+                one = Ending('limit', 0, one.address, 'it asks for one notification after another')
+            if one.kind == 'limit' or notification.owner == MAIN:  # The module goes on after another one's that failed
+                ending = one
         return ending
 
     # What is where
@@ -159,22 +266,39 @@ class Pei(hardware.Hardware, phase.Phase):
 
     # PPIs and notifications
 
-    def _call(self, guid, address, *arguments):
-        self.inside, self.shown = [guid], {}
+    def _call(self, guid, owner, address, *arguments):
+        """Runs the entry of a module, or its notification for a GUID"""
+        self.inside, self.shown = [(guid, owner)], {}
         ending = self.machine.call(address, *arguments)
+        if ending.kind != 'returned':
+            where = self._owner_at(ending.address)
+            if where != MAIN:
+                ending = ending._replace(reason='%s, in the module %s' % (ending.reason, where))
         if guid is None:
             self.entry_ending = ending
         if ending.kind != 'returned':
-            guid = self.inside[-1]
+            guid, owner = self.inside[-1]
         if guid is not None:
-            self.endings.append((guid, ending), self._is_failure(ending))
+            self._note_ending(guid, owner, ending)
+        self.inside = [(None, MAIN)]
         return ending
+
+    def _note_ending(self, guid, owner, ending):
+        """The endings of the module's notifications are kept, and of the others only the failures"""
+        self.count += 1
+        is_failure = self._is_failure(ending)
+        if owner == MAIN:
+            self.endings.append((guid, ending), is_failure)
+        elif is_failure:
+            self.endings_before.append((guid, ending, owner))
 
     def _next_notification(self):
         """The (notification, PPI) to run next. The ones whose PPI nobody installed come last, with a stand-in for it"""
         due = self._next_waiting()
         if due is None:
-            others = [n for n in self.notifications if n.descriptor not in self.told and self._comes_at_the_end(n.guid)]
+            # A module before is no reason to make something up
+            others = [n for n in self.notifications if n.owner == MAIN and n.descriptor not in self.told
+                      and self._comes_at_the_end(n.guid)]
             if not others:
                 return None
             guid = others[0].guid
@@ -219,14 +343,14 @@ class Pei(hardware.Hardware, phase.Phase):
         if notification is None:
             return SUCCESS
         self.told.add(notification.descriptor)
-        self.inside.append(notification.guid)
+        self.inside.append((notification.guid, notification.owner))
         shown, self.shown = self.shown, {}
 
         def after(value):
             self.inside.pop()
             self.shown = shown
             ending = Ending('returned', value, notification.function, '')
-            self.endings.append((notification.guid, ending), self._is_failure(ending))
+            self._note_ending(notification.guid, notification.owner, ending)
             return self._run_now(due)
         return self.machine.invoke(notification.function, (self.services, notification.descriptor, ppi.address), after)
 
@@ -269,12 +393,12 @@ class Pei(hardware.Hardware, phase.Phase):
         self.machine.write(descriptor + 3 * size, uuid.UUID(guid).bytes_le)
         for i, value in enumerate((LAST, descriptor + 3 * size, interface)):
             self.machine.put(descriptor + i * size, value)
-        self.made.add(descriptor)
-        self.ppis.append(Ppi(guid, descriptor, interface))
+        self.ppis.append(Ppi(guid, descriptor, interface, None))
         return self.ppis[-1]
 
     def _install(self, _, address):
-        new = [Ppi(guid, descriptor, ppi) for descriptor, _, guid, ppi in self._descriptors(address)]
+        owner = self._caller()
+        new = [Ppi(guid, descriptor, ppi, owner) for descriptor, _, guid, ppi in self._descriptors(address)]
         self.ppis += new
         return self._announce(self._asked_for({ppi.guid for ppi in new}), new)
 
@@ -282,7 +406,7 @@ class Pei(hardware.Hardware, phase.Phase):
         for i, ppi in enumerate(self.ppis):
             if ppi.descriptor == old:
                 descriptor, _, guid, address = self._descriptor(new)
-                self.ppis[i] = Ppi(guid, descriptor, address)
+                self.ppis[i] = Ppi(guid, descriptor, address, self._caller())
                 return self._announce(self._asked_for({guid}), [self.ppis[i]])
         return self._error(NOT_FOUND)
 
@@ -293,7 +417,7 @@ class Pei(hardware.Hardware, phase.Phase):
             found = [self._stand_in(guid)]
         if instance >= len(found):
             if not found:
-                self.missing.append(guid)
+                self._note_missing(guid)
             return self._error(NOT_FOUND)
         for pointer, value in ((descriptor, found[instance].descriptor), (interface, found[instance].address)):
             if pointer:
@@ -301,7 +425,8 @@ class Pei(hardware.Hardware, phase.Phase):
         return SUCCESS
 
     def _notify(self, _, address):
-        new = [Notification(guid, descriptor, function, not flags & CALLBACK)
+        owner = self._caller()
+        new = [Notification(guid, descriptor, function, not flags & CALLBACK, owner)
                for descriptor, flags, guid, function in self._descriptors(address)]
         self.notifications += new
         guids = {n.guid for n in new}
@@ -329,6 +454,8 @@ class Pei(hardware.Hardware, phase.Phase):
         address = self.hobs.new(kind, size)
         if address is None:
             return self._error(OUT_OF_RESOURCES)
+        if not self._is_own_call():
+            self._hobs_before[address] = self._caller()
         self.machine.put(result, address)
         return SUCCESS
 
@@ -372,7 +499,11 @@ class Pei(hardware.Hardware, phase.Phase):
         return self._error(NOT_FOUND)
 
     def _find_section(self, _, kind, file, result):
-        address = self.flash.section(file, kind)
+        if file in self._copies:
+            place = volumes.section(self._copies[file], 0, kind)
+            address = None if place is None else file + place
+        else:
+            address = self.flash.section(file, kind)
         if address is None:
             return self._error(NOT_FOUND)
         self.machine.put(result, address)
@@ -437,7 +568,8 @@ class Pei(hardware.Hardware, phase.Phase):
     # Messages and the end
 
     def _report(self, _, kind, value, _instance, _caller, _data):
-        self._note_status(kind, value)
+        if self._is_own_call():
+            self._note_status(kind, value)
 
     # Hardware, by the tables behind the services
 

@@ -25,6 +25,7 @@ VOLUME_TOP = '1BA0062E-C779-4582-8566-336AE8F78F09'  # The file at the end of th
 HEADER_CONSTRUCTION, HEADER_VALID, DATA_VALID, MARKED_FOR_UPDATE, DELETED, HEADER_INVALID = 1, 2, 4, 8, 16, 32
 
 SECTION_HEADER, LARGE_SECTION_HEADER, SECTION_ALIGNMENT = 4, 8, 4
+CODE_SECTIONS = 0x12, 0x10  # TE and PE32
 LARGE_SECTION = 0xFFFFFF  # The size that says that the real one is behind the header
 
 
@@ -167,6 +168,11 @@ def section(image, file, kind):
     """The place of what the first section of a kind has behind its header, or None"""
     found = _find_section(image, file, kind)
     return found and found[0]
+
+
+def code(image, file):
+    """The bytes of the module in a file, or None"""
+    return next(filter(None, (section_content(image, file, kind) for kind in CODE_SECTIONS)), None)
 
 
 def section_content(image, file, kind):

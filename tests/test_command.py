@@ -474,6 +474,78 @@ class Command(unittest.TestCase):
         code, out, _ = self.run_it(*arguments, '--alone', '--first', FOUR, kind='dxe')
         self.assertIn('Ran before: %s (Other): fault' % FOUR, out)
 
+    def test_pei_module_after_others(self):
+        """In the text and in UTEF those before are listed, and in the order of the options"""
+        more = 'static u32 number = 5; static const Descriptor ppi[] = { { PPI | LAST, &ONE, &number } };\n'
+        gives, fails, reads = (modules.build(
+            HEADER + more + 'size entry(const u8* file, Pei pei)\n{\n    (void)file; (void)post; (void)same; (void)ppi;'
+            '(void)TWO; (void)THREE;\n    %s\n}\n' % body) for body in (
+                '(*pei)->install(pei, ppi); return 0;',
+                'post(3); (void)pei; (void)*(volatile u32*)(size)0xFED10000; return *(volatile size*)(size)0x1234;',
+                'u32* found; if ((*pei)->locate(pei, &ONE, 0, 0, (void**)&found)) return 1; return *found;'))
+        files = [images.file(guid, images.PEIM, images.section(images.PE32, code))
+                 for guid, code in ((THREE, fails), (FOUR, gives), (TWO, reads))]
+        image = images.volume(files, 0x20000)
+        path = self.file('image.bin', image)
+        for module in (TWO, self.file('module.efi', reads)):
+            arguments = [module, '--image', path, '--first', FOUR.lower(), '--first', THREE]
+            code, out, errors = self.run_it(*arguments)
+            self.assertEqual((code, errors), (0, ''))
+            self.assertIn('Ended: returned 5h', out)
+            self.assertNotIn('Port', out)
+            before = [line for line in out.splitlines() if line.startswith('Ran before')]
+            self.assertEqual(before[0], 'Ran before: %s: returned 0h (success)' % FOUR)
+            self.assertRegex(before[1], '^Ran before: %s: fault at .*nothing at 1234h' % THREE)
+            self.assertIn('Made up by a module before: ', out)
+            code, lines = self.stream(*arguments)
+            found = [(line['id'], line['role'], line['item']['guid']) for line in lines if line.get('role') == 'needed']
+            self.assertEqual(found, [(2, 'needed', FOUR), (3, 'needed', THREE)])
+            at = next(line for line in lines if line.get('id') == 2)['item']['place'][0]
+            self.assertEqual(image[at['at']:at['at'] + at['size']], files[1])
+            self.assertEqual([(line['module'], line['ending']) for line in lines if line['kind'] == 'call'],
+                             [(2, 'returned'), (3, 'fault'), (1, 'returned')])
+
+    def test_notification_of_a_pei_module_before_fails(self):
+        more = 'static size bad(Pei pei, Descriptor* one, void* two) { (void)pei; (void)one; (void)two;' \
+               ' return *(volatile size*)8; } static u32 number = 5;' \
+               'static const Descriptor ppi[] = { { PPI | LAST, &ONE, &number } };' \
+               'static const Descriptor wait[] = { { CALLBACK | LAST, &ONE, (void*)bad } };\n'
+        code = modules.build(HEADER + more + 'size entry(const u8* file, Pei pei) { (void)file; (void)post; (void)same;'
+                                             '(void)TWO; (void)THREE; (*pei)->notify(pei, wait);'
+                                             'return (*pei)->install(pei, ppi); }')
+        image = images.volume([images.file(FOUR, images.PEIM, images.section(images.PE32, code))], 0x20000)
+        arguments = [self.file('module.efi', self.module('return 0;')), '--image', self.file('image.bin', image),
+                     '--first', FOUR]
+        code, out, _ = self.run_it(*arguments)
+        self.assertEqual(code, 0)
+        self.assertIn('Notification of a module before: %s, for %s: fault' % (FOUR, ONE), out)
+        code, lines = self.stream(*arguments)
+        notes = [(line['module'], line['ending']) for line in lines if line.get('what') == 'notification']
+        self.assertEqual((code, notes), (0, [(2, 'fault')]))
+
+    def test_packed_pei_module_before(self):
+        """Then UEFIExtract is needed, also for a module that can be found without it"""
+        image = self.packed_image()
+        path, module = self.file('image.bin', image), self.file('module.efi', self.module('return 0;'))
+        code, out, errors = self.run_it(module, '--image', path, '--first', ONE, '--uefiextract', self.extractor())
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('Ran before: %s (Example): returned 55h' % ONE, out)
+        both = images.volume([images.file(FOUR, images.PEIM, images.section(images.PE32, self.module('return 0;')))],
+                             0x10000) + image
+        code, out, errors = self.run_it(FOUR, '--image', self.file('both.bin', both), '--first', ONE, '--uefiextract',
+                                        self.extractor())
+        self.assertEqual((code, errors), (0, ''))
+        self.assertIn('Ran before: %s (Example): returned 55h' % ONE, out)
+        with unittest.mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
+            code, _, errors = self.run_it(module, '--image', path, '--first', ONE)
+        self.assertEqual((code, ONE in errors, '--uefiextract' in errors), (1, True, True))
+        for arguments, text in ((['--first', ONE], '--image'), (['--first', 'x'], 'no GUID'),
+                                (['--image', path, '--first', FOUR, '--uefiextract', self.extractor()],
+                                 'has no module that could run first')):
+            code, out, errors = self.run_it(module, *arguments)
+            self.assertEqual((code, out, len(errors.strip().splitlines())), (1, '', 1), errors)
+            self.assertIn(text, errors)
+
     def test_module_named_by_its_guid_is_its_own_file(self):
         """Two files can hold the same module. The one named by its GUID is the module, with its own dependencies"""
         module = drivers.build('return 0;')

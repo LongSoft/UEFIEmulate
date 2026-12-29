@@ -15,7 +15,7 @@ from uefiemulate.machine import (FIRST_TRY, PAGE, AllOver, Arguments, BadPointer
 from uefiemulate.pei import INTERRUPTS, LAST, SIGNATURE, TABLE_HEADER
 
 CORE_KIND, MODULE_KINDS = 4, (6, 8)  # The types of files. The second kind of module is a DXE driver too
-CODE_SECTIONS, NAME_SECTION = (0x12, 0x10), 0x15  # TE and PE32
+NAME_SECTION = 0x15
 # Temporary memory, whose upper half has the stack, and the memory that the stand-in for the training installs
 TEMPORARY, TEMPORARY_SIZE, STACK_SIZE = 0x100000, 0x100000, 0x10000
 MEMORY, MEMORY_SIZE = 0x30000000, 0x10000000
@@ -68,11 +68,6 @@ class NoCore(ValueError):
     """The image has no PEI core that can run, and why"""
 
 
-def _code(content, file):
-    """The code of a file in these bytes, or None"""
-    return next(filter(None, (volumes.section_content(content, file, kind) for kind in CODE_SECTIONS)), None)
-
-
 def _name(content, file):
     text = volumes.section_content(content, file, NAME_SECTION) or b''
     return text.decode('utf-16-le', 'replace').split('\0')[0]
@@ -109,8 +104,8 @@ class Core(hardware.Hardware, phase.Phase):
 
     def _load(self):
         """The core runs where it lies, as there is no memory yet"""
-        code = _code(self.flash.image, self._file - self.flash.base)
-        place = next(filter(None, (self.flash.section(self._file, kind) for kind in CODE_SECTIONS)), None)
+        code = volumes.code(self.flash.image, self._file - self.flash.base)
+        place = next(filter(None, (self.flash.section(self._file, kind) for kind in volumes.CODE_SECTIONS)), None)
         try:
             module = loader.load(code or b'')
         except loader.DamagedModule as error:
@@ -127,12 +122,12 @@ class Core(hardware.Hardware, phase.Phase):
     def _note_code_of(self, guid, file, kind):
         """Notes the code of a file in the flash, and where it starts if it runs there, which packed code doesn't"""
         try:
-            module = loader.load(_code(self.flash.image, file - self.flash.base) or b'')
+            module = loader.load(volumes.code(self.flash.image, file - self.flash.base) or b'')
         except loader.DamagedModule:
             return
         self._contents.append((guid, module.content))
         if kind in MODULE_KINDS:
-            place = next(filter(None, (self.flash.section(file, section) for section in CODE_SECTIONS)))
+            place = next(filter(None, (self.flash.section(file, section) for section in volumes.CODE_SECTIONS)))
             self._entries.add(place + module.entry - module.file)
 
     @property
@@ -320,9 +315,9 @@ class Core(hardware.Hardware, phase.Phase):
                 content = self._memory(file, start + size)
                 guid = str(uuid.UUID(bytes_le=header[:phase.GUID_SIZE])).upper()
                 guid = self._first_guid(guid, hash(content[start:]))
-                name, own = _name(content, 0), _module(_code(content, 0))
+                name, own = _name(content, 0), _module(volumes.code(content, 0))
                 if own:
-                    found = _placed(_code(content, 0), own, address, machine.read(address, SAME_CODE))
+                    found = _placed(volumes.code(content, 0), own, address, machine.read(address, SAME_CODE))
                 elif file <= address < file + start + size and address in self._entries:
                     found = file, start + size  # No core has to look at all headers of what runs where it lies
                 else:

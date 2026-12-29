@@ -5,10 +5,12 @@ import os
 import struct
 import time
 import tracemalloc
+import types
 import unittest.mock
 
 import images
 import modules
+import schema
 import test_machine
 from uefiemulate import loader, machine, pei, phase, report, volumes
 
@@ -506,6 +508,230 @@ static const Descriptor calls[] = { { CALLBACK | LAST, &ONE, (void*)on } }, ppi[
         for result in self.results('return (*pei)->get_boot_mode(pei, 0);'):
             self.assertEqual(result.ending.kind, 'fault')
             self.assertIn('GetBootMode', result.ending.reason)
+
+
+class First(Pei):
+    """Modules of the image that run before the module"""
+    MORE = """
+static u32 number = 5;
+static const Descriptor ppi[] = { { PPI | LAST, &ONE, &number } };
+static const Descriptor two[] = { { PPI | LAST, &TWO, &number } };
+static size on_two(Pei pei, Descriptor* descriptor, void* found)
+{
+    (void)descriptor;
+    post(2);
+    (*pei)->report(pei, 1, 0x22, 0, 0, 0);
+    return *(u32*)found == 5 ? 0 : 3;
+}
+static size fails(Pei pei, Descriptor* descriptor, void* found)
+{
+    (void)pei; (void)descriptor; (void)found;
+    return *(volatile size*)8;
+}
+static const Descriptor calls[] = { { CALLBACK | LAST, &TWO, (void*)on_two } };
+static const Descriptor bad[] = { { CALLBACK | LAST, &TWO, (void*)fails } };
+static size never(Pei pei, Descriptor* descriptor, void* found)
+{
+    (void)pei; (void)descriptor; (void)found;
+    for (volatile u32 i = 0; ; i++) if (i % 3 == 5) post(1);
+}
+static const Descriptor later[] = { { DISPATCH | LAST, &TWO, (void*)fails } };
+static const Descriptor stuck[] = { { DISPATCH | LAST, &TWO, (void*)never } };
+"""
+    READS = 'u32* found = 0; if ((*pei)->locate(pei, &ONE, 0, 0, (void**)&found)) return 1; return *found;'
+
+    def run_first(self, before, body, more='', guids=None, bits=None, **options):
+        """The results of a module after others of the image, given by {GUID: body}"""
+        source = '%s\n%s\nsize entry(const u8* file, Pei pei)\n{\n    (void)file; (void)pei; (void)post; (void)same;' \
+                 '(void)ONE; (void)TWO; (void)THREE; (void)ppi; (void)two; (void)calls; (void)bad;' \
+                 '(void)later; (void)stuck;\n    %s\n}\n'
+        quiet = ['-Wno-unused-const-variable', '-Wno-unused-function']
+        found = []
+        for own in bits or self.BITS:
+            files = [images.file(guid, images.PEIM, images.section(images.PE32, modules.build(
+                source % (HEADER, self.MORE, text), kind, options=quiet)))
+                for guid, (text, kind) in ((guid, one if isinstance(one, tuple) else (one, own))
+                                           for guid, one in before.items())]
+            self.log = []
+            runner = pei.Pei(flash(*files, size=0x40000), pei.Options(first=guids or tuple(before), **options),
+                             self.log.append)
+            self.addCleanup(runner.close)
+            found.append(runner.run(modules.build(source % (HEADER, self.MORE + more, body), own, options=quiet)))
+        return found
+
+    def test_ppi_of_one_before(self):
+        """The module finds it, and what the other one did is not the module's"""
+        before = 'post(7); (*pei)->report(pei, 1, 0x33, 0, 0, 0); void* none;' \
+                 '(*pei)->locate(pei, &THREE, 0, 0, &none); (*pei)->install(pei, ppi); return 0;'
+        for result in self.run_first({FOUR: before}, self.READS):
+            self.assertEqual(result.ending[:2], ('returned', 5), result.ending.reason)
+            self.assertEqual([(one.guid, one.ending[:2]) for one in result.drivers], [(FOUR, ('returned', 0))])
+            self.assertEqual((result.ports, result.statuses, result.missing, result.ppis), ([], [], [], []))
+            self.assertEqual(result.services, {'LocatePpi': 1})
+
+    def test_order(self):
+        """They run in the order of the options, not in that of the image"""
+        first = 'void* found; return (*pei)->locate(pei, &TWO, 0, 0, &found) ? 0 : 9;'
+        for guids, value in (((FOUR, ONE), 0), ((ONE, FOUR), 9)):
+            for result in self.run_first({FOUR: first, ONE: '(*pei)->install(pei, two); return 0;'}, 'return 0;',
+                                         guids=guids):
+                self.assertEqual([(one.guid, one.ending.value) for one in result.drivers],
+                                 [(guid, value if guid == FOUR else 0) for guid in guids])
+
+    def test_what_stays(self):
+        """Its HOBs are there and the boot mode is set, but the list of the module has only its own HOBs"""
+        hob = 'u8* hob; if ((*pei)->create_hob(pei, 4, 24, (void**)&hob)) return 1; hob[8] = %d;'
+        before = hob % 0x41 + '(*pei)->set_boot_mode(pei, 0x20); return 0;'
+        body = 'u8* at; u32 mode; (*pei)->get_hobs(pei, (void**)&at); (*pei)->get_boot_mode(pei, &mode);' \
+               'while (*(u16*)at != 4) at += *(u16*)(at + 2); u8 there = at[8];' + hob % 0x42 + 'return mode + there;'
+        for result in self.run_first({FOUR: before}, body):
+            self.assertEqual(result.ending[:2], ('returned', 0x61), result.ending.reason)
+            self.assertEqual([(kind, content[0]) for kind, content in result.hobs], [(4, 0x42)])
+            self.assertEqual([(kind, content[0], guid) for kind, content, guid in result.hobs_before],
+                             [(4, 0x41, FOUR)])
+            self.assertEqual(result.boot_mode, 0x20)
+
+    def test_hob_of_one_before(self):
+        """The module can write into it, so the result has it as it is at the end. The text has the first bytes of it"""
+        make = 'u8* hob; if ((*pei)->create_hob(pei, 4, %d, (void**)&hob)) return 1;' \
+               'for (u32 i = 8; i < %d; i++) hob[i] = 1; return 0;'
+        write = 'u8* at; (*pei)->get_hobs(pei, (void**)&at); while (*(u16*)at != 4) at += *(u16*)(at + 2);' \
+                'at[9] = 0x77; return 0;'
+        for size, end in ((0x10, ''), (0x108, ''), (0x118, ' and 10h more bytes')):
+            content = b'\1\x77' + bytes([1]) * (size - 10)
+            for result in self.run_first({FOUR: make % (size, size)}, write):
+                self.assertEqual((result.hobs, result.hobs_before), ([], [(4, content, FOUR)]))
+                self.assertIn('\nLeft by a module before: %s, HOB of the type 4h with %s%s\n' % (
+                    FOUR, content[:0x100].hex(), end), report.as_text(result))
+                stream = report.as_stream(result, 0, {}, None, [])
+                self.assertEqual(schema.faults(stream), [])
+                self.assertEqual([line for line in map(json.loads, stream.splitlines()) if line['kind'] == 'hob'],
+                                 [{'kind': 'hob', 'number': 4, 'bytes': content.hex(), 'module': 2}])
+
+    def test_notification_of_one_before(self):
+        """It runs when the module installs its PPI, and at the end nothing runs that only the other one waited for"""
+        for body, codes in (('(*pei)->install(pei, two); post(9); return 0;', []), ('return 0;', [])):
+            for result in self.run_first({FOUR: '(*pei)->notify(pei, calls); return 0;'}, body):
+                self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
+                self.assertEqual((result.notifications, result.notifications_before), ([], []))
+                self.assertEqual((result.statuses, result.stand_ins, result.stand_ins_before), ([], [], []))
+                self.assertEqual([value for _, value in result.ports], [9] if 'post(9)' in body else codes)
+
+    def test_notification_of_the_module(self):
+        for result in self.run_first({FOUR: '(*pei)->install(pei, two); return 0;'},
+                                     '(*pei)->notify(pei, calls); return 0;'):
+            self.assertEqual([(guid, ending[:2]) for guid, ending in result.notifications], [(TWO, ('returned', 0))])
+            self.assertEqual((result.ports[-1][1], result.statuses), (2, [(1, 0x22)]))
+
+    def test_notification_of_one_before_fails(self):
+        """It is told, and does not end the module's run"""
+        for body in ('return 0;', '(*pei)->notify(pei, calls); return 0;'):
+            before = '(*pei)->notify(pei, bad); (*pei)->install(pei, two); return 0;'
+            for result in self.run_first({FOUR: before}, body):
+                self.assertEqual(result.ending[:2], ('returned', 0), result.ending.reason)
+                self.assertEqual([(guid, one.kind, owner) for guid, one, owner in result.notifications_before],
+                                 [(TWO, 'fault', FOUR)])
+                self.assertIn('in the module ' + FOUR, result.notifications_before[0][1].reason)
+
+    def test_notification_of_one_before_that_waited(self):
+        """It runs once the module returned. If it fails the module goes on, but it can take all the time"""
+        waits = 'static const Descriptor waits[] = { { DISPATCH | LAST, &TWO, (void*)on_two } };'
+        for which, kind, codes in (('later', 'returned', [2]), ('stuck', 'limit', [])):
+            for result in self.run_first({FOUR: '(*pei)->notify(pei, %s); return 0;' % which},
+                                         '(*pei)->install(pei, two); (*pei)->notify(pei, waits); return 0;', waits,
+                                         seconds=0.2):
+                self.assertEqual(result.ending.kind, kind, result.ending.reason)
+                self.assertEqual([value for _, value in result.ports], codes)
+                self.assertEqual([(guid, owner) for guid, _, owner in result.notifications_before], [(TWO, FOUR)])
+
+    def test_one_before_does_not_return(self):
+        """What it did until then stays"""
+        for end, kind in (('return *(volatile size*)8;', 'fault'), ('for (;;) {}', 'loop'),
+                          ('(*pei)->reset(pei); return 0;', 'reset')):
+            for result in self.run_first({FOUR: '(*pei)->install(pei, ppi); ' + end}, self.READS):
+                self.assertEqual([one.ending.kind for one in result.drivers], [kind])
+                self.assertEqual(result.ending[:2], ('returned', 5), result.ending.reason)
+
+    def test_one_before_takes_all_the_time(self):
+        """Then the module does not run, and the ending says whose fault it is"""
+        busy = 'for (volatile u32 i = 0; ; i++) if (i % 3 == 5) post(1);'
+        for result in self.run_first({FOUR: busy}, 'post(9); return 0;', seconds=0.2):
+            self.assertEqual((result.ending.kind, result.ports, result.drivers), ('limit', [], []))
+            self.assertIn('in the module ' + FOUR, result.ending.reason)
+
+    def test_one_before_starts_again_in_memory(self):
+        """And the module can still do that itself"""
+        again = 'if ((*pei)->shadow(file) == 0) { post(4); return 0; } '
+        for result in self.run_first({FOUR: again + '(*pei)->install(pei, ppi); return 0;'},
+                                     again + 'post(3);' + self.READS):
+            self.assertEqual(result.ending[:2], ('returned', 5), result.ending.reason)
+            self.assertEqual([value for _, value in result.ports], [4, 3])
+            self.assertEqual(result.services['RegisterForShadow'], 2)
+
+    def test_for_another_processor(self):
+        for own, other in ((32, 64), (64, 32)):
+            result, = self.run_first({FOUR: ('return 0;', other)}, 'return 4;', bits=[own])
+            self.assertEqual(result.ending[:2], ('returned', 4), result.ending.reason)
+            self.assertEqual([one.ending.reason for one in result.drivers], ['it is for another kind of processor'])
+
+    def test_function_of_one_before(self):
+        """What it does when the module calls it is not the module's, as in the phases of drivers"""
+        more = 'static size called(Pei pei) { post(6); (*pei)->report(pei, 1, 0x44, 0, 0, 0); return 0x70; }' \
+               'static void* table[] = { (void*)called };' \
+               'static const Descriptor given[] = { { PPI | LAST, &ONE, table } };'
+        body = 'size (**found)(Pei) = 0; (*pei)->locate(pei, &ONE, 0, 0, (void**)&found); size got = (*found)(pei);' \
+               'post(8); return got;'
+        self.MORE += more
+        for again in ('', 'if ((*pei)->shadow(file) == 0) return 0; '):  # Its code can lie in another place then
+            for result in self.run_first({FOUR: again + '(*pei)->install(pei, given); return 0;'},
+                                         '(void)given; ' + body):
+                self.assertEqual(result.ending[:2], ('returned', 0x70), result.ending.reason)
+                self.assertEqual(([value for _, value in result.ports], result.statuses), ([8], []))
+
+    def test_file_from_packed_data(self):
+        """A module that is only in the tree gets a copy of its file, in which it finds its own sections"""
+        body = 'const void* raw; if ((*pei)->section(pei, 0x19, file, &raw) || *(const u8*)raw != 0x5A) return 1;' \
+               '(*pei)->install(pei, ppi); return 0;'
+        for bits in self.BITS:
+            code = modules.build('%s\n%s\nsize entry(const u8* file, Pei pei) { (void)post; (void)same; (void)TWO;'
+                                 '(void)THREE; (void)calls; (void)bad; (void)two; %s }' % (HEADER, self.MORE, body),
+                                 bits, options=['-Wno-unused-const-variable', '-Wno-unused-function'])
+            content = images.file(FOUR, images.PEIM, images.sections(images.section(images.PE32, code),
+                                                                     images.section(0x19, b'\x5A')))
+            file = types.SimpleNamespace(guid=FOUR, name='Packed', module=code, content=content, reference={'item': 5})
+            runner = pei.Pei(flash(), pei.Options(first=(FOUR,)), print, types.SimpleNamespace(files=[file]))
+            self.addCleanup(runner.close)
+            result = runner.run(modules.build('%s\nsize entry(const u8* file, Pei pei) { (void)file; (void)post;'
+                                              '(void)same; (void)TWO; (void)THREE; %s }' % (HEADER, self.READS), bits,
+                                              options=['-Wno-unused-const-variable']))
+            self.assertEqual(result.ending[:2], ('returned', 5), result.ending.reason)
+            self.assertEqual([one[:2] + (one.reference,) for one in result.drivers], [(FOUR, 'Packed', {'item': 5})])
+
+    def test_no_such_module(self):
+        """A file without code is none either"""
+        image = flash(images.file(FOUR, images.FREEFORM, images.section(0x19, b'x')))
+        for guid in (ONE, FOUR):
+            files = [types.SimpleNamespace(guid=guid, name='', module=None, content=b'', reference=None)]
+            for tree in (None, types.SimpleNamespace(files=files)):
+                with self.assertRaisesRegex(ValueError, guid + ' has no module that could run first'):
+                    pei.Pei(image, pei.Options(first=(guid,)), print, tree)
+
+    def test_many_runs(self):
+        """One runner gives the same result each time. The GUID can be in small letters, and the image can have more
+        bytes in front"""
+        source = '%s\n%s\nsize entry(const u8* file, Pei pei) { (void)file; (void)post; (void)same; (void)TWO;' \
+                 '(void)THREE; (void)calls; (void)bad; (void)two; (void)ppi; %s }'
+        quiet = ['-Wno-unused-const-variable', '-Wno-unused-function']
+        before = modules.build(source % (HEADER, self.MORE, '(*pei)->install(pei, ppi); return 0;'), 32, options=quiet)
+        module = modules.build(source % (HEADER, self.MORE, self.READS), 32, options=quiet)
+        guid = 'ABCD0000-0000-4000-8000-00000000000F'
+        file = images.file(guid, images.PEIM, images.section(images.PE32, before))
+        image = bytes(0x120) + flash(file)
+        runner = pei.Pei(image, pei.Options(first=(guid.lower(),)), print)
+        self.addCleanup(runner.close)
+        result = runner.run(module)
+        self.assertEqual((result.ending.value, runner.run(module)), (5, result))
+        self.assertEqual(result.drivers[0].reference['place'], [{'at': image.index(file), 'size': len(file)}])
 
 
 class Notifications(Pei):

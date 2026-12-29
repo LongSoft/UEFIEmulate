@@ -102,6 +102,16 @@ class Flash:
         found = None if offset is None else volumes.section(self.image, offset, kind)
         return None if found is None else self.base + found
 
+    def code(self, file):
+        """The bytes of the module in a file, or None"""
+        return volumes.code(self.image, self.file(file))
+
+    def reference(self, file, guid):
+        """What points to a file of the image in a stream"""
+        at = self.file(file)
+        start, size = volumes.content(self.image, at)
+        return {'place': [{'at': self._start + at, 'size': start + size - at}], 'type': 'file', 'guid': guid}
+
     def volume(self, address):
         """The place in the image of the volume that starts at an address, or None"""
         offset = self.offset(address)

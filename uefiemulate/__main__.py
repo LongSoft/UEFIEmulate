@@ -17,7 +17,6 @@ from uefiemulate.machine import AllOver
 from uefiemulate.report import WRONG
 
 GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
-CODE_SECTIONS = (0x12, 0x10)  # TE and PE32
 PROGRAM, PROGRAM_VARIABLE = ('UEFIExtract', 'uefiextract'), 'UEFIEXTRACT'
 HOB = re.compile(r'(%s)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'))
 VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'), re.DOTALL)
@@ -158,6 +157,8 @@ def parser():
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
     add_options(one, 'PPI')
     one.add_argument('--boot-mode', type=number, default=0, metavar='N')
+    one.add_argument('--first', type=guid, action='append', default=[], metavar='GUID',
+                     help='a module of the image that runs before this one, as in the order of a board')
     one.add_argument('--hardware', action='store_true', help='with the timers, serial ports and clock that '
                      'DXE drivers have')
     one.add_argument('--installed-only', action='store_true', help='run no notification whose PPI nobody installs, '
@@ -259,16 +260,17 @@ def unpacked_module(image, guid):
     """(code, line) of the first file with this GUID that has some, without a look into packed data, or None"""
     for volume in volumes.volumes(image):
         for at, name, _ in volumes.files(image, volume):
-            content = next(filter(None, (volumes.section_content(image, at, kind) for kind in CODE_SECTIONS)), None)
-            if name == guid and content is not None:
+            content = volumes.code(image, at) if name == guid else None
+            if content:
                 start, size = volumes.content(image, at)
                 place = [{'at': at, 'size': start + size - at}]
                 return content, {'item': {'place': place, 'type': 'file', 'guid': guid}}
     return None
 
 
-def tree_of(image, a):
-    """The tree of an image, from files if the user gave some, or from UEFIExtract"""
+def tree_of(image, a, wanted):
+    """The tree of an image, from files if the user gave some, or from UEFIExtract. `wanted` is the module that it is
+    needed for"""
     if a.tree:
         if not a.tree_data:
             raise Unusable('--tree needs the data file too, with --tree-data')
@@ -284,7 +286,7 @@ def tree_of(image, a):
                        'or leave them out with --alone')
     if not program:
         raise Unusable("%s isn't in the image without unpacking. UEFIExtract can unpack it: say where it is with "
-                       '--uefiextract' % a.module)
+                       '--uefiextract' % wanted)
     return tree.extract(image, program)
 
 
@@ -292,23 +294,29 @@ def needs_drivers(a):
     return a.kind != 'pei' and (not a.alone or a.first)
 
 
+def packed(image, a):
+    """The first PEI module that has to run before this one and that isn't in the image without unpacking, or None"""
+    return next((one for one in a.first if not unpacked_module(image, one)), None) if a.kind == 'pei' else None
+
+
 def named(a):
     """What the user named as the module"""
     image = read(a.image) if a.image else b''
     is_guid, has_image = GUID.fullmatch(a.module), a.image or a.tree
-    if not has_image and (is_guid or a.kind != 'pei' and a.first):
+    if not has_image and (is_guid or a.first):
         raise Unusable('a module can only be named by its GUID with --image')
-    if not is_guid and not a.tree and not (a.image and needs_drivers(a)):
+    other = packed(image, a) if a.image else None
+    if not is_guid and not a.tree and not (a.image and needs_drivers(a)) and not other:
         return Found(read(a.module), image, {}, [])
     if not is_guid:  # The tree is read even when the drivers are left out, as it says what the module needs
-        module, files = read(a.module), tree_of(image, a)
+        module, files = read(a.module), tree_of(image, a, other)
         show(files.problems, a.log)
         return Found(module, image or image_of(files, a), {}, files.problems, files)
     guid = str(uuid.UUID(a.module)).upper()
-    found = None if a.tree or needs_drivers(a) else unpacked_module(image, guid)
+    found = None if a.tree or needs_drivers(a) or other else unpacked_module(image, guid)
     if found:
         return Found(found[0], image, found[1], [], guid=guid)
-    whole = tree_of(image, a)
+    whole = tree_of(image, a, other or a.module)
     image = image or image_of(whole, a)
     files = [file for file in whole.files if file.guid == guid]
     code = next((file for file in files if file.module is not None), None)
@@ -341,8 +349,8 @@ def runner_of(a, found, log):
                'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'until': end_of(a), 'address': a.at}
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid,
-                                                installed_only=a.installed_only, hardware=a.hardware, **options),
-                       log)
+                                                installed_only=a.installed_only, hardware=a.hardware,
+                                                first=tuple(a.first), **options), log, found.files)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
                    hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid)
     runner = smm.Smm if a.kind == 'smm' else dxe.Dxe

@@ -63,6 +63,7 @@ Only for `pei`:
 | Option | What it does |
 |---|---|
 | `--boot-mode N` | the boot mode, 0 if not given |
+| `--first GUID` | runs this module of the image before the module, as the PEI core would have done. Its PPIs, HOBs and notifications stay, as does the boot mode. Can be given more than once, and they run in that order. The module that keeps the PCDs is one that many others need |
 | `--hardware` | gives the module the timers, serial ports and clock that DXE drivers have, see [below](#what-the-result-means). Without it they are 0, and a module that waits for a timer waits for ever |
 | `--installed-only` | runs no notification whose PPI nobody installs. Without this option it runs at the end, with a stand-in. The PPI is then "Not found", if `--stand-in` doesn't give it |
 
@@ -134,7 +135,7 @@ The exit code follows one rule for all kinds of modules:
   hardware that never changes, or the end of the time.
 - **1** for wrong arguments and files that can't be used.
 
-The drivers that ran before a module don't count.
+The drivers and modules that ran before a module don't count.
 
 ## Drivers that a driver depends on
 

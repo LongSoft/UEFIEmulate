@@ -13,6 +13,7 @@ MAIN = 1  # The number of the module that the user named
 LISTS = {'notifications': 'notifications', 'statuses': 'status codes', 'installed': 'installed protocols',
          'found': 'protocols that were found', 'missing': 'protocols or PPIs that were not found',
          'variables': 'uses of variables', 'notifications_before': 'failed notifications of drivers before'}
+LEFT_BEFORE, MOST_BYTES = 'Left by a module before: ', 0x100  # And how much of such a HOB is shown
 SERVICES = [(group, {one.name for one in services}) for group, services in (('boot', dxe.BOOT_SERVICES),
                                                                             ('runtime', dxe.RUNTIME_SERVICES))]
 UNKNOWN = 'unknown, as no tree of the image says what the module needs'
@@ -99,7 +100,8 @@ def as_text(result):
     lines = ['Ended: ' + text_of(result.ending, result.bits)]
     lines += _pei_text(result) if isinstance(result, pei.Result) else _dxe_text(result)
     lines += ['Made up: %s, used %d times' % one for one in result.made_up.items()]
-    lines += ['Made up by a driver before: %s, used %d times' % one for one in result.made_up_before.items()]
+    who = 'module' if isinstance(result, pei.Result) else 'driver'
+    lines += ['Made up by a %s before: %s, used %d times' % (who, *one) for one in result.made_up_before.items()]
     lines += _left_text(result.left_out)
     if result.ignored_writes:
         lines += ['Ignored: %d writes to flash' % result.ignored_writes]
@@ -133,28 +135,50 @@ def _services_text(result, what):
     return ['Used: service %s, %d times' % one for one in result.services.items()] + \
            ['Not found: %s %s' % (what, guid) for guid in result.missing] + \
            ['Made up: %s %s' % (what, guid) for guid in result.stand_ins] + \
-           ['Made up by a driver before: %s %s' % (what, guid) for guid in result.stand_ins_before]
+           ['Made up by a %s before: %s %s' % ('module' if what == 'PPI' else 'driver', what, guid)
+             for guid in result.stand_ins_before]
 
 
 def _pei_text(result):
     lines = ['Notification for %s: %s' % (guid, text_of(ending, result.bits)) for guid, ending in result.notifications]
+    names = _titles(result)
+    lines += _before_text(result, names, 'module')
     lines += _codes_text(result.statuses, result.status_times, result.ports, result.codes_left)
     lines += ['Boot mode: %Xh' % result.boot_mode]
     lines += ['Installed: PPI ' + guid for guid in result.ppis]
     lines += ['Left: HOB of the type %Xh with %s' % (kind, content.hex() or 'nothing') for kind, content in result.hobs]
+    lines += hobs_before_text(result, MOST_BYTES)
     return lines + _services_text(result, 'PPI')
 
 
+def hobs_before_text(result, most=None):
+    """The HOBs of modules before, with so many bytes of each. That with the PCDs can be long"""
+    names, lines = _titles(result), []
+    for kind, content, guid in getattr(result, 'hobs_before', ()):
+        shown, more = content[:most].hex() or 'nothing', len(content) - len(content[:most])
+        lines.append(LEFT_BEFORE + '%s, HOB of the type %Xh with %s' % (names.get(guid, guid), kind, shown)
+                     + (' and %Xh more bytes' % more if more else ''))
+    return lines
+
+
+def _titles(result):
+    """{GUID: how it is shown} of those that ran before the module"""
+    return {driver.guid: '%s (%s)' % (driver.guid, driver.name) if driver.name else driver.guid
+            for driver in result.drivers}
+
+
+def _before_text(result, names, what):
+    lines = ['Notification of a %s before: %s, for %s: %s' % (what, names.get(guid, guid), cause,
+                                                               text_of(ending, result.bits))
+             for cause, ending, guid in result.notifications_before]
+    return lines + ['Ran before: %s%s: %s' % (names[driver.guid], ' for the protocol ' + driver.wanted_for
+                                              if driver.wanted_for else '', text_of(driver.ending, result.bits))
+                    for driver in result.drivers]
+
+
 def _dxe_text(result):
-    names = {driver.guid: '%s (%s)' % (driver.guid, driver.name) if driver.name else driver.guid
-             for driver in result.drivers}
-    lines = _notifications_text(result.notifications, result.bits)
-    lines += ['Notification of a driver before: %s, for %s: %s' % (names.get(guid, guid), cause,
-                                                                    text_of(ending, result.bits))
-              for cause, ending, guid in result.notifications_before]
-    lines += ['Ran before: %s%s: %s' % (names[driver.guid], ' for the protocol ' + driver.wanted_for
-                                        if driver.wanted_for else '', text_of(driver.ending, result.bits))
-              for driver in result.drivers]
+    names = _titles(result)
+    lines = _notifications_text(result.notifications, result.bits) + _before_text(result, names, 'driver')
     if result.unmet is None:
         lines += ['Depends on: ' + (result.unmet_because or UNKNOWN)]
     lines += ['Depends on: protocol %s, which nobody installs' % guid for guid in result.unmet or []]
@@ -218,8 +242,9 @@ def _interfaces(change, guids, **more):
 
 
 def _pei_lines(result, module):
-    lines = [module, _call('entry', result.ending, result.bits)]
+    lines = [module, *_before_lines(result), _call('entry', result.ending, result.bits)]
     lines += [_call('notification', ending, result.bits, guid=guid) for guid, ending in result.notifications]
+    lines += _late_lines(result)
     return lines + _interfaces('installed', result.ppis, module=MAIN)
 
 
@@ -231,18 +256,29 @@ def _numbers(result):
     return numbers
 
 
-def _dxe_lines(result, module):
-    lines, numbers = [module], _numbers(result)
+def _before_lines(result):
+    """Those that ran before the module"""
+    lines = []
     for number, driver in enumerate(result.drivers, MAIN + 1):
         line = {'kind': 'module', 'id': number, 'role': 'needed', 'item': driver.reference, 'text': driver.name,
                 'wanted_for': driver.wanted_for}
         lines += [{name: value for name, value in line.items() if value},
                   _call('entry', driver.ending, result.bits, number)]
+    return lines
+
+
+def _late_lines(result):
+    """Their notifications that failed, each under the number of its driver, if that is listed"""
+    numbers = _numbers(result)
+    return [_notification(cause, ending, result.bits, numbers[owner])
+            for cause, ending, owner in result.notifications_before if numbers.get(owner)]
+
+
+def _dxe_lines(result, module):
+    lines, numbers = [module, *_before_lines(result)], _numbers(result)
     lines += [_call('entry', result.ending, result.bits)]
     lines += [_notification(cause, ending, result.bits) for cause, ending in result.notifications]
-    for cause, ending, owner in result.notifications_before:  # Under the number of its driver, if that is listed
-        if numbers.get(owner):
-            lines.append(_notification(cause, ending, result.bits, numbers[owner]))
+    lines += _late_lines(result)
     lines += _interfaces('unmet', result.unmet or [], module=MAIN)
     if result.unmet is None:
         lines.append(_message('dependencies-unknown', 'Depends on: ' + (result.unmet_because or UNKNOWN), module=MAIN))
@@ -347,7 +383,7 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
     """`module` is what its line says next to its number, `image` is described(), or None without one. `call` is None or
     (an Smi, the GUID or the number that it was for, whether there was a buffer), and `not_called` says why not"""
     start = _start_line(image)
-    is_pei = isinstance(result, pei.Result)
+    is_pei, numbers = isinstance(result, pei.Result), _numbers(result)
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
     lines += _interfaces('stand-in', result.stand_ins_before, **{'x-before': True})
@@ -355,6 +391,8 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
     lines += _code_lines(result.statuses, result.status_times, result.ports, result.codes_left)
     if is_pei:
         lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex()} for kind, content in result.hobs]
+        lines += [{'kind': 'hob', 'number': kind, 'bytes': content.hex(), 'module': numbers[guid]}
+                  for kind, content, guid in result.hobs_before if numbers.get(guid)]
     lines += [{'kind': 'service', 'module': MAIN, 'name': name, 'times': n} for name, n in result.services.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times} for name, times in result.made_up.items()]
     lines += [{'kind': 'made-up', 'text': name, 'times': times, 'x-before': True}
