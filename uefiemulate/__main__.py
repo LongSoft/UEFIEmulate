@@ -154,6 +154,8 @@ def parser():
     one = kinds.add_parser('pei', help='run a PEI module', description=DESCRIPTION % 'PEI module', epilog=EPILOG)
     add_options(one, 'PPI')
     one.add_argument('--boot-mode', type=number, default=0, metavar='N')
+    one.add_argument('--hardware', action='store_true', help='with the timers, serial ports and clock that '
+                     'DXE drivers have')
     one.add_argument('--installed-only', action='store_true', help='run no notification whose PPI nobody installs, '
                      'instead of giving it a stand-in')
     for kind, name, more in (('dxe', 'DXE driver', ''), ('smm', 'SMM driver', '''
@@ -324,7 +326,8 @@ def runner_of(a, found, log):
                'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'address': a.at}
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid,
-                                                installed_only=a.installed_only, **options), log)
+                                                installed_only=a.installed_only, hardware=a.hardware, **options),
+                       log)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
                    hobs=tuple(a.hob), late_volumes=a.late_volumes, named=found.guid)
     runner = smm.Smm if a.kind == 'smm' else dxe.Dxe

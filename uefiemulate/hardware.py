@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause
-"""What nearly every machine has, for the DXE phase"""
+"""What nearly every machine has, for DXE drivers, and for PEI modules if the user wants it"""
 from uefiemulate.machine import MILLION
 
 SCREEN, OLD_MEMORY, SHADOW_SIZE, MEGABYTE = 0xA0000, 0xC0000, 0x20000, 0x100000

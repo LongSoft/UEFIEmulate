@@ -61,6 +61,7 @@ Only for `pei`:
 | Option | What it does |
 |---|---|
 | `--boot-mode N` | the boot mode, 0 if not given |
+| `--hardware` | gives the module the timers, serial ports and clock that DXE drivers have, see [below](#what-the-result-means). Without it they are 0, and a module that waits for a timer waits for ever |
 | `--installed-only` | runs no notification whose PPI nobody installs. Without this option it runs at the end, with a stand-in. The PPI is then "Not found", if `--stand-in` doesn't give it |
 
 Only for `dxe` and `smm`:
@@ -211,10 +212,10 @@ engine if `--cpuid` doesn't give it, and random numbers always do. Each of these
 found". A module can take another way because of them, so look at these lines before you believe a result. After 300
 names the rest is counted together, as "other places".
 
-For DXE and SMM drivers, some registers have a value that fits a board better than 0. They are "Made up" too: the
-timers at ports 408h, 508h, 808h and 1808h, at port 42h and at FED00000h go on, the serial ports at 3FDh and 2FDh are
-always ready, and the MSRs C0010064h to C001006Bh give the clock of the processor. A value from the command line goes
-before all of these.
+For DXE and SMM drivers, for a PEI core, and for PEI modules with `--hardware`, some registers have a value that fits a
+board better than 0. They are "Made up" too: the timers at ports 408h, 508h, 808h and 1808h, at port 42h and at
+FED00000h go on, the serial ports at 3FDh and 2FDh are always ready, and the MSRs C0010064h to C001006Bh give the clock
+of the processor. A value from the command line goes before all of these.
 
 A known GUID has its name in brackets behind it, such as `Not found: PPI 7408D748-FC8C-4EE6-9288-C4BEC092A410
 (EfiPeiMasterBootModePpiGuid)`. The names come from `uefiemulate/guids.csv`, a copy of UEFITool's `common/guids.csv`. A

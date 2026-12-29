@@ -822,6 +822,16 @@ class Flash(Pei):
             with self.assertRaisesRegex(ValueError, 'something else'):
                 self.results('return 0;', image=flash(), memory={place: 5})
 
+    def test_hardware(self):
+        """A timer goes on only if the user wants it, and a value from the user goes before it"""
+        more = 'static u32 in32(u16 port) { u32 v; __asm__ volatile("inl %1, %0" : "=a"(v) : "d"(port)); return v; }'
+        body = 'u32 now = in32(0x408); for (u32 i = 0; i < 100000; i++) if (in32(0x408) != now) return 5; return 6;'
+        given = {'hardware': True, 'ports': {0x408: 1}}
+        for options, value, is_made_up in (({'hardware': True}, 5, True), (given, 6, False), ({}, 6, True)):
+            with self.subTest(options=options):
+                for result in self.results(body, more, **options):
+                    self.assertEqual((result.ending.value, bool(result.made_up)), (value, is_made_up))
+
     def test_numbers_that_are_too_large(self):
         for options in ({'boot_mode': 1 << 32}, {'ports': {0x10000: 1}}, {'msrs': {1 << 32: 1}},
                         {'memory': {1 << 32: 1}}, {'cpuid': {1 << 32: (1,)}}, {'cpuid': {1: (1 << 32,)}},

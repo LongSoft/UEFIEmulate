@@ -5,7 +5,7 @@ import dataclasses
 import struct
 import uuid
 
-from uefiemulate import hobs, loader, phase, volumes
+from uefiemulate import hardware, hobs, loader, phase, volumes
 from uefiemulate.flash import FOUR_GB, Flash  # noqa: F401, as programs that use this module look for Flash here
 from uefiemulate.machine import PAGE, Ending, NoMemory
 from uefiemulate.phase import (ALREADY_STARTED, DAMAGED, GUID_SIZE, INVALID_PARAMETER, NOT_FOUND, OUT_OF_RESOURCES,
@@ -45,16 +45,17 @@ class Options(phase.Options):
     boot_mode: int = 0
     # The GUID that the user named the module by, if so: its file is the one with it, not another with the same bytes
     named: str = ''
+    hardware: bool = False  # The module gets the timers and other registers that DXE drivers have
     installed_only: bool = False  # No notification gets a stand-in for a PPI that nobody installs
 
     # The boot mode is first, so Options(0x11) sets it
-    def __init__(self, boot_mode=0, *options, named='', installed_only=False, **others):
+    def __init__(self, boot_mode=0, *options, named='', installed_only=False, hardware=False, **others):
         super().__init__(*options, **others)  # Then the others, in the order of the fields of the phase
         self.boot_mode, self.named = boot_mode, phase.canonical_guid(named) if named else ''
-        self.installed_only = installed_only
+        self.installed_only, self.hardware = installed_only, hardware
 
 
-class Pei(phase.Phase):
+class Pei(hardware.Hardware, phase.Phase):
     INTERFACE = 'PPI'
 
     def __init__(self, image, options, log):
@@ -113,6 +114,8 @@ class Pei(phase.Phase):
         before there is memory"""
         machine = self.machine
         self.flash.map(machine)
+        if self.options.hardware:
+            self._describe_hardware()
         taken = []
         wanted = self.options.address
         if wanted is not None:
