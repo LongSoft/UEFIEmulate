@@ -71,7 +71,9 @@ ALL_REGISTERS = {
          x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI),
     64: (x86.UC_X86_REG_RAX, x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX, x86.UC_X86_REG_RBX, x86.UC_X86_REG_RSP,
          x86.UC_X86_REG_RBP, x86.UC_X86_REG_RSI, x86.UC_X86_REG_RDI, *(x86.UC_X86_REG_R8 + i for i in range(8)))}
-
+CPUID = b'\x0F\xA2'
+CPUID_REGISTERS = x86.UC_X86_REG_EAX, x86.UC_X86_REG_EBX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX
+CPUID_WIDE_REGISTERS = x86.UC_X86_REG_RAX, x86.UC_X86_REG_RBX, x86.UC_X86_REG_RCX, x86.UC_X86_REG_RDX
 Registers = collections.namedtuple('Registers', 'mode size result upper count stack place arguments shadow others')
 REGISTERS = {
     32: Registers(unicorn.UC_MODE_32, 4, x86.UC_X86_REG_EAX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_ECX,
@@ -279,6 +281,16 @@ class Arguments:
             return self._machine.number(self._stack + (1 + number) * registers.size)
 
 
+def _cpuid_of_engine(function):
+    """What the processor of the engine says in EAX, EBX, ECX and EDX"""
+    uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32)
+    uc.mem_map(0, PAGE)
+    uc.mem_write(0, CPUID)
+    uc.reg_write(x86.UC_X86_REG_EAX, function)
+    uc.emu_start(0, len(CPUID))
+    return [uc.reg_read(register) for register in CPUID_REGISTERS]
+
+
 class Machine:
     def __init__(self, bits, log):
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
@@ -288,6 +300,7 @@ class Machine:
         self._last_read = None  # The (address, size) of the last read of an instruction that it heard of
         self.clock = MILLION  # See look_at_clock()
         self.ports, self.msrs, self.memory = {}, {}, {}  # {number: value, or a function of what is written}
+        self._processor = {}  # {function of CPUID: (whether all of it was given, the values of its registers)}
         self.listeners = {}  # {port: a function that is told what is written}
         # {place: how often it was used} by the module itself, and by code that is not the module's
         self.forget_made_up()
@@ -652,10 +665,25 @@ class Machine:
         if self._ending:
             uc.emu_stop()
 
+    def describe_processor(self, functions):
+        """functions is {function of CPUID: the values of EAX, EBX, ECX and EDX}, for all sub-functions. The values that
+        aren't there or None stay those of the engine"""
+        for function, given in functions.items():
+            given = (*given, *(None,) * (len(CPUID_REGISTERS) - len(given)))
+            values = [own if value is None else value for value, own in zip(given, _cpuid_of_engine(function))]
+            self._processor[function] = None not in given, values
+
     def _on_cpuid(self, uc, _):
         """The engine describes a processor of its own"""
-        self.make_up('CPUID function %Xh' % uc.reg_read(x86.UC_X86_REG_EAX))
-        return 0  # So that the instruction still runs
+        function = uc.reg_read(x86.UC_X86_REG_EAX)
+        is_given, values = self._processor.get(function, (False, None))
+        if not is_given:
+            self.make_up('CPUID function %Xh' % function)
+        if values is None:
+            return 0  # So that the instruction still runs
+        for register, value in zip(CPUID_REGISTERS if self.bits == 32 else CPUID_WIDE_REGISTERS, values):
+            uc.reg_write(register, value)  # The upper halves become 0
+        return 1
 
     def _on_chance(self, uc, address, size, _):
         self.make_up('random numbers')

@@ -368,6 +368,15 @@ class Command(unittest.TestCase):
             self.assertIn('returned 123h', out)
             self.assertNotIn('Made up', out)
 
+    def test_processor(self):
+        body = 'u32 a = 1, b, c = 0, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); return %s;'
+        for wanted, option, value, is_made_up in (('a', '1=40651', '40651h', True),
+                                                  ('d', '1=40651,0,5,1F', '1Fh', False)):
+            path = self.file('module.efi', self.module(body % wanted))
+            code, out, _ = self.run_it(path, '--cpuid', option)
+            self.assertEqual((code, 'Made up: CPUID function 1h' in out), (0, is_made_up))
+            self.assertIn('returned ' + value, out)
+
     def test_module_in_an_image(self):
         """By its GUID, and with the image around it. The first one that is a module counts"""
         content = images.sections(images.section(images.RAW_SECTION, b'x'),
@@ -884,7 +893,8 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                           [module, '--msr', '1A0'], [module, '--msr', '1A0=xyz'], [module, '--stand-in', 'ABC'],
                           [ONE], [module, '--boot-mode', ''], [module, '--seconds', '0'], [self.folder],
                           [module, '--boot-mode', '100000000'], [module, '--port', '10000=1'],
-                          [module, '--memory', '100000=1'], [large]):
+                          [module, '--memory', '100000=1'], [large], [module, '--cpuid', '1'],
+                          [module, '--cpuid', '1=1,,2'], [module, '--cpuid', '1=1,2,3,4,5']):
             with self.subTest(arguments=arguments):
                 code, out, errors = self.run_it(*arguments)
                 self.assertEqual((code, out), (1, ''))

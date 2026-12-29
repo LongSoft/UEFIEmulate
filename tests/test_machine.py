@@ -464,6 +464,22 @@ class Hardware(MachineTest):
                 self.assertEqual(machine.call(entry).value, value | ((1 << bits) - (1 << 16) if width == 16 else 0))
                 self.assertEqual(list(machine.made_up), ['random numbers'])
 
+    def test_another_processor(self):
+        """What the options don't say of it stays the engine's, which is still made up"""
+        body = '{ u32 a = 1, b, c = 0, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); return %s; }'
+        for bits in (32, 64):
+            given = {name: self.machine(body % name, bits) for name in 'abcd'}
+            own = {name: machine.call(entry).value for name, (machine, entry) in given.items()}
+            for values, made_up in (((0x40651,), ['CPUID function 1h']), ((0x40651, None, 7), ['CPUID function 1h']),
+                                    ((0x40651, 5, 6, 0xFFFFFFFF), [])):
+                expected = {**own, **{name: value for name, value in zip('abcd', values) if value is not None}}
+                for name in 'abcd':
+                    with self.subTest(bits=bits, values=values, register=name):
+                        machine, entry = self.machine(body % name, bits)
+                        machine.describe_processor({1: values, 2: (9,)})
+                        self.assertEqual(machine.call(entry).value, expected[name])
+                        self.assertEqual(list(machine.made_up), made_up)
+
     def test_segment_registers(self):
         """32-bit code can save and load them"""
         for body in ('push %%ds; pop %%es', 'mov %%ss, %%eax; mov %%eax, %%ss', 'mov %%ds, %%eax; mov %%eax, %%fs'):

@@ -71,6 +71,14 @@ def setting(text):
     return number(name), number(value)
 
 
+def processor_setting(text):
+    """(function, values) of CPUID"""
+    function, sign, values = text.partition('=')
+    if not sign:
+        raise argparse.ArgumentTypeError('%r is not of the form FUNCTION=EAX,EBX,ECX,EDX' % text)
+    return number(function), tuple(number(value) for value in values.split(','))
+
+
 def stand_in(text):
     """(GUID, status) for a PPI"""
     name, sign, status = text.partition('=')
@@ -175,6 +183,8 @@ def add_registers(one):
     for name, what in (('msr', 'an MSR'), ('port', 'an I/O port'), ('memory', 'a register at an address')):
         one.add_argument('--' + name, type=setting, action='append', default=[], metavar='N=VALUE',
                          help='the value of ' + what)
+    one.add_argument('--cpuid', type=processor_setting, action='append', default=[], metavar='N=EAX,EBX,ECX,EDX',
+                     help='what this function of CPUID gives; the last registers can be left out')
 
 
 def add_call_options(one):
@@ -307,7 +317,7 @@ def show(problems, is_all):
 
 def runner_of(a, found, log):
     options = {'ports': dict(a.port), 'msrs': dict(a.msr), 'memory': dict(a.memory), 'stand_ins': dict(a.stand_in),
-               'seconds': a.seconds, 'address': a.at}
+               'cpuid': dict(a.cpuid), 'seconds': a.seconds, 'address': a.at}
     if a.kind == 'pei':
         return pei.Pei(found.image, pei.Options(boot_mode=a.boot_mode, named=found.guid, **options), log)
     options.update(variables=dict(a.variable), events=tuple(a.event), first=tuple(a.first), alone=a.alone,
@@ -339,7 +349,8 @@ def compare_images(a):
         finally:
             runner.close()
     try:
-        options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), seconds=a.seconds)
+        options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
+                                seconds=a.seconds)
         known = core.Core(original, options, log).modules()
         with ended_by_interrupt():
             setup = core.find_setup(original, options, log, a.leave_out, a.memory_at)

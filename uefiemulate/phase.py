@@ -26,7 +26,7 @@ STAND_IN_FUNCTIONS, SHOWN_ARGUMENTS = 32, 4
 MOST_LOGGED_CALLS = 100  # Calls of one stand-in function that are logged. The others are left out of the log
 WIDTHS = (1, 2, 4, 8)
 GUID_SIZE = 16
-LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32}  # The numbers of registers end there
+LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32, 'cpuid': 1 << 32}  # The numbers of registers end there
 
 # kinds are those of Arguments.take(), or None for a function that takes any number of arguments. work is None for what
 # the emulator doesn't do, and make gives the address of what is at this place of the table if that is no function
@@ -49,6 +49,7 @@ class Options:
     stand_ins: dict = dataclasses.field(default_factory=dict)
     seconds: float = 60  # For the entry, and for each notification
     address: int = None  # Where the module is, if not where the emulator puts it
+    cpuid: dict = dataclasses.field(default_factory=dict)  # {function: values of EAX, EBX, ECX and EDX, or fewer}
 
     def __post_init__(self):
         self.stand_ins = {canonical_guid(guid): answer for guid, answer in self.stand_ins.items()}
@@ -109,6 +110,9 @@ class Phase:
             too_large = [number for number in getattr(options, name) if number >= limit]
             if too_large:
                 raise ValueError('%Xh is too large, as the %s end at %Xh' % (too_large[0], name, limit - 1))
+        for function, values in options.cpuid.items():
+            if len(values) > 4 or any(value is not None and value >> 32 for value in values):
+                raise ValueError('CPUID function %Xh gives four values of 32 bits' % function)
         self.flash, self.options, self.log = Flash(image), options, log
         self.machine = None
 
@@ -155,6 +159,7 @@ class Phase:
         self.machine.msrs.update(self.options.msrs)
         self.machine.memory.update(self.options.memory)
         self.machine.ports.update(self.options.ports)
+        self.machine.describe_processor(self.options.cpuid)
         self.machine.listeners[POST_CODES] = self._note_code
         self.machine.is_own = self._is_own
         self.used, self.stand_ins = {}, []

@@ -813,7 +813,8 @@ class Flash(Pei):
 
     def test_numbers_that_are_too_large(self):
         for options in ({'boot_mode': 1 << 32}, {'ports': {0x10000: 1}}, {'msrs': {1 << 32: 1}},
-                        {'memory': {1 << 32: 1}}):
+                        {'memory': {1 << 32: 1}}, {'cpuid': {1 << 32: (1,)}}, {'cpuid': {1: (1 << 32,)}},
+                        {'cpuid': {1: (1, 2, 3, 4, 5)}}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 pei.Pei(b'', pei.Options(**options), print)
 

@@ -46,6 +46,7 @@ if it is in the path of programs. Data that UEFIExtract can't unpack is named on
 | Option | What it does |
 |---|---|
 | `--msr N=VALUE`, `--port N=VALUE`, `--memory ADDRESS=VALUE` | the value of a register. One in memory can be anywhere that isn't taken |
+| `--cpuid FUNCTION=EAX,EBX,ECX,EDX` | what this function of CPUID gives, such as `--cpuid 1=40651`. The registers that are left out keep the values of the engine, and are still "Made up" |
 | `--stand-in GUID[=STATUS]` | gives the module a PPI or protocol whose functions only return the status |
 | `--at ADDRESS` | puts the module there, instead of in the flash or anywhere in memory |
 | `--seconds N` | how long the entry and each notification may take, a day (86400) at most |
@@ -190,7 +191,7 @@ take some minutes.
 | `--changed IMAGE` | a changed copy of the image, of the same size. Can be given more than once |
 | `--leave-out GUID` | leaves this module out, besides those that are found. Can be given more than once |
 | `--memory-at GUID` | the module that the stand-in for the memory replaces |
-| `--msr`, `--port`, `--memory`, `--log` | as for a single module |
+| `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |
 | `--seconds N` | how long each run may take, 300 if not given. The runs that look for modules to leave out get 40 at most |
 
 Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
@@ -202,11 +203,11 @@ There is no output in UTEF yet.
 
 ## What the result means
 
-The emulator can't know what a board would answer. A register that nobody gave a value is 0, a PPI or
-protocol that nobody installed isn't found, and a service that isn't written yet returns an error. What CPUID says
-comes from the engine, and so do random numbers. Each of these is in the output, as "Made up" or "Not found". A module
-can take another way because of them, so look at these lines before you believe a result. After 300 names the rest is
-counted together, as "other places".
+The emulator can't know what a board would answer. A register that nobody gave a value is 0, a PPI or protocol that
+nobody installed isn't found, and a service that isn't written yet returns an error. What CPUID says comes from the
+engine if `--cpuid` doesn't give it, and random numbers always do. Each of these is in the output, as "Made up" or "Not
+found". A module can take another way because of them, so look at these lines before you believe a result. After 300
+names the rest is counted together, as "other places".
 
 For DXE and SMM drivers, some registers have a value that fits a board better than 0. They are "Made up" too: the
 timers at ports 408h, 508h, 808h and 1808h, at port 42h and at FED00000h go on, the serial ports at 3FDh and 2FDh are
