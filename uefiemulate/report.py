@@ -82,7 +82,7 @@ def _by(owner):
 
 
 def _variable_text(guid, name, what):
-    return 'Variable: %s %s of %s' % (what, _shown(name), guid)
+    return 'Variable: %s %s of %s' % (what, guids.shown(name), guid)
 
 
 def _left_text(left):
@@ -128,12 +128,6 @@ def _reads_text(result):
         lines.append('Read: %d smaller places, %Xh bytes together'
                      % (len(places) - MOST_READS, sum(one[2] for one in places[MOST_READS:])))
     return lines or (['Read: nothing of the image'] if result.reads is not None else [])
-
-
-def _shown(text):
-    """Text as it is shown: what could act on a terminal, or is no plain ASCII, is written out as an escape"""
-    return ''.join(letter if letter.isascii() and letter.isprintable()
-                   else letter.encode('unicode_escape').decode('ascii') for letter in text)
 
 
 def _codes_text(status_codes, times, ports, left, owners={}):

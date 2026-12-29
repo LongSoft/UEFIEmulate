@@ -515,7 +515,7 @@ def core_lines(run, setup):
     """What the core of the original did, and what was not its own work"""
     def named(guid):
         name = run.names.get(guid)
-        return '%s %s' % (name, guid) if name else guids.named(guid)
+        return '%s %s' % (guids.title(name), guid) if name else guids.named(guid)
     lines = ['Original: %d modules started, %s, %s, ended: %s' % (
         len({guid for guid, _ in run.started}), 'memory installed' if run.has_memory else 'no memory',
         compare.boot_mode_text(run.boot_mode), compare.ending_text(run))]

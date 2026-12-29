@@ -44,6 +44,13 @@ class Core(unittest.TestCase):
 
 
 class Starts(Core):
+    def test_name_with_a_line_break(self):
+        """The image chooses it, and the log has one line for each thing"""
+        for _, run in self.runs([self.module(ONE, 'First\nSecond\x1b[8m')]):
+            self.assertEqual(run.names[ONE], 'First\nSecond\x1b[8m')
+            self.assertIn('First\\nSecond\\x1b[8m', '|'.join(self.lines))
+            self.assertTrue(all(line.isprintable() for line in self.lines))
+
     def test_modules_start_in_their_order(self):
         parts = [self.module(ONE, 'First', 'post(1); return 0;'), self.module(TWO, 'Second', 'post(2); return 0;')]
         for _, run in self.runs(parts):

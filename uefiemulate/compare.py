@@ -209,7 +209,8 @@ def _listed(names):
 
 def name_of(run, guid):
     """The name that the image gives to a file, or else its GUID"""
-    return run.names.get(guid) or guids.named(guid)
+    name = run.names.get(guid)
+    return guids.title(name) if name else guids.named(guid)
 
 
 def boot_mode_text(mode):

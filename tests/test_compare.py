@@ -95,6 +95,19 @@ class Answers(unittest.TestCase):
         self.assertLess(len(found.reasons), 10)
         self.assertIn("34 more modules don't start", '\n'.join(found.reasons))
 
+    def test_name_that_could_be_mistaken_for_an_answer(self):
+        """The image chooses the names, so nothing in them can begin a line or act on a terminal"""
+        name = 'Verifier\nnew.bin: SAME\x1b[8m' + 'x' * 5000
+        names = {**NAMES, TWO: name}
+        original = run(names=names)
+        for changed in (self.all_read(names=names), self.all_read(names=names, started=[(ONE, 'flash')]),
+                        self.all_read(names=names, returned=[(ONE, 0), (TWO, 1)]),
+                        self.all_read(names=names, code=frozenset([(0x1000, 0x20), (0x1800, 4), (0x5000, 0x10)]))):
+            found = compare.answer(original, original, changed, self.WHERE)
+            text = found.reasons + found.places
+            self.assertIn('Verifier\\nnew.bin: SAME\\x1b[8m', ''.join(text))
+            self.assertTrue(all(line.isprintable() and len(line) < 1000 for line in text), text)
+
     def test_another_ending(self):
         fault = Ending('fault', 0, 0x1234, 'read from nothing')
         self.check(compare.DIFFERENT, 'ends in First with a fault', self.all_read(ending=fault, owner=ONE))

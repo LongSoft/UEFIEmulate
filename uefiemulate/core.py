@@ -10,6 +10,7 @@ import uuid
 import unicorn
 
 from uefiemulate import hardware, hobs, loader, phase, volumes
+from uefiemulate.guids import title
 from uefiemulate.machine import (FIRST_TRY, PAGE, WIDEST, AllOver, Arguments, BadPointer, Ending, NoMemory, is_all_over,
                                  with_patience)
 from uefiemulate.pei import INTERRUPTS, LAST, SIGNATURE, TABLE_HEADER
@@ -281,8 +282,8 @@ class Core(hardware.Hardware, phase.Phase):
             self._services = Arguments(self.machine)[1]
             self._inside.setdefault(self.machine.number(stack), []).append(found.guid)
             self.started.append((found.guid, where))
-            self.lines.append('%s %s starts in the %s, at %Xh' % (found.guid, self.names.get(found.guid, ''), where,
-                                                                  address))
+            self.lines.append('%s %s starts in the %s, at %Xh' % (
+                found.guid, title(self.names.get(found.guid, '')), where, address))
             if found.guid == self.setup.training:
                 self.machine.place = self._training
             elif found.guid in self.setup.left_out:
