@@ -2,7 +2,7 @@
 """What pei-core tells about the PEI core of an image, as text for people and as a stream in UTEF for programs"""
 import collections
 
-from uefiemulate import compare, core, guids, report, utef
+from uefiemulate import compare, core, guids, report
 from uefiemulate.core import IN_FLASH, IN_MEMORY
 from uefiemulate.machine import Ending
 from uefiemulate.report import MAIN
@@ -29,8 +29,7 @@ def as_stream(image, exit_code, ran, said=()):
         about = [report.message(code, text, **more) for code, text, guid in _changes(run, setup) for more in
                  [{'module': number} for number in numbers.get(guid, [])] or [{}]]
         lines = [*modules, *lines, *about, *rest]
-    end = {'kind': 'end', 'exit': report.WORDS[exit_code], 'exit_code': exit_code}
-    return utef.write(report.start_line(report.described(image)), lines, end)
+    return report.stream_of(image, lines, exit_code)
 
 
 def _changes(run, setup):

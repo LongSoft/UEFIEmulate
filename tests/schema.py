@@ -4,10 +4,23 @@ import json
 import os
 import re
 
-from uefiemulate import utef_fields
+from uefiemulate import utef, utef_fields
 
 with open(os.path.join(os.path.dirname(utef_fields.__file__), 'utef.schema.json'), 'rb') as f:
     SCHEMA = json.load(f)
+
+
+def streams(content):
+    """The lines of each stream, one behind another"""
+    found, lines = [], []
+    for line in content.splitlines(keepends=True):
+        lines.append(line)
+        if json.loads(line)['kind'] == 'end':
+            stream = utef.read(b''.join(lines))
+            found.append([stream.start, *stream.lines, stream.end])
+            lines.clear()
+    assert not lines, 'the last stream has no end'
+    return found
 
 
 def faults(content):

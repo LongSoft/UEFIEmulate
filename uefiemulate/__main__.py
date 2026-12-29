@@ -483,6 +483,12 @@ def compare_images(a):
         raise Unusable(error) from None
 
 
+def problems_of(found):
+    """What the user has to know of the image, besides what its tree says. Raises DamagedImage"""
+    wrong = volumes.with_wrong_sum(found.image)
+    return [text for text in (found.doubt, wrong and about_sums(wrong)) if text]
+
+
 def compare_runs(a, found, first, copies):
     """Runs the module with each changed image, and prints what is different. `first` is the result of the original"""
     def find(content):
@@ -498,10 +504,20 @@ def compare_runs(a, found, first, copies):
                 return runner.run(found.module), runner.flash
         finally:
             runner.close()
+
+    def stream(content, answer, ran, said):
+        code = code_of([answer.word])
+        if not ran:
+            return report.stream_of(content, said, code)
+        found, result, flash = ran
+        # The wrong checksums of the copy come from with_sums: those of the original are said about the original
+        problems = [*found.problems, *(text for text in (found.doubt, flash.problem) if text)]
+        # Only what is read of the changed bytes is known, and the messages say it
+        return report.as_stream(result._replace(reads=None), code, found.line, content, problems, said=said)
     runs = changed.ModuleRuns(found, first, find, run_with, a.until, limit_of(a))
     wrong = set(volumes.with_wrong_sum(found.image))
     return show_answers(a, ((name, content, with_sums(answer, wrong, content), ran)
-                            for name, content, answer, ran in changed.answers(runs, copies, a.control)))
+                            for name, content, answer, ran in changed.answers(runs, copies, a.control)), stream)
 
 
 def limit_of(a):
@@ -516,7 +532,7 @@ def code_of(words):
     return report.NO_ANSWER if compare.NO_ANSWER in words else report.RETURNED
 
 
-def show_answers(a, answers, stream=None):
+def show_answers(a, answers, stream):
     """Prints each answer as soon as it is there, as text or as the stream that `stream` makes. Returns the exit code
     for all of them, or None without any"""
     words = []
@@ -540,8 +556,8 @@ def run(arguments):
         return compare_images(a)
     a.until = a.content = None
     wanted = '--changed' if getattr(a, 'changed', []) else '--flip' if getattr(a, 'flip', []) else ''
-    if wanted and (a.utef or a.tree or not a.image):
-        raise Unusable('%s needs the original as --image, and does not go with --utef or --tree' % wanted)
+    if wanted and (a.tree or not a.image):
+        raise Unusable('%s needs the original as --image, and does not go with --tree' % wanted)
     if getattr(a, 'control', False) and not wanted:
         raise Unusable(NOTHING_CHANGED)
     smi, buffer_file, registers = getattr(a, 'smi', None), getattr(a, 'buffer', None), getattr(a, 'register', [])
@@ -558,15 +574,11 @@ def run(arguments):
         raise Unusable(error, report.WRONG_FILE) from None
     except volumes.DamagedImage as error:
         raise Unusable('%s: %s' % (a.image, error), report.WRONG_FILE) from None
-    if found.doubt:
-        found.problems.append(found.doubt)
-        show([found.doubt], a.log)
     copies = copies_of(a, found.image, a.image) if wanted else []
     try:
-        wrong = volumes.with_wrong_sum(found.image)
-        if wrong:
-            found.problems.append(about_sums(wrong))
-            show(found.problems[-1:], a.log)
+        problems = problems_of(found)
+        show(problems, a.log)
+        found.problems.extend(problems)
         runner = runner_of(a, found, lambda line: print(line, file=sys.stderr) if a.log else None)
     except volumes.DamagedImage as error:
         raise Unusable('%s: %s' % (a.image or a.tree, error), report.WRONG_FILE) from None
@@ -592,10 +604,8 @@ def run(arguments):
     if called is not None and report.smi_code(called, result.bits) != report.RETURNED:
         code = report.ENDED_OTHERWISE
     if a.utef:
-        described = report.described(found.image) if found.image else None
         call = (called, smi, bool(buffer)) if called is not None else None
-        sys.stdout.buffer.write(report.as_stream(result, code, found.line, described, found.problems, call,
-                                                 str(not_called or '')))
+        put(report.as_stream(result, code, found.line, found.image, found.problems, call, str(not_called or '')))
     else:
         print(report.as_text(result))
         if called is not None:

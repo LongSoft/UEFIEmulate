@@ -81,6 +81,15 @@ class Command(unittest.TestCase):
         self.assertEqual(stream.end['exit_code'], code)
         return code, [stream.start, *stream.lines, stream.end]
 
+    def streams(self, *arguments, kind='pei'):
+        """The same for a run with changed images, with the lines of each stream"""
+        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = command.main([kind, *arguments, '--utef'])
+            out.flush()
+        self.assertEqual(schema.faults(out.buffer.getvalue()), [])
+        return code, schema.streams(out.buffer.getvalue())
+
     def messages(self, lines):
         """The messages of a run, without the one that every run without a tree has"""
         return [line for line in lines if line['kind'] == 'message' and line['code'] != 'dependencies-unknown']
@@ -332,6 +341,18 @@ class Command(unittest.TestCase):
                 found = self.messages(self.stream(module, '--image', path)[1])
             self.assertEqual([line['text'] for line in found if 'checksum' in line['text']],
                              [errors[len('uefiemulate: in the image: '):-1]])
+
+    def test_a_copy_that_adds_a_wrong_sum_says_it_once(self):
+        """The original has its checksums right, and the changed copy has one wrong: its stream says so once"""
+        body = 'u32 sum = 0; for (int i = 0; i < 16; i++) sum += ((const volatile u8*)(size)%#x)[i];' \
+               'return sum;'
+        image = images.volume([images.file(TWO, images.RAW, b'1' * 0x20, has_sum=True)], 0x1000)
+        module = self.file('module.efi', self.module(body % (0x100000000 - 0x1000 + 0x48 + 24)))
+        code, streams = self.streams(module, '--image', self.file('image.bin', image), '--flip', '%X' % (0x48 + 24))
+        self.assertEqual(len(streams), 2)  # The original, and the changed copy
+        self.assertEqual([line for line in streams[0] if 'checksum' in line.get('text', '')], [])
+        said = [line['text'] for line in streams[1] if 'checksum' in line.get('text', '')]
+        self.assertEqual(len(said), 1, said)
 
     def test_image_with_many_damaged_volumes(self):
         """The user learns why it isn't used, whoever looks at it first"""
@@ -801,6 +822,88 @@ class Command(unittest.TestCase):
             self.assertEqual(code, 3, out)
             self.assertIn('%s: NO ANSWER\n  %s' % (changed, reason), out)
 
+    def answer_in(self, lines):
+        """(the lines about the answer that a stream begins with, all others but for the exit code)"""
+        count = next(i for i, line in enumerate(lines[1:]) if line.get('code') not in (
+            'same', 'different', 'no-answer', 'reason', 'changed-bytes'))
+        return [(line['code'], line['text']) for line in lines[1:count + 1]], [lines[0], *lines[count + 1:-1]]
+
+    def test_changed_images_with_utef(self):
+        """The first stream is that of the original, and each other one is what its image alone gives, with the answer
+        in front"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other', has_sum=True)], 0x20000)
+        path, same = self.file('image.bin', image), self.file('same.bin', image)
+        other, unread = self.changed(image, 0x18003), self.changed(image, 0x19003)
+        module = self.file('module.efi', self.module(self.SUMS + 'post(sum); return sum != 0x40 * 0xFF;'))
+        check = 'return sum == 0x40 * 0xFF ? 0 : (size)1 << 63 | 1;'
+        driver = self.file('driver.efi', drivers.build(self.SUMS + check))
+        sum_at = 0x48 + 17
+        broken = self.changed(image, sum_at)
+        for kind, name, more in (('pei', module, []), ('dxe', driver, ['--alone'])):
+            arguments = [name, '--image', path, *more]
+            text = self.run_it(*arguments, '--changed', other, kind=kind)[1]
+            paths = [x for one in (other, unread, same, broken) for x in ('--changed', one)]
+            code, found = self.streams(*arguments, '--reads', *paths, '--flip', '18003', kind=kind)
+            with self.subTest(kind=kind):
+                self.assertEqual((code, len(found)), (2, 6))
+                self.assertEqual(found[0], self.streams(*arguments, '--reads', kind=kind)[1][0])
+                self.assertEqual([lines[-1]['exit_code'] for lines in found], [0, 2, 3, 0, 3, 2])
+                answers = [self.answer_in(lines) for lines in found[1:3]]
+                self.assertEqual(answers[0][0][0], ('different', other + ': DIFFERENT'))
+                self.assertIn('no longer: Ended: returned 0h', answers[0][0][1][1])
+                self.assertTrue(text.endswith('\n  '.join(line for _, line in answers[0][0]) + '\n'), text)
+                self.assertEqual([code for code, _ in answers[0][0]].count('changed-bytes'), 1)
+                self.assertEqual(answers[1][0][0], ('no-answer', unread + ': NO ANSWER'))
+                for one, (_, rest) in zip((other, unread), answers):
+                    alone = self.streams(name, '--image', one, *more, kind=kind)[1][0]
+                    self.assertEqual(rest, alone[:-1])
+                self.assertEqual([line['code'] for line in found[3][1:-1]], ['same', 'reason'])
+                sums = [[(line['code'], line['text']) for line in lines if 'checksum' in line.get('text', '')]
+                        for lines in found]
+                self.assertEqual([len(one) for one in sums], [0, 0, 0, 0, 1, 0], sums)
+                self.assertEqual([line['text'] for line in found[5][1:2]], ['Byte 18003h flipped: DIFFERENT'])
+
+    def test_control_with_utef(self):
+        """Its runs have no streams, and only their answers are there"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        hob = 'u32* hob; (*pei)->create_hob(pei, 4, 12, (void**)&hob); hob[2] = '
+        body = self.SUMS + hob + '*(volatile u8*)(size)0xFFFF8003u == 0xFF || sum == 0x40 * 0xFF - 0x10;'
+        module = self.file('module.efi', self.module(body + 'return 0;'))
+        code, found = self.streams(module, '--image', self.file('image.bin', image), '--changed',
+                                   self.changed(image, 0x18003), '--control')
+        self.assertEqual((code, len(found)), (0, 2))
+        self.assertEqual([line['bytes'] for lines in found for line in lines if line['kind'] == 'hob'],
+                         ['0100000000000000'] * 2)
+        (word, *_, last), _ = self.answer_in(found[1])
+        self.assertEqual((word[0], last[0]), ('same', 'changed-bytes'))
+        self.assertIn('a damaged byte at 18003h is noticed', last[1])
+
+    def test_unusable_images_with_utef(self):
+        """The stream about one in which the module isn't has the reason. If nothing runs, there is only one stream"""
+        code = images.section(images.TE, modules.terse(self.module('return 0;')))
+        image = images.volume([images.file(ONE, images.PEIM, code)], 0x20000)
+        path, other = self.file('image.bin', image), self.changed(image, 0x48)
+        code, found = self.streams(ONE, '--image', path, '--changed', other)
+        self.assertEqual((code, len(found)), (3, 2))
+        changed = image[:0x48] + bytes([image[0x48] ^ 0x10]) + image[0x49:]
+        self.assertEqual(found[1][0]['image'], trees.described(changed))
+        self.assertEqual([line['code'] for line in found[1][1:-1]], ['no-answer', 'reason'])
+        for more, word in ((['--changed', self.file('short.bin', image[:-1])], 'wrong-file'),
+                           (['--flip', '20000'], 'wrong-arguments'),
+                           (['--flip', '0', '--tree', path], 'wrong-arguments')):
+            code, ((_, problem, end),) = self.streams(ONE, '--image', path, *more)
+            self.assertEqual((code, problem['kind'], end['exit']), (1, 'problem', word))
+
+    def test_long_streams_of_changed_images(self):
+        """The answer is in front of what the module left, which can be more than a stream holds"""
+        image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
+        body = self.SUMS + 'void* hob; for (int i = 0; i < 100; i++) (*pei)->create_hob(pei, 4, 0x1000, &hob);'
+        module = self.file('module.efi', self.module(body + 'return sum != 0x40 * 0xFF;'))
+        with unittest.mock.patch.object(utef_lines, 'MOST_STREAM_BYTES', 0x10000):
+            _, found = self.streams(module, '--image', self.file('image.bin', image), '--flip', '18003')
+        self.assertEqual([lines[-2]['code'] for lines in found], ['items-left-out'] * 2)
+        self.assertEqual([line['code'] for line in found[1][1:4]], ['different', 'reason', 'reason'])
+
     def test_unusable_copy_and_the_original(self):
         """Nothing runs before it is known that all copies can be used"""
         image = images.volume([images.file(FOUR, images.FREEFORM, b'other')], 0x20000)
@@ -897,7 +1000,7 @@ class Command(unittest.TestCase):
         module, path = self.file('module.efi', self.module('return 0;')), self.file('image.bin', image)
         short = self.file('short.bin', image[:-0x1000])
         for arguments, text in ((['--changed', path], '--image'),
-                                (['--image', path, '--changed', path, '--tree', path], 'not go with --utef or --tree'),
+                                (['--image', path, '--changed', path, '--tree', path], 'not go with --tree'),
                                 (['--image', path, '--changed', short], 'another size'),
                                 (['--flip', '0'], '--flip needs the original as --image'),
                                 (['--image', path, '--control'], '--control needs'),
@@ -907,8 +1010,6 @@ class Command(unittest.TestCase):
             code, _, errors = self.run_it(module, *arguments)
             self.assertEqual(code, 1)
             self.assertIn(text, errors)
-        code, lines = self.stream(module, '--image', path, '--changed', path)
-        self.assertEqual((code, lines[1]['kind'], '--utef' in lines[1]['text']), (1, 'problem', True))
         for option, value in (('--changed', path), ('--flip', '0')):
             self.assertEqual(self.run_it(module, option, value, kind='smm')[0], 1)
 

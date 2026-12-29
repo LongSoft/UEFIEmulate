@@ -398,10 +398,10 @@ def _smi_lines(called, which, given, result):
     return lines + [{**line, 'x-handler': True} for line in more]
 
 
-def as_stream(result, exit_code, module, image, problems, call=None, not_called=''):
-    """`module` is what its line says next to its number, `image` is described(), or None without one. `call` is None or
-    (an Smi, the GUID or the number that it was for, whether there was a buffer), and `not_called` says why not"""
-    start = start_line(image)
+def as_stream(result, exit_code, module, image, problems, call=None, not_called='', said=()):
+    """`module` is what its line says next to its number, `image` is the content of one, or empty. `call` is None or
+    (an Smi, the GUID or the number that it was for, whether there was a buffer), and `not_called` says why not. `said`
+    has the messages about the whole image. They come first, as the end of a stream that is too long is cut off"""
     is_pei, numbers = isinstance(result, pei.Result), _numbers(result)
     lines = (_pei_lines if is_pei else _dxe_lines)(result, {'kind': 'module', 'id': MAIN, 'role': 'main', **module})
     lines += _interfaces('missing', result.missing, module=MAIN) + _interfaces('stand-in', result.stand_ins)
@@ -424,7 +424,12 @@ def as_stream(result, exit_code, module, image, problems, call=None, not_called=
                **({} if result.reads is None else {'x-read': [
                    {'at': at, 'size': size, **({'guid': who} if who else {})} for at, size, who in result.reads]})}]
     lines += [message('image-problem', text, 'warning') for text in problems]
-    return utef.write(start, lines, {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})
+    return stream_of(image, [*said, *lines], exit_code)
+
+
+def stream_of(image, lines, exit_code):
+    return utef.write(start_line(described(image) if image else None), lines,
+                      {'kind': 'end', 'exit': WORDS[exit_code], 'exit_code': exit_code})
 
 
 def problem_stream(text, word):

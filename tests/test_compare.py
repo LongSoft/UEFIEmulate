@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 import contextlib
 import io
-import json
 import os
 import tempfile
 import unittest
@@ -12,7 +11,7 @@ import firmware
 import modules
 import schema
 from uefiemulate import __main__ as command
-from uefiemulate import compare, core, report, utef, utef_lines
+from uefiemulate import compare, core, report, utef_lines
 from uefiemulate.compare import Place
 from uefiemulate.machine import AllOver, Ending
 
@@ -439,16 +438,8 @@ class Command(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
             code = command.main(['pei-core', *arguments, '--utef'])
             out.flush()
-        found, lines = [], []
         self.assertEqual(schema.faults(out.buffer.getvalue()), [])
-        for line in out.buffer.getvalue().splitlines(keepends=True):
-            lines.append(line)
-            if json.loads(line)['kind'] == 'end':
-                stream = utef.read(b''.join(lines))
-                found.append([stream.start, *stream.lines, stream.end])
-                lines.clear()
-        self.assertEqual(lines, [])
-        return code, found
+        return code, schema.streams(out.buffer.getvalue())
 
     def texts(self, lines, code):
         return [line['text'] for line in lines if line['kind'] == 'message' and line['code'] == code]
