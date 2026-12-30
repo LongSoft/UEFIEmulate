@@ -39,8 +39,9 @@ PCI_ADDRESS, PCI_DATA, PCI_ENABLED = 0xCF8, range(0xCFC, 0xD00), 1 << 31
 # all of them begin at a multiple of 256 MB in the upper half
 STARTED = {0xF9D8: 1}
 FIRST_BUS, BUSES = 1 << 20, 1 << 28
-# The first processor of the board with its interrupt controller, and which MTRRs there are: 10 for any range
-RESET_MSRS = {0x1B: 0xFEE00900, 0xFE: 0x50A}
+# The first processor of the board with its interrupt controller, which MTRRs there are: 10 for any range, and how many
+# banks with registers for errors of the hardware
+RESET_MSRS = {0x1B: 0xFEE00900, 0xFE: 0x50A, 0x179: 10}
 RANGES, IN_USE, KEEPS_WRITES = range(0x200, 0x220), 1 << 11, 6  # MTRRs, in pairs of a base with a type and a mask
 SWITCH, LOW_IN_USE = 0x2FF, 1 << 10  # The MTRR that switches all others on by IN_USE, and has a bit for LOW_RANGES
 MOST_CACHE = 0x1000000  # A larger range is for the memory that comes later

@@ -143,6 +143,12 @@ class Registers(BoardTest):
         self.assertGives(0x12, 'wrmsr(0x2E0, 0x1200000034); return rdmsr(0x2E0) >> 32;')
         self.assertEqual(list(self.board.made_up), [])
 
+    def test_a_number_that_is_never_0(self):
+        """Code clears the registers of so many banks for errors, and counts down to 0 from there"""
+        self.assertGives(40, '''u32 n = 0, i = rdmsr(0x179) & 0xFF;
+    do { for (u32 j = 0; j < 4; j++, n++) wrmsr(0x400 + n, 0); } while (--i); return n;''')
+        self.assertEqual(list(self.board.made_up), ['MSR 179h'])
+
     def test_values_of_the_user_stay(self):
         def prepare(board):
             board.memory[0xE0000010], board.msrs[0x17], board.pci[0x01E9F0] = 1, 2, 4
