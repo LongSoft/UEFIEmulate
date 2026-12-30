@@ -918,6 +918,12 @@ class Machine:
     def _go_on(self):
         """Runs from the place on until something ends the call"""
         self._end = min(time.monotonic() + self.seconds, self.until)
+        try:
+            return self._run_on()
+        except _TimeOver:  # In the work before new code
+            return self._ending or self._too_late()
+
+    def _run_on(self):
         while True:
             is_over = self._run(self._end - time.monotonic())
             if self._ending:

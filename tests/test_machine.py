@@ -790,6 +790,14 @@ class Newcomers(MachineTest):
             self.assertEqual(ending[:2], ('returned', 707), ending.reason)
         self.assertEqual(told, [32, 32, 64, 64])
 
+    def test_the_time_is_over_during_that_work(self):
+        def work(machine, is_it):
+            if is_it:
+                machine._end = 0
+                machine.check_time()
+        for ending in self.calls(work):
+            self.assertEqual(ending.kind, 'limit', ending.reason)
+
     def test_a_call_that_is_left_out(self):
         def work(machine, is_it, known=set()):
             if is_it and machine not in known:
