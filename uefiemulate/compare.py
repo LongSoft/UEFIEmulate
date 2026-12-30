@@ -23,6 +23,7 @@ Place = collections.namedtuple('Place', 'start end changed')
 # What modules that ran alone read of the changed places, in the form of a core.Run
 Readers = collections.namedtuple('Readers', 'reads core names')
 Read = collections.namedtuple('Read', 'done copied by is_visible')
+SEC_CODE = 'the SEC code'  # Its name, and what stands in the place of a GUID for it
 MODULE = 'module'  # In the place of the GUID of a core, as there is none
 ONLY_NOW = 'only now: '  # Before a line that only the result for the changed image has
 # How the lines of a result begin that say which way a module took. The others can only come from other data
@@ -67,6 +68,11 @@ def answer(original, again, changed, where):
         reason = 'its volumes with modules are not those of the original, and nobody knows what the core would be told'
         return Answer(NO_ANSWER, [reason], about)
     ways = _ways(original, changed)
+    given_up = next((run for run in (original, changed) if run.ending.kind == GIVEN_UP), None)
+    if ways and given_up and _is_beginning(original, changed):
+        who = 'the original' if given_up is original else 'it'
+        return Answer(NO_ANSWER, ['%s was given up: %s' % (who, given_up.ending.reason),
+                                  'up to there both went the same way'], about)
     if ways:
         return Answer(DIFFERENT, ways, about, True)
     traces = _traces(original, changed)
@@ -100,24 +106,25 @@ def answer_of_module(original, again, changed, flash, where):
     return Answer(SAME, [], about, False)
 
 
-def answer_of_sec(original, again, changed, flash, where):
-    """The same for three runs of SEC code. Only code that hands over to the PEI core has come to a good end"""
+def answer_of_sec(original, again, changed, flash, where, goes_on=False):
+    """The same for three runs of SEC code. Only code that hands over to the PEI core has come to a good end. If the
+    core `goes_on` with what they left, its run shows what a difference there means"""
     about, all_read = _about_places(Readers([_read_of(place, changed.reads, flash) for place in where], MODULE,
-                                            {'': 'the SEC code'}), where)
+                                            {'': SEC_CODE}), where)
     late = next((run for run in (original, again, changed) if run.ending.kind == 'limit'), None)
     if late:
         reason = 'the time of a run was over, and --seconds gives it more: ' + late.ending.reason
         return Answer(NO_ANSWER, [reason], about)
     if not original.core:
         return Answer(NO_ANSWER, ['the SEC code of the original ' + no_hand_over(original)], about)
-    if _sec_ways(original, again) or _sec_traces(original, again):
+    if _sec_ways(original, again) or _sec_traces(original, again, goes_on):
         return Answer(NO_ANSWER, ['the runs of the original are not the same twice'], about)
     if changed.ending.kind == GIVEN_UP and not _goes_another_way(original, changed):
         return Answer(NO_ANSWER, ['it ' + no_hand_over(changed), 'up to there it went the way of the original'], about)
-    ways, traces = _sec_ways(original, changed), _sec_traces(original, changed)
+    ways, traces = _sec_ways(original, changed), _sec_traces(original, changed, goes_on)
     if ways:
         return Answer(DIFFERENT, ways, about, True)
-    stack, others = _other_memory(original, again, changed)
+    stack, others = ([], []) if goes_on else _other_memory(original, again, changed)
     if others:
         traces.append('something else is in memory for the PEI core, at ' + _span(stack + others))
     if traces:
@@ -127,6 +134,31 @@ def answer_of_sec(original, again, changed, flash, where):
     reasons = ['only below the stack something else is in memory, at %s, which is mostly what calls left there' %
                _span(stack)] if stack else []
     return Answer(SAME, reasons, about, False)
+
+
+def with_reads_of_sec(run, sec_run, flash, where):
+    """The core.Run of a changed image, with what its SEC code read of the changed places before"""
+    found = []
+    for place, read in zip(where, run.reads):
+        before = _read_of(place, sec_run.reads, flash)
+        done = bytes(a | b for a, b in zip(before.done, read.done))
+        found.append(read._replace(done=done, by=(*([SEC_CODE] if before.by else []), *read.by)))
+    return run._replace(reads=found, names={**run.names, SEC_CODE: SEC_CODE})
+
+
+def with_sec(answer, before):
+    """The Answer for a changed image whose core ran with what its SEC code left, after the one for that code. Only a
+    difference on the way counts there"""
+    reasons = ['in the SEC code: ' + reason for reason in before.reasons]
+    if before.word == DIFFERENT:
+        return answer._replace(word=DIFFERENT, differs=True,
+                               reasons=reasons + (answer.reasons if answer.word == DIFFERENT else []))
+    if answer.word == DIFFERENT or before.differs is False:
+        return answer
+    if answer.word == NO_ANSWER and answer.differs is None:  # The run of the core has no result to look at
+        return answer._replace(reasons=reasons + answer.reasons)
+    return answer._replace(word=NO_ANSWER, differs=before.differs or answer.differs,
+                           reasons=reasons + (answer.reasons if answer.differs else []))
 
 
 def with_control(answer, original, content, where, ask):
@@ -254,6 +286,12 @@ def ending_text(run):
     return '%s in %s, %s' % (run.ending.kind, where, run.ending.reason or 'with %Xh' % run.ending.value)
 
 
+def _is_beginning(original, changed):
+    """Whether the longer one of two runs begins as the shorter one, as far as that came"""
+    return all(a == b for name in ('started', 'returned', 'codes')
+               for a, b in zip(getattr(original, name), getattr(changed, name)))
+
+
 def _ways(original, changed):
     """The sentences that say how the two runs went different ways"""
     found = []
@@ -311,15 +349,15 @@ def _goes_another_way(original, changed):
     return end > len(original.way) or end > 0 and changed.way[end - 1] != original.way[end - 1]
 
 
-def _sec_traces(original, changed):
-    """What SEC code did besides, and what the PEI core finds in the processor"""
+def _sec_traces(original, changed, goes_on):
+    """What SEC code did besides, and what the PEI core finds in the processor, if nobody sees what it does with that"""
     found = []
     for run, other, text in ((changed, original, 'code runs that did not run before'),
                              (original, changed, 'code does not run any more')):
         places = list(_only_in(run.code, other.code))
         if places:
             found.append('%s, first at %Xh' % (text, min(places)))
-    before, now = ({'ESP': run.stack, **run.registers} for run in (original, changed))
+    before, now = ({} if goes_on else {'ESP': run.stack, **run.registers} for run in (original, changed))
     names = [name for name in before if before[name] != now[name]]
     if names:
         found.append('the PEI core finds something else in register ' + _listed(names))

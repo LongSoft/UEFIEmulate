@@ -16,7 +16,7 @@ def as_text(run, missing=None):
         lines = ['Original: ' + compare.no_hand_over(run)]
         if run.last:
             lines.append('Last writes: ' + compare.writes_text(run.last))
-    lines += [text for _, text in _about_guess(missing)]
+    lines += [text for _, text in about_guess(missing)]
     if run.codes:
         codes = ' '.join('%X' % value for _, value in run.codes[-MOST_CODES:])
         left = len(run.codes[:-MOST_CODES])
@@ -39,7 +39,7 @@ def as_stream(image, exit_code, ran, missing=None, said=()):
             place = flash.reference(run.file)
             name = run.names.get(place['guid'])
             module.update({'item': place, **({'text': name[:guids.MOST_LETTERS]} if name else {})})
-        lines = [module, *lines, *(report.message(code, text, 'warning') for code, text in _about_guess(missing))]
+        lines = [module, *lines, *(report.message(code, text, 'warning') for code, text in about_guess(missing))]
         if run.core:
             text = _hand_over(run)
             lines.append(report.message('hands-over', text[0].upper() + text[1:], module=MAIN, **{
@@ -60,7 +60,7 @@ def _hand_over(run):
                                          run.ending.address)
 
 
-def _about_guess(missing):
+def about_guess(missing):
     """The (code, sentence) of what a search for missing values had"""
     if missing and missing.values:
         yield 'guess', 'Guess: %s, found in %d run%s' % (' '.join(map(option_of, missing.values)), missing.tries,

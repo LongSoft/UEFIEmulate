@@ -105,6 +105,16 @@ class Starts(Core):
             self.assertEqual(run.started, [(ONE, 'flash'), (TWO, 'flash'), (THREE, 'memory'), *[(ONE, 'flash')] * 3])
             self.assertEqual([guid for guid, _ in run.returned], [ONE, TWO, ONE, ONE, ONE, THREE])
 
+    def test_a_module_that_writes_to_very_many_registers(self):
+        """Only so many get a name of their own, as each of them takes memory of the computer"""
+        writes = 'for (u32 i = 0; i < 40; i++) *(volatile u32*)(size)(0xE0000000 + 4 * i) = i * i + %d; return 0;'
+        with mock.patch.object(phase, 'MOST_NAMES', 10):
+            one, two = [[run.written for _, run in self.runs([self.module(ONE, 'Writes', writes % n)])]
+                        for n in (1, 2)]
+        for first, second in zip(one, two):
+            self.assertLess(len(first), 14)
+            self.assertNotEqual(first[phase.OTHERS], second[phase.OTHERS])
+
     def test_an_entry_near_the_end_of_the_code(self):
         """What fills the rest of the file up to the next section belongs to neither of them"""
         parts = [self.module(ONE, 'Short', 'return number - 5;', 'static volatile size number = 5;'),

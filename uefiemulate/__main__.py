@@ -49,9 +49,10 @@ EPILOG = '''All numbers but the seconds are hexadecimal: 1A0, 0x1A0 and 1A0h are
 describes is 0 or missing for the module, and the output says so.'''
 
 
-CORE_DESCRIPTION = '''Runs the PEI core of an image, which starts the modules of the image by itself. Modules that wait
-for hardware are left out, and a stand-in takes the place of the one that makes the memory work. Changed images run in
-the same way as the original, and the answer for each is one of these: same, different, or no answer.
+CORE_DESCRIPTION = '''Runs the SEC code of an image, and then its PEI core, which starts the modules of the image by
+itself. Modules that wait for hardware are left out, and a stand-in takes the place of the one that makes the memory
+work. Changed images run in the same way as the original, and the answer for each is one of these: same, different, or
+no answer.
 Exit code: 2 if an image is different, 3 if none is and one has no answer, 0 if all are the same, and 1 for wrong
 arguments and files that can't be used. Without a changed image, 0 if the core got its memory, and 3 if not.'''
 
@@ -218,9 +219,7 @@ The handlers that it registers are listed. None of them is called unless --smi a
 def add_sec_options(one):
     add_images(one)
     add_registers(one)
-    one.add_argument('--pci', type=pci_setting, action='append', default=[],
-                     metavar='BUS:DEVICE.FUNCTION:REGISTER=VALUE',
-                     help='the value of a PCI register behind the ports CF8h and CFCh')
+    add_pci(one)
     one.add_argument('--seconds', type=seconds, default=60, help='for each run, 60 if not given')
     add_total(one, 'all runs together')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
@@ -240,6 +239,7 @@ def add_core_options(one):
     one.add_argument('--memory-at', type=guid, metavar='GUID',
                      help='the module whose place the stand-in for the memory training takes')
     add_registers(one)
+    add_pci(one)
     one.add_argument('--seconds', type=seconds, default=CORE_SECONDS, help='for each run, %d if not given'
                      % CORE_SECONDS)
     add_total(one, 'all runs together')
@@ -278,6 +278,12 @@ def add_registers(one):
                          help='the value of ' + what)
     one.add_argument('--cpuid', type=processor_setting, action='append', default=[], metavar='N=EAX,EBX,ECX,EDX',
                      help='what this function of CPUID gives; the last registers can be left out')
+
+
+def add_pci(one):
+    one.add_argument('--pci', type=pci_setting, action='append', default=[],
+                     metavar='BUS:DEVICE.FUNCTION:REGISTER=VALUE',
+                     help='the value of a PCI register behind the ports CF8h and CFCh, for the SEC code and behind it')
 
 
 def add_call_options(one):
@@ -541,18 +547,18 @@ def compare_images(a):
     """Runs the PEI core of the original and of each changed image, and prints what is different"""
     if a.memory_at in a.leave_out:
         raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
-    original, copies, runs = images_of(a, phase.Options, changed.CoreRuns)
+    original, copies, runs = images_of(a, sec.Options, changed.CoreRuns, pci=dict(a.pci))
 
     def stream(content, answer, ran, said):
-        return core_report.as_stream(content, code_of([answer.word]), ran and (*ran, runs.setup), said)
+        return core_report.as_stream(content, code_of([answer.word]), ran and (*ran, runs.setup), runs.missing, said)
     try:
         with ended_by_interrupt():
             first, flash = runs.start(a.leave_out, a.memory_at)
             code = report.RETURNED if first.has_memory else report.NO_ANSWER
             if a.utef:
-                put(core_report.as_stream(original, code, (first, flash, runs.setup)))
+                put(core_report.as_stream(original, code, (first, flash, runs.setup), runs.missing))
             else:
-                print(core_report.as_text(first, runs.setup), flush=True)
+                print(core_report.as_text(first, runs.setup, runs.missing), flush=True)
             found = show_answers(a, changed.answers(runs, copies, a.control), stream)
             return code if found is None else found
     except AllOver:

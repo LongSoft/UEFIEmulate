@@ -53,14 +53,38 @@ class ImageRuns:
 
 
 class CoreRuns(ImageRuns):
-    """Those of an image's own PEI core. What one of them teaches about the image is known to the next"""
+    """Those of an image's own PEI core, which starts with what the SEC code of the same image left, if that comes so
+    far. What one of them teaches about the image is known to the next. The options are those of sec"""
     setup = None
+
+    def __init__(self, original, options, log, limit=None):
+        super().__init__(original, options, log, limit)
+        self._sec, self._handoff = SecRuns(original, options, log, limit, goes_on=True), None
+
+    @property
+    def missing(self):
+        """The Missing of the SEC code, if the core starts with what that left"""
+        return self._sec.missing if self.setup and self.setup.form == core.LEFT else None
+
+    def begin(self):
+        super().begin()
+        self._sec.begin()
 
     def start(self, left_out, memory_at):
         """The (Run, Flash) of the original. Raises AllOver, and ValueError if it can't run or a GUID is unknown"""
-        known = core.Core(self.original, self._options, self._log).modules()
-        self.setup = core.find_setup(self.original, self._options, self._log, left_out, memory_at)
-        ran = self._run(self.original)
+        try:
+            run, _ = self._sec.start()
+            self._handoff = run.handoff
+            why = 'the SEC code ' + ('has its stack in no memory' if run.core else compare.no_hand_over(run))
+            if self._handoff:
+                core.Core(self.original, self._options, self._log, handoff=self._handoff)
+        except (sec.NoSec, core.NoCore) as error:
+            self._handoff, why = None, str(error)
+        known = core.Core(self.original, self._options, self._log, handoff=self._handoff).modules()
+        self.setup = core.find_setup(self.original, self._options, self._log, left_out, memory_at, self._handoff)
+        if not self._handoff:
+            self.setup = self.setup._replace(why=why)
+        ran = self._run(self.original, handoff=self._handoff)
         self._first = ran[0]
         known |= {guid for guid, _ in self._first.started}  # Also those in packed volumes
         for guid in (*left_out, *([memory_at] if memory_at else [])):
@@ -70,18 +94,34 @@ class CoreRuns(ImageRuns):
 
     def ask(self, content, where):
         """The Answer about an image that differs from the original at these places, and its (Run, Flash) or None"""
+        before, sec_run = None, None
+        if self.setup.form == core.LEFT:
+            before, ran = self._sec.ask(content, where)
+            if not ran or not ran[0].handoff:
+                return before, None
+            sec_run = ran[0]
         try:
-            self._again = self._again or self._run(self.original)[0]
-            ran = self._run(content, where)
+            self._again = self._again or self._run(self.original, handoff=self._handoff)[0]
+            run, flash = self._run(content, where, sec_run and sec_run.handoff)
         except (core.NoCore, volumes.DamagedImage) as error:
-            return compare.Answer(compare.NO_ANSWER, [str(error)], []), None
+            return self._without_core(compare.Answer(compare.NO_ANSWER, [str(error)], []), before), None
         except AllOver:
-            return TOO_LATE, None
-        self.setup = core.learned(self.setup, ran[0])._replace(seconds=self.setup.seconds)
-        return compare.answer(self._first, self._again, ran[0], where), ran
+            return self._without_core(TOO_LATE, before), None
+        self.setup = core.learned(self.setup, run)._replace(seconds=self.setup.seconds)
+        if sec_run:
+            run = compare.with_reads_of_sec(run, sec_run, flash, where)
+        answer = compare.answer(self._first, self._again, run, where)
+        return compare.with_sec(answer, before) if before else answer, (run, flash)
 
-    def _run(self, content, places=()):
-        runner = core.Core(content, self._options, self._log, self.setup, places)
+    @staticmethod
+    def _without_core(answer, before):
+        """The Answer for a changed image whose core didn't run, where the SEC code can say enough by itself"""
+        return compare.with_sec(answer._replace(places=before.places), before) if before else answer
+
+    def _run(self, content, places=(), handoff=None):
+        """With another setup than one for what the SEC code left, the handoff makes no difference"""
+        handoff = handoff if self.setup.form == core.LEFT else None
+        runner = core.Core(content, self._options, self._log, self.setup, places, handoff)
         try:
             return runner.run(), runner.flash
         finally:
@@ -92,6 +132,11 @@ class SecRuns(ImageRuns):
     """Those of an image's SEC code"""
     _setup = None  # The sec.Setup of the original, which the first run finds
     missing = None  # A Missing if the original doesn't hand over by itself. All runs have its values then
+
+    def __init__(self, original, options, log, limit=None, goes_on=False):
+        """`goes_on` says that the PEI core runs with what the SEC code left, so nobody has to look at that here"""
+        super().__init__(original, options, log, limit)
+        self._goes_on = goes_on
 
     def start(self):
         """The (Run, Flash) of the original. Raises AllOver, and NoSec if it can't run"""
@@ -123,7 +168,7 @@ class SecRuns(ImageRuns):
             return compare.Answer(compare.NO_ANSWER, [str(error)], []), None
         except AllOver:
             return TOO_LATE, None
-        return compare.answer_of_sec(self._first, self._again, *ran, where), ran
+        return compare.answer_of_sec(self._first, self._again, *ran, where, self._goes_on), ran
 
     def _run(self, content, **more):
         runner = sec.Sec(content, dataclasses.replace(self._options, **more), self._log, self._setup)

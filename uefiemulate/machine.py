@@ -27,7 +27,9 @@ MOST_KINDS = 255
 WIDEST = 64  # Bytes that one instruction reads at most
 LARGEST = HEAP_SIZE  # Nobody can ask for more bytes at once
 DEVICE_PIECE = 256  # Bytes of registers between two looks at the clock
-END, CONTINUE = FUNCTIONS, FUNCTIONS + FUNCTION_SIZE  # Where a call returns to, and one that a service made
+# Where a machine has the functions of the emulator, the stack of its calls, and the memory that it gives away
+Layout = collections.namedtuple('Layout', 'functions stack heap heap_size',
+                                defaults=(FUNCTIONS, STACK, HEAP, HEAP_SIZE))
 RETURN = b'\xc3'
 # The instructions whose value changes by itself: RDTSC and RDTSCP, or RDRAND and RDSEED. The engine gives the values of
 # the second two
@@ -44,7 +46,7 @@ MEGAHERTZ, CLOCK_STEP = 3400, 286
 # {function of CPUID: values} that say so: by a crystal of 24 MHz with a divisor and a factor, and by the number itself
 CLOCKS = {0x15: (3, MEGAHERTZ // 8, 24000000, 0), 0x16: (MEGAHERTZ, MEGAHERTZ, 100, 0)}
 # 32-bit code finds segments over all of the memory, one for its data and one for itself
-SEGMENTS, SEGMENT = FUNCTIONS + FUNCTIONS_SIZE, struct.Struct('<2H4B')
+SEGMENT = struct.Struct('<2H4B')
 DATA, CODE, DATA_KIND, CODE_KIND = 0x08, 0x10, 0x93, 0x9B
 MOST_NAMES = 300  # Of made up places. The others are counted together
 OTHERS = 'other places'
@@ -310,6 +312,7 @@ def _cpuid_of_engine(function):
 
 
 class Machine:
+    layout = Layout()
 
     def __init__(self, bits, log):
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
@@ -331,10 +334,12 @@ class Machine:
         self.newcomers = lambda _address, _size: None
         self.on_set = lambda _name, _value: None  # Told of what the module writes to a port, an MSR or a register
         self.chance = None  # A random.Random for random numbers that are the same in each run, or else the engine's
-        self.stack_top = STACK_TOP  # Where the stack of a call starts
+        self.stack_top = self.layout.stack + STACK_SIZE - PAGE  # Where the stack of a call starts
         self.ignored_writes = 0  # Those to flash
         self.refused = 0  # Stands for what these writes were
-        self.end = END  # The address where a call is over
+        self.end = self.layout.functions  # The address where a call is over
+        self._continue = self.end + FUNCTION_SIZE  # Where one returns to that a service made
+        self._functions_end = self.end + FUNCTIONS_SIZE  # The segments are behind it
         self._flash, self._devices = [], []
         self._unlocked = False  # Whether flash takes the write that _ignore_write makes now
         self._handlers = {}
@@ -343,15 +348,15 @@ class Machine:
         self._changes = 0  # What happened that can end a loop
         self._is_suspect = False  # Whether to look at a loop now
         self._touched = {}  # {place of the hardware: whether its value is always the same}
-        self.heap = Region(HEAP, HEAP_SIZE)
+        self.heap = Region(self.layout.heap, self.layout.heap_size)
         self._end = float('inf')  # When the time of the call is over, while one runs
         self.uc = unicorn.Uc(unicorn.UC_ARCH_X86, self.registers.mode)
-        self._mapped = FUNCTIONS  # The function area is mapped as far as the functions made are, and no further
-        self._map_functions(CONTINUE)
-        self.uc.mem_map(STACK, STACK_SIZE)
-        self.uc.mem_map(HEAP, HEAP_SIZE)
-        self._function_hook = self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_function, None, CONTINUE,
-                                               FUNCTIONS + FUNCTIONS_SIZE - 1)
+        self._mapped = self.layout.functions  # The area of the functions is only mapped as far as there are some
+        self._map_functions(self._continue)
+        self.uc.mem_map(self.layout.stack, STACK_SIZE)
+        self.uc.mem_map(self.layout.heap, self.layout.heap_size)
+        self._function_hook = self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_function, None, self._continue,
+                                               self._functions_end - 1)
         self.uc.hook_add(unicorn.UC_HOOK_MEM_UNMAPPED, self._on_nothing)
         self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE_PROT, self._on_refused)
         self.uc.hook_add(unicorn.UC_HOOK_INSN, self._on_in, None, 1, 0, x86.UC_X86_INS_IN)
@@ -378,18 +383,17 @@ class Machine:
 
     def _make_segments(self):
         entries = [SEGMENT.pack(0xFFFF, 0, 0, kind, 0xCF, 0) for kind in (DATA_KIND, CODE_KIND)]
-        self.uc.mem_map(SEGMENTS, PAGE)
-        self.uc.mem_write(SEGMENTS, bytes(SEGMENT.size) + b''.join(entries))
-        self.uc.reg_write(x86.UC_X86_REG_GDTR, (0, SEGMENTS, SEGMENT.size * (1 + len(entries)) - 1, 0))
+        self.uc.mem_map(self._functions_end, PAGE)
+        self.uc.mem_write(self._functions_end, bytes(SEGMENT.size) + b''.join(entries))
+        self.uc.reg_write(x86.UC_X86_REG_GDTR, (0, self._functions_end, SEGMENT.size * (1 + len(entries)) - 1, 0))
         for register in (x86.UC_X86_REG_DS, x86.UC_X86_REG_ES, x86.UC_X86_REG_FS, x86.UC_X86_REG_GS, x86.UC_X86_REG_SS):
             self.uc.reg_write(register, DATA)
         self.uc.reg_write(x86.UC_X86_REG_CS, CODE)
 
-    @staticmethod
-    def _claim(name, address, size, work):
+    def _claim(self, name, address, size, work):
         """Runs what maps this area. The one for the functions is mapped later, as far as it is needed"""
         try:
-            if address < SEGMENTS + PAGE and address + size > FUNCTIONS:
+            if address < self._functions_end + PAGE and address + size > self.layout.functions:
                 raise ValueError
             work()
         except (unicorn.UcError, ValueError):
@@ -487,7 +491,7 @@ class Machine:
         if any(start < address + len(data) and address < start + size for start, size in self._flash):
             self._count_ignored()
             return
-        if address < FUNCTIONS + FUNCTIONS_SIZE and address + len(data) > FUNCTIONS:
+        if address < self._functions_end and address + len(data) > self.layout.functions:
             raise BadPointer(address, len(data))
         data, first = bytes(data), address
         try:
@@ -576,7 +580,7 @@ class Machine:
         other memory or into its own data, so what watch() did not see is looked at here. The engine then has to start
         at this block anew, as it asks for hooks only while it translates"""
         address = block.pc
-        if self._function_hook is not None and FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+        if self._function_hook is not None and self.layout.functions <= address < self._functions_end:
             return
         places = [(address + at, handler, data) for at, handler, data in self._places(self._peek(address, block.size))
                   if (address + at, handler == self._on_jump) not in self._hooked]
@@ -812,8 +816,8 @@ class Machine:
 
     def function(self, name, handler):
         """An address whose call runs handler(machine, arguments) and returns what that returns, or 0 for None"""
-        address = CONTINUE + (1 + len(self._handlers)) * FUNCTION_SIZE
-        if address >= FUNCTIONS + FUNCTIONS_SIZE:
+        address = self._continue + (1 + len(self._handlers)) * FUNCTION_SIZE
+        if address >= self._functions_end:
             raise NoMemory(name)
         self._map_functions(address + FUNCTION_SIZE)
         self._handlers[address] = (name, handler)
@@ -833,7 +837,7 @@ class Machine:
         status, or another function to run"""
         stack = self.stack
         self._frames.append((stack, after))
-        self._enter(stack, CONTINUE, address, arguments)
+        self._enter(stack, self._continue, address, arguments)
         return PENDING
 
     @property
@@ -852,7 +856,7 @@ class Machine:
         for register, old in kept:
             self.uc.reg_write(register, old)
         self.uc.reg_write(self.registers.result, value)
-        self.place = CONTINUE
+        self.place = self._continue
         return PENDING
 
     def skip_call(self, value):
@@ -1102,11 +1106,11 @@ class Machine:
 
     def _on_function(self, uc, address, _size, _):
         self._changes += LOOK_STEPS
-        if address not in self._handlers and not (address == CONTINUE and self._frames):
+        if address not in self._handlers and not (address == self._continue and self._frames):
             self.stop('fault', 0, 'jump to %Xh, where the emulator has no function' % address)
             uc.emu_stop()
             return
-        if address == CONTINUE:
+        if address == self._continue:
             stack, after = self._frames.pop()
             value = uc.reg_read(self.registers.result)
             uc.reg_write(self.registers.stack, stack)
@@ -1131,7 +1135,7 @@ class Machine:
 
     def _on_refused(self, _uc, _access, address, _size, _value, _):
         """A write to flash, or to the functions, which is a fault"""
-        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+        if self.layout.functions <= address < self._functions_end:
             self._fault = 'write to %Xh, where the emulator has its functions, from %Xh' % (address, self.place)
         return False
 

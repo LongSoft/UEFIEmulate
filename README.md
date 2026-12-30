@@ -7,7 +7,7 @@ changed image.
 | Command | What it runs |
 |---|---|
 | `sec` | the [SEC code](#the-sec-code) of an image: all that the processor runs from its reset to the start of the PEI core |
-| `pei-core` | the [PEI core](#the-pei-core) of an image, which starts the PEI modules of the image by itself |
+| `pei-core` | the SEC code, and then the [PEI core](#the-pei-core) of an image, which starts the PEI modules of the image by itself |
 | `pei`, `dxe`, `smm` | a [single module](#running-a-module): a PEI module, a DXE driver or an SMM driver, 32-bit or 64-bit. The SMI handlers that an SMM driver registers are listed, and called only when the command asks for one with `--smi` |
 
 All but `smm` can also run a changed copy of the image, and say if the firmware takes another way with it, see
@@ -214,12 +214,12 @@ The commands don't look at the same things, so SAME says more with `pei-core` th
 |---|---|---|
 | another way | other modules start, or in another order, the boot mode or a code on port 80h is another one, or the run ends in another way | the module, or one before it, has another ending, notification, status code, boot mode, or value on a port, or installs something else |
 | what else has to be the same | the code that ran, what the modules returned, and what went to ports, MSRs and registers and into the HOBs | all other lines of the result, but for how often it looked at a register. Other code can have run |
-| who has to read the changed bytes | modules of the image. The core doesn't count, as it can copy a whole volume without a check | the module, or one before it |
+| who has to read the changed bytes | modules of the image, or the SEC code. The core doesn't count, as it can copy a whole volume without a check | the module, or one before it |
 
 SAME doesn't say that the image starts on a board, only that this part of the firmware took the same way here. What the
-processor or a security processor checks before any code of the image runs is never part of it. The checks of the SEC
-code are only part of `sec`, and with `pei-core` those of the DXE phase are missing too. A module can also only note in
-memory what it found, for a later phase, and that isn't seen.
+processor or a security processor checks before any code of the image runs is never part of it. With `pei-core` the
+checks of the DXE phase are missing, and those of the SEC code too if the output says that the handoff is made up. A
+module can also only note in memory what it found, for a later phase, and that isn't seen.
 
 So SAME can also mean that nobody checks the changed bytes. `--control` finds that out: it damages the changed image at
 each changed place, one byte at a time, and runs it again. SAME stays only if each damaged byte is noticed, which is any
@@ -250,11 +250,29 @@ others can read something and never come to a verdict. Then `--control` gives NO
 
 ### The PEI core
 
-A core can't run without a board as it is, so the original is tried first until most of its modules start:
+The core needs what the code before it leaves: temporary memory with its stack in it, and the handoff, which says where
+that and the boot volume are. So the [SEC code](#the-sec-code) of the image runs first, and the core goes on with
+everything as that left it, also the registers. A core can't run without a board as it is, so the original is tried
+first until most of its modules start:
 
 - **A module that never comes back,** mostly as it waits for hardware, is left out: it returns 0 at once.
-- **The module that makes the memory work** is replaced by a stand-in, which tells the core of 256 MB of memory.
-- **The handoff** from the code before the core is made up, in the form that the core takes.
+- **The module that makes the memory work** is replaced by a stand-in, which tells the core of 256 MB of memory. It also
+  tells the core of the volume that the core is in, unless another module has done that.
+- **The handoff** is made up if the SEC code doesn't come to the core, or if many more modules start with one that is
+  made up. That is only tried if the core gets no memory with what the SEC code left, or starts fewer modules than a
+  first look at the other way does. It has the form that the core takes. Then the SEC code doesn't run for the changed
+  images either.
+
+```
+Original: 42 modules started, memory installed, boot mode 0h (normal), ended: loop in PeiCore, it is in an endless loop
+Handoff: what the SEC code of the image left
+Replaced: MemoryInit 22220000-0000-4000-8000-000000000000, by a stand-in that installs memory
+```
+
+If the SEC code needs a guess to come to the core, the output has the same lines about it as that of `sec`. The SEC code
+of each changed image runs before its core. If it doesn't come there any more, that is the answer. If it does, and only
+went another way before that, the reasons begin with `in the SEC code`. What it left for the core doesn't count by
+itself, as the run of the core shows what that means.
 
 The output names the modules that were left out or replaced, and a check that one of them would have made is missing.
 The changed images run with the same choice, so a module that hangs only with a changed image is not left out. Then the
@@ -269,19 +287,22 @@ take some minutes.
 | `--leave-out GUID` | leaves this module out, besides those that are found. Can be given more than once |
 | `--memory-at GUID` | the module that the stand-in for the memory replaces |
 | `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for a single module |
+| `--pci` | as for the [SEC code](#the-sec-code). It counts for the core too, but not with a handoff that is made up |
 | `--seconds N` | how long each run may take, 300 if not given. The runs that look for modules to leave out get 40 at most |
 | `--total-seconds N` | how long all runs may take together. The images that are left then have no answer. If not given, the original and each changed image have an hour of their own, or ten times `--seconds` if that is more |
 | `--utef` | prints streams in [UTEF](https://github.com/LongSoft/UTEF) for programs, one for the original and one for each changed image, see [Streams for programs](#streams-for-programs) |
 
 Some firmwares check their hashes only if a register says that Boot Guard is on, for example with `--msr 13A=10000007D`.
 
-The core has to be in a volume that isn't packed. The registers with values that fit a board are those of DXE drivers,
-see below. Without `--changed` the exit code is 0 if the core got its memory, and 3 if not.
+The core has to be in a volume that isn't packed. If the SEC code runs in a copy of the flash in memory, so does the
+core, and it can't run without the SEC code. After the SEC code, registers behave as in the section about it. With a
+handoff that is made up, the registers with values that fit a board are those of DXE drivers, see below. Without
+`--changed` the exit code is 0 if the core got its memory, and 3 if not.
 
 ### The SEC code
 
 The SEC code is what a processor runs from its reset to the start of the PEI core. It can check volumes before the PEI
-core has them, and only `sec` shows such a check:
+core has them. `pei-core` runs it too, but `sec` runs nothing else, so it is quicker and says more about it:
 
 ```
 .venv/bin/python -m uefiemulate sec bios.bin
@@ -371,7 +392,9 @@ with another one. For a changed image it is that of the answer.
 
 A stream of `pei-core` has the modules that started, what they returned, the codes, the HOBs and the boot mode. Each
 module that was left out or replaced has a message with the code `left-out` or `replaced`. Its call returned success
-only because the emulator said so. `x-starts` of a module says if it started in the `flash`, in `memory` or in both. A
+only because the emulator said so. A message with the code `handoff` or `made-up-handoff` says what the core started
+with, and `guess` is that of the SEC code. If the SEC code of a changed image doesn't come to the core, its stream has
+only the answer. `x-starts` of a module says if it started in the `flash`, in `memory` or in both. A
 module that only packed data has is at no place that is known, and its GUID is in `x-guid`.
 
 A stream of `sec` has the SEC core as its only module, and the codes. If the PEI core starts, that is a message with the

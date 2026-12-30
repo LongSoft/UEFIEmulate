@@ -5,7 +5,18 @@
 #define PHIT_SIZE  0x38
 #define MODULE     6
 #define TERSE      0x12
-typedef struct { const Table* pointer; u8* hobs; u8* hobs_end; u64 memory; u32 count; Table table; } Core;
+#ifndef KNOWS_ITSELF
+#define KNOWS_ITSELF 1  // Whether it knows the volume that it is in before a module tells of that
+#endif
+typedef struct {
+    const Table* pointer;
+    u8* hobs;
+    u8* hobs_end;
+    u64 memory;
+    u32 count;
+    const u8* volumes[2];
+    Table table;
+} Core;
 typedef struct {
     u16 size_of_it;
     size volume, volume_size, ram, ram_size, pei_ram, pei_ram_size, stack, stack_size;
@@ -40,6 +51,25 @@ static size install_memory(Pei pei, u64 start, u64 count)
     ((Core*)pei)->memory = start;
     return 0;
 }
+static size next_volume(Pei pei, size number, const u8** volume)
+{
+    const u8* found = number < 2 ? ((Core*)pei)->volumes[number] : 0;
+    *volume = found;
+    return found ? 0 : MISSING;
+}
+static size install(Pei pei, const Descriptor* descriptor)
+{
+    static const Guid volume = { 0x49EDB1C1, 0xBF21, 0x4761, { 0xBB, 0x12, 0xEB, 0, 0x31, 0xAA, 0xBB, 0x39 } };
+    const u8* ppi = descriptor->what;
+    if (descriptor->flags != (PPI | LAST) || !same(descriptor->guid, &volume, sizeof(volume)))
+        return MISSING;
+    const u8* start = *(const u8* const*)(ppi + 16);
+    if (!same(ppi, start + 16, 16) || *(const u32*)(ppi + 16 + sizeof(size)) != *(const u32*)(start + 32))
+        return MISSING;
+    ((Core*)pei)->volumes[1] = start;
+    post(0xF1);
+    return 0;
+}
 static size no_ppi(Pei pei, const Guid* guid, size number, Descriptor** descriptor, void** ppi)
 {
     (void)pei; (void)guid; (void)number; (void)descriptor; (void)ppi;
@@ -61,6 +91,8 @@ size entry(const u8* handoff, Pei ppis)
     core.table.get_boot_mode = get_boot_mode; core.table.set_boot_mode = set_boot_mode;
     core.table.get_hobs = get_hobs; core.table.create_hob = create_hob;
     core.table.install_memory = install_memory; core.table.locate = no_ppi;
+    core.table.next_volume = next_volume; core.table.install = install;
+    core.volumes[0] = KNOWS_ITSELF ? volume : volume + 0x1000; core.volumes[1] = 0;
     core.memory = 0; core.count = 0;
     core.hobs = (u8*)HANDOFF_RAM;
     copy(core.hobs, first, sizeof(first));
@@ -80,6 +112,8 @@ size entry(const u8* handoff, Pei ppis)
             ((size (*)(const u8*, Pei))start)(file, &core.pointer);
         }
         if (core.memory && !in_memory) {
+            if (core.volumes[!KNOWS_ITSELF] != volume)
+                ((void (*)(void))(size)0xB9)(); // It has to find itself for its copy in memory
             in_memory = 1;
             copy((u8*)(size)core.memory + 0x1000, core.hobs, (size)(core.hobs_end - core.hobs));
             core.hobs_end = (u8*)(size)core.memory + 0x1000 + (core.hobs_end - core.hobs);

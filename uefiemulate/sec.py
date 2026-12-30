@@ -6,17 +6,14 @@ import dataclasses
 import functools
 import random
 
-import unicorn
-
 from uefiemulate import hardware, loader, phase, volumes
-from uefiemulate.board import FIRST, Board
+from uefiemulate.board import FIRST, KINDS, Board
 from uefiemulate.core import CONFIGURATION, CONFIGURATION_END, CORE_KIND, RESETS, file_name
 from uefiemulate.flash import FOUR_GB
-from uefiemulate.machine import WIDEST, AllOver, is_all_over
+from uefiemulate.machine import AllOver, Arguments, BadPointer, is_all_over
 
 SEC_KIND = 3  # The type of the file
 MOST_LAST = 3  # Writes that say how the code came to its end
-MOST_NAMES, OTHERS = 0x10000, 'other registers'  # Written ones that are told apart, and the name of all others
 MOST_STACK = 0x10000  # That calls can have used
 # What CPUID says of a processor of AMD: its vendor, and a signature that many images know
 AMD = {0: (0x10, 0x68747541, 0x444D4163, 0x69746E65), 1: (0x870F10,), 0x80000001: (0x870F10,)}
@@ -33,10 +30,14 @@ HANDED_OVER = 'handed over'  # The kind of an ending: the PEI core starts, at th
 # code left in memory, as Board.left() gives it, stack is the address of what is on top of the stack then, and lowest
 # that of the deepest call that anybody knows of. registers has the wide ones of the processor, and code the (address,
 # size) of all that ran, and asked the (kind, number) of the first registers whose values were made up. file is the
-# address of the file of the SEC core, or None if the image has none any more
+# address of the file of the SEC core, or None if the image has none any more. handoff is a Handoff if a PEI core starts
 Run = collections.namedtuple('Run', 'ending core names codes codes_left writes last written reads made_up seconds '
                                     'looks left before stack lowest registers code all_codes way asked '
-                                    'file', defaults=((), None))
+                                    'file handoff', defaults=((), None, None))
+# What a PEI core starts with: its entry, how far the code runs from the flash, as in a Setup, its two arguments, the
+# address of what is on top of the stack, the State of the board, {kind: {number: value}} of the registers that the
+# options describe, and for how many bits the code is
+Handoff = collections.namedtuple('Handoff', 'entry distance arguments stack state values bits')
 # How a board starts with an image, and with each changed copy of it, as no board asks the image for this. flash_end is
 # where the flash ends in the image, bits what the SEC core is made for, and distance how far from the flash its copy is
 # where the processor starts, or 0. entries has {address: GUID} of the PEI cores, and names is that of a Run. loops has
@@ -154,7 +155,18 @@ class Sec(hardware.Hardware, phase.Phase):
         return Run(ending, self._core, dict(self.names), list(self.codes), self.codes_left, self._writes,
                    tuple(self._last), self._written, self._reads(), dict(machine.made_up), seconds, machine.looks,
                    *machine.left(), stack, lowest, machine.wide_registers(), frozenset(self._code), self._all_codes,
-                   self._way, tuple(machine.asked), self._file)
+                   self._way, tuple(machine.asked), self._file, self._handoff(ending))
+
+    def _handoff(self, ending):
+        """The Handoff, or None if there is none, or a stack where no memory is"""
+        if not self._core:
+            return None
+        try:
+            arguments = Arguments(self.machine).take('nn')
+        except BadPointer:
+            return None
+        return Handoff(ending.address, self._distance, arguments, self.machine.stack, self.machine.state(),
+                       {kind: getattr(self.options, kind) for kind in KINDS}, self._bits)
 
     def _newcomer(self, address, size):
         """Notes code that runs for the first time, and how deep in calls that is"""
@@ -166,22 +178,11 @@ class Sec(hardware.Hardware, phase.Phase):
         machine = self.machine
         machine.add_memory(0, MEMORY_END, (self.flash.base + self._distance) % FOUR_GB, self.flash.image)
         for start, end in self._wanted_places():  # No registers are in the middle of the copy
-            first, is_own = (start + self._distance) % FOUR_GB, bytearray(end - start)
+            first = (start + self._distance) % FOUR_GB
 
-            def on_write(_uc, _access, address, size, _value, _, first=first, is_own=is_own):
-                for at in range(max(address - first, 0), min(address - first + size, len(is_own))):
-                    is_own[at] = 1
-
-            def on_read(address, size, start=start, end=end, first=first, is_own=is_own):
-                at = address - first
-                if is_own.find(1, at, at + size) < 0:
-                    self._note_read(start, end, start + at, size)
-                    return
-                for one in range(at, at + size):
-                    if not is_own[one]:
-                        self._note_read(start, end, start + one, 1)
-            machine.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, on_write, None, first - WIDEST, first + end - start - 1)
-            machine.on_read(first, first + end - start, on_read)
+            def on_read(address, size, start=start, end=end, first=first):
+                self._note_read(start, end, start + address - first, size)
+            machine.on_read_of_copy(first, first + end - start, on_read)
 
     def _hand_over(self, entry, guid):
         self._core = guid
@@ -202,9 +203,6 @@ class Sec(hardware.Hardware, phase.Phase):
         self._writes.append((name, value))
         self._last.append((name, value))
         self._go_on(name)
-        if name in self._written or len(self._written) < MOST_NAMES:
-            self._written[name] = hash((self._written.get(name), value))
-        else:
-            self._written[OTHERS] = hash((self._written.get(OTHERS), name, value))
+        phase.note_written(self._written, name, value)
         if name in RESETS and RESETS[name](value):
             self._reset()

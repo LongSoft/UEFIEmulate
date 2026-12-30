@@ -1191,7 +1191,7 @@ class Flash(Pei):
         self.assertEqual(image.index(code), place_in_volume)
         runner = pei.Pei(image, pei.Options(), lambda line: None)
         self.addCleanup(runner.close)
-        self.assertEqual(runner.run(code).ending[:3], ('returned', 0x55, machine.END))
+        self.assertEqual(runner.run(code).ending[:3], ('returned', 0x55, machine.FUNCTIONS))
         self.assertIn('the module runs in the flash', ' '.join(self.lines_of(image, code)))
 
     def lines_of(self, image, code):

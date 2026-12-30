@@ -279,7 +279,7 @@ class Changed(Sec):
     def test_writes_to_very_many_registers(self):
         """Only the first ones have a line of their own, but none is lost"""
         body = SUM + 'for (u32 i = 0; i < 20; i++) out((u16)(0x1000 + i), i); out(0x2000, sum);'
-        with mock.patch.object(sec, 'MOST_NAMES', 10):
+        with mock.patch.object(phase, 'MOST_NAMES', 10):
             answer, = self.answers(body, 5)
             self.assertEqual((answer.word, answer.reasons[0]),
                              (compare.NO_ANSWER, 'something else is written to other registers'))
@@ -292,7 +292,7 @@ class Changed(Sec):
         self.assertRegex(answer.reasons[0], '^code runs that did not run before, first at FFFC[0-9A-F]{4}h$')
 
     def test_what_a_call_left_below_the_stack(self):
-        push = 'size own = sum; __asm__ volatile("push %0; push %0; jmp 1f; 1: pop %0; pop %0" : "+r"(own));'
+        push = 'size own = sum; __asm__ volatile("%s jmp 1f; 1: %s" : "+r"(own));' % ('push %0; ' * 9, 'pop %0; ' * 9)
         answer, = self.answers(SUM + push, 5)
         self.assertEqual(answer.word, compare.SAME)
         self.assertRegex(answer.reasons[0], '^only below the stack something else is in memory, at FEF0F')

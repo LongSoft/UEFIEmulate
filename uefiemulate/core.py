@@ -2,13 +2,15 @@
 """Runs the PEI core of an image, which finds and starts the modules of the image by itself"""
 import collections
 import dataclasses
+import functools
 import random
 import re
 import uuid
 
 import unicorn
 
-from uefiemulate import hardware, hobs, loader, phase, volumes
+from uefiemulate import board, hardware, hobs, loader, phase, volumes
+from uefiemulate.flash import FOUR_GB
 from uefiemulate.guids import title
 from uefiemulate.machine import (FIRST_TRY, PAGE, WIDEST, AllOver, Arguments, BadPointer, Ending, NoMemory, is_all_over,
                                  with_patience)
@@ -21,10 +23,11 @@ TEMPORARY, TEMPORARY_SIZE, STACK_SIZE = 0x100000, 0x100000, 0x10000
 MEMORY, MEMORY_SIZE = 0x30000000, 0x10000000
 CONFIGURATION, CONFIGURATION_END = 0x80000000, 0xA0000000  # Where chipsets show the PCI registers
 CACHE_SIZE = 0x40000  # What the older handoff says of the temporary memory
-GET_BOOT_MODE, GET_HOBS, INSTALL_MEMORY = 4, 6, 11  # The numbers of services
+INSTALL, GET_BOOT_MODE, GET_HOBS, NEXT_VOLUME, INSTALL_MEMORY = 0, 4, 6, 8, 11  # The numbers of services
 ASK_STACK, ASK_SECONDS = 0x10000, 5  # What such a service gets if it is called behind the end
 MOST_HOBS = 100000  # In a list, or nobody looks at it
-NEW, OLD = 'new', 'old'  # The forms of the handoff: of the PI specification, and of the Framework before it
+# The forms of the handoff: of the PI specification, of the Framework before it, and what the image's SEC code left
+NEW, OLD, LEFT = 'new', 'old', 'left'
 VOLUME_PPI, PPI = '49EDB1C1-BF21-4761-BB12-EB0031AABB39', 0x10
 MOST_VOLUMES = 40  # That a core is told of
 SAME_CODE = 32  # Bytes at the entry of a module that have to fit, as far as it has so many
@@ -39,6 +42,7 @@ HEADER_MARK = re.compile(b'MZ|VZ')
 TRAINING = re.compile('mem(ory)?_?init|mrc|fspm|fsp-?wrapper(pre|m)|siinitpremem|platforminitpremem', re.IGNORECASE)
 # How many runs look for modules to leave out, how many seconds each can take, and how many those for the handoff
 MOST_ROUNDS, SEARCH_SECONDS, FIRST_LOOK = 40, 40, 3
+MANY_MORE = 5, 4  # From this proportion on, one number of modules that start is much better than another
 IN_FLASH, IN_MEMORY = 'flash', 'memory'
 
 # How to run a core: the form of the handoff, the place of the volume that it starts from in the image (None for its
@@ -46,9 +50,11 @@ IN_FLASH, IN_MEMORY = 'flash', 'memory'
 # place the stand-in for the memory training takes. The next two only make a run quicker: the seconds that one took, and
 # the addresses where some were in an endless loop. reasons has a (GUID, sentence) for each module that find_setup()
 # left out. entries has the addresses in flash where modules of the original start, and files the GUIDs of its files by
-# their content, so that both are known again in a changed image
-Setup = collections.namedtuple('Setup', 'form volume tells left_out training seconds loops reasons entries files',
-                               defaults=(NEW, None, False, (), None, FIRST_TRY, (), (), frozenset(), {}))
+# their content, so that both are known again in a changed image. flash_end is where the flash ends in the image, as no
+# board asks a changed image for that. why says for a handoff that is made up why it is that
+Setup = collections.namedtuple('Setup', 'form volume tells left_out training seconds loops reasons entries files '
+                                        'flash_end why',
+                               defaults=(NEW, None, False, (), None, FIRST_TRY, (), (), frozenset(), {}, None, ''))
 # owner is the GUID of the file whose code the run ended in, or None. started has the (GUID, IN_FLASH or IN_MEMORY) of
 # each module, in the order of their starts, and returned the (GUID, status) of those that came back. boot_mode is None
 # if the core doesn't say it any more, and hobs has the (type, content) of each HOB but the first one. reads has a Read
@@ -79,10 +85,12 @@ def file_name(content, file, system):
 class Core(hardware.Hardware, phase.Phase):
     INTERFACE = 'PPI'
 
-    def __init__(self, image, options, log, setup=Setup(), places=()):
-        super().__init__(image, options, log)
+    def __init__(self, image, options, log, setup=Setup(), places=(), handoff=None):
+        """With a sec.Handoff, the core starts with that, and else with one that is made up as the setup says"""
+        super().__init__(image, options, log, setup.flash_end)
         self.setup, self.places = setup, places  # As compare.places() gives them
-        self.names, self._files, self._entries, found = {}, [], set(setup.entries), None
+        self._handoff, self._distance = handoff, handoff.distance if handoff else 0
+        self.names, self._files, self._entries, found = {}, [], set(setup.entries), []
         self.files = collections.defaultdict(set)  # {hash of the content: the GUIDs of the files with it}
         self._contents = []  # The (GUID, code) of each module, and of the core
         for volume in self.flash.volumes:
@@ -99,22 +107,32 @@ class Core(hardware.Hardware, phase.Phase):
                 if kind in (CORE_KIND, *MODULE_KINDS):
                     self._note_code_of(guid, address, kind)
                 if kind == CORE_KIND:
-                    found = volume, address, guid  # The last one is nearest to where the processor starts
+                    found.append((volume, address, guid))
         if not found:
             raise NoCore('the image has no PEI core in a volume that the processor sees')
-        self.volume, self._file, self.guid = found
+        chosen = [one for one in found if handoff and self._starts(one[1], handoff.entry)]
+        self.volume, self._file, self.guid = (chosen or found)[-1]  # The last one is nearest to the processor's start
         self._load()
 
+    def _starts(self, file, entry):
+        """Whether the entry of the module in this file is there"""
+        place = next(filter(None, (self.flash.section(file, kind) for kind in volumes.CODE_SECTIONS)), None)
+        module = _module(self.flash.code(file))
+        return bool(place and module) and (place + self._distance + module.entry - module.file) % FOUR_GB == entry
+
     def _load(self):
-        """The core runs where it lies, as there is no memory yet"""
+        """The core runs where it lies, as there is no memory yet, or in the copy of that where the SEC code ran"""
         code = self.flash.code(self._file)
         place = next(filter(None, (self.flash.section(self._file, kind) for kind in volumes.CODE_SECTIONS)), None)
         try:
             module = loader.load(code or b'')
         except loader.DamagedModule as error:
             raise NoCore('its PEI core %s is damaged: %s' % (self.guid, error)) from None
-        if not module.is_flat or module.file != place:
+        if not module.is_flat or place is None or module.file != (place + self._distance) % FOUR_GB:
             raise NoCore('its PEI core %s is not made to run where it lies' % self.guid)
+        if self._handoff and module.bits != self._handoff.bits:
+            raise NoCore('its PEI core %s is made for %d bits, and the SEC code runs with %d' % (
+                self.guid, module.bits, self._handoff.bits))
         self.module, self._code_size = module, len(code)
 
     def _first_guid(self, guid, content):
@@ -132,6 +150,11 @@ class Core(hardware.Hardware, phase.Phase):
         if kind in MODULE_KINDS:
             place = next(filter(None, (self.flash.section(file, section) for section in volumes.CODE_SECTIONS)))
             self._entries.add(place + module.entry - module.file)
+
+    @property
+    def flash_end(self):
+        """Where the flash ends in the image"""
+        return self.flash.place + len(self.flash.image)
 
     @property
     def entries(self):
@@ -156,7 +179,15 @@ class Core(hardware.Hardware, phase.Phase):
         self._show_lines()
         return result
 
+    def _in_flash(self, address):
+        """The same place in the flash, for an address in the copy that the code runs in"""
+        if not self._distance or self.flash.offset(address) is not None:
+            return address
+        return (address - self._distance) % FOUR_GB
+
     def _try(self, _data, seconds):
+        if self._handoff:
+            self.MACHINE = board.LaterBoard
         self._make_machine(self.module.bits, seconds)
         machine = self.machine
         self.started, self.has_memory, self._loaded, self._known, self._by = [], False, [], set(), {}
@@ -172,17 +203,21 @@ class Core(hardware.Hardware, phase.Phase):
         machine.device('PCI registers', CONFIGURATION, CONFIGURATION_END)
         machine.add_region(MEMORY, MEMORY_SIZE)
         self._map_registers([])
-        machine.watch(self.module.file, self._code_size)
         size = machine.registers.size
         machine.interrupt_table(machine.allocate(PAGE + INTERRUPTS * 2 * size) + PAGE, INTERRUPTS * 2 * size)
+        if self._handoff:
+            self._take_over()
+        machine.watch(self.module.file, self._code_size)
         self._training = machine.function('memory training', self._train)
         machine.newcomers = self._newcomer
         for address in self.setup.loops:
             machine.suspect(address)
         reads = [self._watch_reads(*place) for place in self.places]
         try:
-            handoff, ppis = self._make_handoff()
-            ending = machine.call(self.module.entry, handoff, ppis)
+            if self._handoff:
+                ending = machine.call(self._handoff.entry, *self._handoff.arguments)
+            else:
+                ending = machine.call(self.module.entry, *self._make_handoff())
         except NoMemory as error:
             ending = Ending('fault', 0, machine.place, 'no memory is left for %s' % error)
         if is_all_over(ending):  # What it did until then can't be compared
@@ -194,7 +229,9 @@ class Core(hardware.Hardware, phase.Phase):
         boot_mode, left = self._ask_for_hobs()
         return Run(ending, owner, self.started, self.returned, self.has_memory, boot_mode, left, codes, reads,
                    dict(self.names), made_up, self.module.bits, seconds, frozenset(self._code), self._written,
-                   (*reversed(self._loaded), *self._copies, *self._files), self._volumes(), self.guid, self._file,
+                   (*reversed(self._loaded), *self._copies, *(one._replace(
+                       start=(one.start + self._distance) % FOUR_GB) for one in self._files)),
+                   self._volumes(), self.guid, self._file,
                    self.sources, self.codes_left, machine.ignored_writes)
 
     def _volumes(self):
@@ -204,18 +241,28 @@ class Core(hardware.Hardware, phase.Phase):
 
     def _note_write(self, name, value):
         """What a module writes can be its verdict. All values of one place become one number"""
-        self._written[name] = hash((self._written.get(name), value))
+        phase.note_written(self._written, name, value)
         if name in RESETS and RESETS[name](value):
             self._reset()
 
     # What the code before the core would do
+
+    def _take_over(self):
+        """Puts all to where the SEC code of the image left it. On such a board nothing is nowhere"""
+        machine, handoff = self.machine, self._handoff
+        for kind, values in handoff.values.items():
+            getattr(machine, kind).update(values)
+        machine.take_over(handoff.state)
+        machine.fill_gaps()
+        machine.stack_top = handoff.stack  # The call puts what it needs below that
 
     def _make_handoff(self):
         """The addresses of the handoff and of the list of PPIs, which is 0 without one"""
         machine, size = self.machine, self.machine.registers.size
         volume = self.volume if self.setup.volume is None else self.setup.volume
         start, length = self.flash.base + volume, volumes.volume_size(self.flash.image, volume)
-        ppis = self._volume_ppis(volume) if self.setup.tells else 0
+        others = [one for one in sorted(self.volumes_with_modules()) if one != volume][:MOST_VOLUMES]
+        ppis = self._volume_ppis(others) if self.setup.tells and others else 0
         handoff = machine.allocate(PAGE)
         if self.setup.form == OLD:
             words = start, CACHE_SIZE, ppis
@@ -227,37 +274,57 @@ class Core(hardware.Hardware, phase.Phase):
             machine.put(handoff + i * size, word)
         return handoff, ppis
 
-    def _volume_ppis(self, own):
-        """The address of a list with a PPI for each other volume that has PEI modules"""
+    def _volume_ppis(self, told):
+        """The address of a list with a PPI for each of these volumes, which are places in the image"""
         machine, size = self.machine, self.machine.registers.size
-        others = [volume for volume in sorted(self.volumes_with_modules()) if volume != own][:MOST_VOLUMES]
-        if not others:
-            return 0
         guid = machine.allocate(phase.GUID_SIZE)
         machine.write(guid, uuid.UUID(VOLUME_PPI).bytes_le)
-        ppis = machine.allocate(3 * size * len(others))
-        for i, volume in enumerate(others):
-            interface, at = machine.allocate(PAGE), self.flash.base + volume
+        ppis = machine.allocate(3 * size * len(told))
+        for i, volume in enumerate(told):
+            interface, at = machine.allocate(PAGE), self._volume_start(volume)
             machine.write(interface, machine.read(at + volumes.FILE_SYSTEM, phase.GUID_SIZE))
             machine.put(interface + phase.GUID_SIZE, at)
             machine.put(interface + phase.GUID_SIZE + size, volumes.volume_size(self.flash.image, volume), 4)
-            flags = PPI | (LAST if volume == others[-1] else 0)
+            flags = PPI | (LAST if volume == told[-1] else 0)
             for j, value in enumerate((flags, guid, interface)):
                 machine.put(ppis + (3 * i + j) * size, value)
         return ppis
 
+    def _volume_start(self, volume):
+        """Where the core sees this volume of the image"""
+        return (self.flash.base + volume + self._distance) % FOUR_GB
+
     def _train(self, machine, arguments):
-        """Stands in for the module that makes the memory work: tells the core of memory that is there already"""
-        services = arguments[1]
-        size = machine.registers.size
-        install = machine.number(machine.number(services) + TABLE_HEADER.size + INSTALL_MEMORY * size)
+        """Stands in for the module that makes the memory work: tells the core of memory that is there already. Before
+        that it tells the core of the volume that it is in itself, unless it knows that. A core with memory looks for
+        itself there, and on such a board the module or one that waits for it would have told"""
+        services, size = arguments[1], machine.registers.size
+        own, found = self._volume_start(self.volume), machine.allocate(size)
         numbers = (MEMORY, MEMORY_SIZE) if size == 8 else (MEMORY, 0, MEMORY_SIZE, 0)
 
-        def after(status):
+        def call(service, values, after):
+            function = machine.number(machine.number(services) + TABLE_HEADER.size + service * size)
+            return machine.invoke(function, (services, *values), after)
+
+        def ask(number):
+            def after(status):
+                if status == phase.SUCCESS and machine.number(found) != own and number < MOST_VOLUMES:
+                    return ask(number + 1)
+                return install() if status == phase.SUCCESS else tell()
+            return call(NEXT_VOLUME, (number, found), after)
+
+        def tell():
+            self.lines.append('the core is told of its own volume, at %Xh' % own)
+            return call(INSTALL, (self._volume_ppis([self.volume]),), lambda _: install())
+
+        def install():
+            return call(INSTALL_MEMORY, numbers, installed)
+
+        def installed(status):
             self.has_memory = status == phase.SUCCESS
             self.lines.append('the core %s memory at %Xh' % ('takes' if self.has_memory else 'refuses', MEMORY))
             return phase.SUCCESS
-        return machine.invoke(install, (services, *numbers), after)
+        return ask(0)
 
     # Which modules start
 
@@ -269,15 +336,16 @@ class Core(hardware.Hardware, phase.Phase):
         if address in self._inside:
             self._known.add(address)
             return lambda: self._on_return(address)
-        is_flash = self.flash.offset(address) is not None
-        if is_flash and address not in self._entries:
+        place = self._in_flash(address)
+        is_flash = self.flash.offset(place) is not None
+        if is_flash and place not in self._entries:
             return None
         found = self._entry_of(address)
         if found is None:
             return None
         self._known.add(address)
         self._loaded.append(found)
-        where = IN_FLASH if is_flash else IN_MEMORY
+        where = IN_FLASH if is_flash and place == address else IN_MEMORY
 
         def start():
             stack = self.machine.stack
@@ -315,7 +383,7 @@ class Core(hardware.Hardware, phase.Phase):
                 if self._memory(table, len(SIGNATURE)) != SIGNATURE:
                     return None
                 header = self._memory(file, volumes.LARGE_FILE_HEADER)
-                system = self.flash.system(file)
+                system = self.flash.system(self._in_flash(file))
                 start, size = volumes.content(header, 0, system)
                 if header[volumes.FILE_TYPE] not in MODULE_KINDS or not 0 < size <= loader.MAX_FILE_SIZE:
                     return None
@@ -326,7 +394,7 @@ class Core(hardware.Hardware, phase.Phase):
                 own = _module(code)
                 if own:
                     found = _placed(code, own, address, machine.read(address, SAME_CODE))
-                elif file <= address < file + start + size and address in self._entries:
+                elif file <= address < file + start + size and self._in_flash(address) in self._entries:
                     found = file, start + size  # No core has to look at all headers of what runs where it lies
                 else:
                     found = self._headers_of(address)  # Only the core has unpacked it
@@ -344,8 +412,8 @@ class Core(hardware.Hardware, phase.Phase):
     def _source(self, file, size, guid):
         """The address of a module's file in the flash, or None if only packed data has it. A core can copy whole
         volumes to memory and change the addresses in the code there, so the only file with this GUID and size counts"""
-        if self.flash.file(file) is not None:
-            return file
+        if self.flash.file(self._in_flash(file)) is not None:
+            return self._in_flash(file)
         same = [one.start for one in self._files if (one.size, one.guid) == (size, guid)]
         return same[0] if len(same) == 1 else None
 
@@ -373,12 +441,14 @@ class Core(hardware.Hardware, phase.Phase):
     def _owner(self, address):
         """The GUID of the file whose code is at an address, or None. What was read on the way makes no difference, as
         only the runs of changed images look at that"""
-        found = _around(address, (*reversed(self._loaded), *self._files)) or self._copy_around(address)
+        found = _around(address, reversed(self._loaded)) or _around(self._in_flash(address), self._files) or \
+            self._copy_around(address)
         return found and found.guid
 
     def _reader(self, address):
         """The same for code that reads. The copy that it is in is kept, as more of it can read"""
-        found = _around(address, (*reversed(self._loaded), *self._copies, *self._files))
+        found = _around(address, (*reversed(self._loaded), *self._copies)) or _around(
+            self._in_flash(address), self._files)
         if not found:
             found = self._copy_around(address)
             if found:
@@ -428,7 +498,7 @@ class Core(hardware.Hardware, phase.Phase):
         if address is None:
             return done, copied, by, False
 
-        def on_read(_uc, _access, at, length, _value, _):
+        def on_read(address, _uc, _access, at, length, *_):
             first, last = max(at, address) - address, min(at + length, address + size) - address
             if first < last:
                 place = self.machine.place
@@ -439,7 +509,14 @@ class Core(hardware.Hardware, phase.Phase):
                 read[first:last] = b'\1' * (last - first)
                 if guid not in by and any(changed[first:last]):
                     by.append(guid)
-        self.machine.uc.hook_add(unicorn.UC_HOOK_MEM_READ, on_read, None, address - WIDEST, address + size - 1)
+        hear = functools.partial(on_read, address)
+        if not self._handoff:
+            self.machine.uc.hook_add(unicorn.UC_HOOK_MEM_READ, hear, None, address - WIDEST, address + size - 1)
+            return done, copied, by, True
+        self.machine.on_read(address, address + size, functools.partial(hear, None, None))
+        if self._distance:
+            copy = (address + self._distance) % FOUR_GB
+            self.machine.on_read_of_copy(copy, copy + size, functools.partial(on_read, copy, None, None))
         return done, copied, by, True
 
     # What the core leaves
@@ -514,12 +591,31 @@ def _placed(code, own, address, here):
 
 # How to run a core
 
-def find_setup(image, options, log, left_out=(), training=None):
-    """The Setup with which the most modules of an image start. `left_out` and `training` are what the user wants. A
+def find_setup(image, options, log, left_out=(), training=None, handoff=None):
+    """The Setup with which the most modules of an image start: with the sec.Handoff that its SEC code left, if there is
+    one, or with one that is made up, if many more start with that. `left_out` and `training` are what the user wants. A
     module that is still running at the end of the time is left out too, as nobody can tell if it ever comes back"""
     options = dataclasses.replace(options, seconds=min(SEARCH_SECONDS, options.seconds))
-    first = _first_setup(image, options, log)._replace(left_out=tuple(left_out), training=training)
-    return _leave_out(image, options, log, first, left_out)
+    wanted = {'left_out': tuple(left_out), 'training': training}
+    real, most = None, 0
+    if handoff:
+        looker = Core(image, options, log, handoff=handoff)
+        real = Setup(LEFT, entries=looker.entries, files=looker.files, flash_end=looker.flash_end, **wanted)
+        real, most, has_memory = _leave_out(image, options, log, real, left_out, handoff)
+        log('the core starts %d modules with what the SEC code left' % most)
+    try:
+        made_up, count = _first_setup(image, options, log)
+    except NoCore:
+        if real:
+            return real  # It only runs in the copy where the SEC code put it
+        raise
+    if real and has_memory and count <= most:
+        return real
+    made_up, count, _ = _leave_out(image, options, log, made_up._replace(**wanted), left_out)
+    if real and not _is_many_more(count, most):
+        return real
+    why = 'the core starts %d modules with it, and %d with what the SEC code left' % (count, most) if real else ''
+    return made_up._replace(why=why)
 
 
 def learned(setup, run):
@@ -528,8 +624,8 @@ def learned(setup, run):
     return setup._replace(seconds=run.seconds, loops=setup.loops + loops)
 
 
-def _run(image, options, log, setup):
-    runner = Core(image, options, log, setup)
+def _run(image, options, log, setup, handoff=None):
+    runner = Core(image, options, log, setup, handoff=handoff)
     try:
         return runner.run()
     finally:
@@ -537,10 +633,10 @@ def _run(image, options, log, setup):
 
 
 def _first_setup(image, options, log):
-    """The form of the handoff and the volume by which the core finds the most modules"""
+    """(the Setup with the form of the handoff and the volume by which the core finds the most modules, how many)"""
     looker = Core(image, options, log)
     others = [volume for volume in looker.volumes_with_modules() if volume != looker.volume][:2]
-    known = Setup(entries=looker.entries, files=looker.files)
+    known = Setup(entries=looker.entries, files=looker.files, flash_end=looker.flash_end)
     best, most = known, -1
     quick = dataclasses.replace(options, seconds=min(FIRST_LOOK, options.seconds))
     for volume in (None, *others):
@@ -551,7 +647,12 @@ def _first_setup(image, options, log):
                 if count > most:
                     best, most = setup, count
     log('the core starts %d modules with the %s form of the handoff' % (most, best.form))
-    return best
+    return best, most
+
+
+def _is_many_more(count, other):
+    more, less = MANY_MORE
+    return count * less > other * more
 
 
 def _waiting(run):
@@ -562,11 +663,12 @@ def _waiting(run):
     return next((guid for guid, _ in reversed(run.started) if starts[guid] > back[guid]), None)
 
 
-def _leave_out(image, options, log, setup, unwanted):
-    """Leaves out one module after another that never comes back. When the core has nothing more to start, the stand-in
-    for the memory training takes the place of a module, and it goes on from there"""
+def _leave_out(image, options, log, setup, unwanted, handoff=None):
+    """(the setup without one module after another that never comes back, how many modules start, whether the core got
+    memory). When the core has nothing more to start, the stand-in for the memory training takes a module's place, and
+    it goes on from there"""
     for _ in range(MOST_ROUNDS):
-        run = _run(image, options, log, setup)
+        run = _run(image, options, log, setup, handoff)
         setup = learned(setup, run)
         guids = [guid for guid, _ in run.started if guid not in unwanted]
         blamed = _waiting(run) or run.owner
@@ -583,4 +685,4 @@ def _leave_out(image, options, log, setup, unwanted):
                                    reasons=tuple(one for one in setup.reasons if one[0] != training))
         else:
             break
-    return setup
+    return setup, len({guid for guid, _ in run.started}), run.has_memory

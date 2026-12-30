@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """A machine as it is on a board before there is memory, from the reset of the processor on"""
 import array
+import collections
 import functools
 import struct
 
@@ -8,17 +9,18 @@ import unicorn
 from unicorn import x86_const as x86
 
 from uefiemulate import avx
-from uefiemulate.machine import (ALL_REGISTERS, FLAGS, FLOATS, FUNCTIONS, HEAP, HEAP_SIZE, PAGE, SEGMENT, SEGMENTS,
-                                 STACK, STACK_SIZE, VECTORS, WIDEST, Machine)
+from uefiemulate.machine import (ALL_REGISTERS, FLAGS, FLOATS, PAGE, SEGMENT, STACK_SIZE, VECTORS,
+                                 WIDEST, Layout, Machine)
 
 MASK, FOUR_GB = 0xFFFFFFFF, 1 << 32
 # The first instruction, and the selector of its segment. It fits another base, as only a reset can bring about
 FIRST, FIRST_SELECTOR = 0xFFFFFFF0, 0xF000
 REAL_CODE_KIND, SEGMENT_LIMIT = 0x9B, 0xFFFF
-SEGMENT_PLACE = SEGMENTS + 0x800  # Of the entry that makes this segment, behind those that all machines have
+SEGMENT_PLACE = 0x800  # Of the entry that makes this segment, behind those that all machines have
 RESET_CR0 = 0x60000010  # Real mode, without the cache
 DATA_SEGMENTS = x86.UC_X86_REG_DS, x86.UC_X86_REG_ES, x86.UC_X86_REG_FS, x86.UC_X86_REG_GS, x86.UC_X86_REG_SS
 PAGING = x86.UC_X86_REG_CR3, x86.UC_X86_REG_CR4
+CONTROLS = x86.UC_X86_REG_CR4, x86.UC_X86_REG_CR3, x86.UC_X86_REG_CR0  # In the order in which code sets them
 # An engine for 64 bits starts in that mode. These are the steps out of it: (register, value)
 LEAVE_LONG_MODE = ((x86.UC_X86_REG_CR4, 0x20), (x86.UC_X86_REG_CR0, 0x80000011), (x86.UC_X86_REG_CR0, 0x11),
                    (x86.UC_X86_REG_CR4, 0))
@@ -52,6 +54,13 @@ MOST_REGISTERS, MOST_MEMORY = 1 << 26, 1 << 27
 MSRS_IN_PAGE = 32  # That take as much memory of the computer as a page of other registers
 MOST_ASKED = 60  # Registers without a value that are told apart
 LATE_SIZE, EMPTY = 0x100000, bytes(PAGE)  # Of the parts in which a large memory comes, and a page without content
+# What code left on a board, for take_over() of another one: the ranges where the cache is memory, the arguments of
+# add_memory(), {page: bytes} of the memory that it changed, what it wrote to registers in memory, of PCI and to MSRs,
+# what stands for all of them, what port CF8h has, the wide registers of the processor and its table of interrupts, the
+# (register, value) of CONTROLS, the MSRs that the engine has, the clock, what CPUID says without the user, and for each
+# on_read_of_copy() a 1 for each byte that is no copy any more
+State = collections.namedtuple('State', 'caches added pages memory pci msrs content pci_address registers interrupts '
+                                        'controls engine_msrs clock assumed own')
 
 
 class Places:
@@ -73,6 +82,11 @@ class Places:
             if page is None:
                 page = self.pages[place // PAGE] = self.NOTHING[:]
             page[place % PAGE] = one
+
+    def copy(self):
+        found = Places()
+        found.pages = {number: page[:] for number, page in self.pages.items()}
+        return found
 
 
 class Board(Machine):
@@ -97,6 +111,7 @@ class Board(Machine):
         self._is_alone = False  # Whether nothing of the emulator is in the memory
         self._late = 0, 0  # The (start, end) of the memory that is only there once code uses it
         self._late_size = 0  # How much of it is there
+        self._added = []  # The arguments of add_memory()
         self._memory = []  # The (start, end) of all memory, and the (address, bytes) of what was there at first
         self._contents = []
         if bits == 64:
@@ -121,16 +136,17 @@ class Board(Machine):
             for register, value in LEAVE_LONG_MODE:
                 uc.reg_write(register, value)
             uc.msr_write(MODE_MSR, 0)
-            uc.mem_map(SEGMENTS, PAGE)
+            uc.mem_map(self._functions_end, PAGE)
         entry = SEGMENT.pack(SEGMENT_LIMIT, segment & 0xFFFF, segment >> 16 & 0xFF, REAL_CODE_KIND, 0, segment >> 24)
-        uc.mem_write(SEGMENT_PLACE, entry)
-        uc.reg_write(x86.UC_X86_REG_GDTR, (0, SEGMENT_PLACE - FIRST_SELECTOR, SEGMENT_LIMIT, 0))
+        place = self._functions_end + SEGMENT_PLACE
+        uc.mem_write(place, entry)
+        uc.reg_write(x86.UC_X86_REG_GDTR, (0, place - FIRST_SELECTOR, SEGMENT_LIMIT, 0))
         if self.bits == 32:
             uc.reg_write(x86.UC_X86_REG_CS, FIRST_SELECTOR)
         else:  # Here that would only change the selector, and nothing but an instruction loads the segment
             jump = FAR_JUMP.pack(0xEA, first & SEGMENT_LIMIT, FIRST_SELECTOR)
-            uc.mem_write(SEGMENT_PLACE + SEGMENT.size, jump)
-            uc.emu_start(SEGMENT_PLACE + SEGMENT.size, first, count=1)
+            uc.mem_write(place + SEGMENT.size, jump)
+            uc.emu_start(place + SEGMENT.size, first, count=1)
         uc.reg_write(x86.UC_X86_REG_CR0, RESET_CR0)  # From here on a selector says where its segment starts
         for register in DATA_SEGMENTS + PAGING + ALL_REGISTERS[self.bits]:
             uc.reg_write(register, 0)
@@ -146,8 +162,9 @@ class Board(Machine):
 
     def stand_alone(self):
         """Takes what the emulator needs for functions out of the memory. Behind this only start() runs code"""
-        for start, end in ((FUNCTIONS, self._mapped), (SEGMENTS, SEGMENTS + PAGE), (STACK, STACK + STACK_SIZE),
-                           (HEAP, HEAP + HEAP_SIZE)):
+        own = self.layout
+        for start, end in ((own.functions, self._mapped), (self._functions_end, self._functions_end + PAGE),
+                           (own.stack, own.stack + STACK_SIZE), (own.heap, own.heap + own.heap_size)):
             self.uc.mem_unmap(start, end - start)
         self.uc.hook_del(self._function_hook)
         # No instruction starts in the last byte of the flash. Whenever the engine stops, it asks the page tables of the
@@ -155,8 +172,6 @@ class Board(Machine):
         self._function_hook, self.end = None, FOUR_GB - 1
         self._is_alone = True
         self.fill_gaps()
-        if self.bits == 64:
-            self.device('registers', FOUR_GB, HIGH_END)
 
     def _claim(self, name, address, size, work):
         if self._is_alone:
@@ -306,22 +321,23 @@ class Board(Machine):
 
     def fill_gaps(self):
         """Puts registers where nothing is. On a board nobody hears of it when code uses such an address"""
-        for start, end in self._gaps(0, FOUR_GB):
+        others = [self._late] if self._late[1] else []
+        if not self._is_alone:
+            others.append((self.layout.functions, self._functions_end + PAGE))  # More functions can come
+        for start, end in self._gaps(0, FOUR_GB, others):
             self.device('registers', start, end)
+        if self.bits == 64:
+            self.device('registers', FOUR_GB, HIGH_END)
 
-    def _gaps(self, start, end):
-        """The (start, end) of each part of this range where the engine has nothing"""
-        found = []
-        for first, last, _ in sorted(self.uc.mem_regions()):
-            if start < min(first, end):
-                found.append((start, min(first, end)))
-            start = max(start, last + 1)
-        return found + [(start, end)] if start < end else found
+    def _gaps(self, start, end, others=()):
+        """The (start, end) of each part of this range where the engine has nothing, and none of the others is"""
+        return list(_outside(start, end, [*((one, last + 1) for one, last, _ in self.uc.mem_regions()), *others]))
 
     # Memory
 
     def add_memory(self, start, end, place, content):
         """Memory that worked before the reset, in the place of all else that was there, with this content at a place"""
+        self._added.append((start, end, place, content))
         self._take_away(start, end)
         self._late = start, end
         self._contents.append((place, content))
@@ -339,6 +355,37 @@ class Board(Machine):
                 if now != before(page):
                     found[page] = now
         return found, before
+
+    def state(self):
+        """The State that code left. Nothing can run here any more, or it would change that"""
+        return State(tuple(self.caches), tuple(self._added), self.left()[0], self._kept_memory, self._kept_pci,
+                     self._kept_msrs, self._kept_state, self._pci_address,
+                     self.wide_registers(), self.uc.reg_read(x86.UC_X86_REG_IDTR),
+                     tuple((one, self.uc.reg_read(one)) for one in CONTROLS),
+                     {one: self.uc.msr_read(one) for one in ENGINE_MSRS[1:] if self.bits == 64}, self.clock,
+                     self.assumed, self._own)
+
+    def take_over(self, state):
+        """Goes on from there, with all that the emulator has here besides"""
+        for one in state.added:
+            self.add_memory(*one)
+        for one in state.caches:
+            self._use_as_memory(*one)
+        for page, content in state.pages.items():
+            self._fill_memory(page, page + PAGE)
+            self.uc.mem_write(page, content)
+        self._kept_memory, self._kept_pci = state.memory.copy(), state.pci.copy()
+        self._kept_msrs, self._kept_state, self._pci_address = dict(state.msrs), state.content, state.pci_address
+        for name, value in state.registers.items():
+            self.uc.reg_write(WIDE_REGISTERS[self.bits][name], value)
+        if state.interrupts[1]:  # Code finds more than handlers by it
+            self.uc.reg_write(x86.UC_X86_REG_IDTR, state.interrupts)
+        for register, value in state.controls:
+            self.uc.reg_write(register, value)
+        for number, value in state.engine_msrs.items():
+            self.uc.msr_write(number, value)
+        self.clock, self.assumed = state.clock, state.assumed
+        self._own = {place: bytearray(is_own) for place, is_own in state.own.items()}
 
     def map(self, name, address, content, is_flash=False):
         super().map(name, address, content, is_flash)
@@ -367,12 +414,32 @@ class Board(Machine):
 
     def on_read(self, start, end, work):
         """As that of the machine, but without the reads of the cache. The stack is there, with most of all reads"""
-        def tell(_uc, _access, address, size, *_):
+        def tell(start, end, _uc, _access, address, size, *_):
             first, last = max(address, start), min(address + size, end)
             if first < last:
                 work(first, last - first)
-        hook = self.uc.hook_add(unicorn.UC_HOOK_MEM_READ, tell, None, start - WIDEST, end - 1)
-        self._watched.append((start, end, work, hook))
+        for one, last in _outside(start, end, self.caches):
+            hook = self.uc.hook_add(unicorn.UC_HOOK_MEM_READ, functools.partial(tell, one, last), None, one - WIDEST,
+                                    last - 1)
+            self._watched.append((one, last, work, hook))
+
+    def on_read_of_copy(self, start, end, work):
+        """The same for a copy of the flash in memory, but without the reads of what code wrote there before"""
+        is_own = self._own.setdefault((start, end), bytearray(end - start))
+
+        def on_write(_uc, _access, address, size, _value, _):
+            for at in range(max(address - start, 0), min(address - start + size, end - start)):
+                is_own[at] = 1
+
+        def on_read(address, size):
+            if is_own.find(1, address - start, address - start + size) < 0:
+                work(address, size)
+                return
+            for one in range(address, address + size):
+                if not is_own[one - start]:
+                    work(one, 1)
+        self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, on_write, None, start - WIDEST, end - 1)
+        self.on_read(start, end, on_read)
 
     def _use_cache(self):
         """Each small range that the MTRRs describe is memory from now on, if it keeps what is written"""
@@ -421,6 +488,22 @@ class Board(Machine):
             first, last = max(flash[0], start), min(sum(flash), end)
             self.uc.mem_protect(first, last - first, unicorn.UC_PROT_ALL)
             self._flash += [(a, b - a) for a, b in ((flash[0], start), (end, sum(flash))) if a < b]
+
+
+class LaterBoard(Board):
+    """One for the PEI core behind the SEC code. The emulator's own places are where no SEC code has anything, as some
+    use the cache at the usual ones"""
+    layout = Layout(0x2E000000, 0x2E100000, 0x2E200000, 0x1000000)
+
+
+def _outside(start, end, others):
+    """The (start, end) of each part of this range that is in none of the others"""
+    for first, behind in sorted(others):
+        if start < min(first, end):
+            yield start, min(first, end)
+        start = max(start, behind)
+    if start < end:
+        yield start, end
 
 
 def _content_of(contents, page):

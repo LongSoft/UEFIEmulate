@@ -29,6 +29,7 @@ MOST_LOGGED_CALLS = 100  # Calls of one stand-in function that are logged. The o
 RESET = 'reset'  # What the functions of a stand-in do, instead of a status: they ask for a reset
 WIDTHS = (1, 2, 4, 8)
 GUID_SIZE = 16
+MOST_NAMES, OTHERS = 0x10000, 'other registers'  # Written ones that are told apart, and the name of all others
 MOST_READS = 100000  # Places of the image in the list of those that were read
 READ, ONES = re.compile(b'\1+'), [bytes([1]) * size for size in range(9)]
 LIMITS = {'ports': 1 << 16, 'msrs': 1 << 32, 'memory': 1 << 32, 'cpuid': 1 << 32}  # The numbers of registers end there
@@ -108,6 +109,13 @@ def left_out(**kept):
     """{name of a list: the number of the entries that it could not take}, for those that are full"""
     left = {name: one if isinstance(one, int) else one.left for name, one in kept.items()}
     return {name: number for name, number in left.items() if number}
+
+
+def note_written(written, name, value):
+    """Makes one number of all values of a register. `written` has it for each name, and one for the many others"""
+    if name not in written and len(written) >= MOST_NAMES:
+        name, value = OTHERS, (name, value)
+    written[name] = hash((written.get(name), value))
 
 
 class Phase:

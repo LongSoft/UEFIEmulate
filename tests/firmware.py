@@ -10,14 +10,17 @@ from uefiemulate import loader
 from uefiemulate.flash import FOUR_GB, Flash
 
 CORE, SEC = '00000000-0000-4000-8000-0000000000C0', '00000000-0000-4000-8000-0000000000C5'
+OTHER_CORE = '00000000-0000-4000-8000-0000000000C1'
 PEI_CORE, SEC_CORE = 4, 3  # The types of their files
 SIZE = 0x40000  # Of the volume
 HEADERS = 24 + 4  # Of a file and of its first section
-NEW, OLD = 'new', 'old'
+NEW, OLD, OWN = 'new', 'old', 'own'  # The last one is none that a guess can make up
 # Where the core finds its volume and temporary memory in each form of the handoff
 FORMS = {NEW: '#define HANDOFF_VOLUME ((const Handoff*)handoff)->volume\n'
               '#define HANDOFF_RAM ((const Handoff*)handoff)->pei_ram\n',
-         OLD: '#define HANDOFF_VOLUME ((const size*)handoff)[0]\n#define HANDOFF_RAM 0x140000\n'}
+         OLD: '#define HANDOFF_VOLUME ((const size*)handoff)[0]\n#define HANDOFF_RAM 0x140000\n',
+         OWN: '#define HANDOFF_VOLUME ((const size*)handoff)[10]\n#define HANDOFF_RAM ((const size*)handoff)[11]\n'}
+CACHE = 0xFEF00000  # Where the reset code makes it memory, 64 KB with the stack at the end
 HANGS = 'for (;;) __asm__ volatile("pause");'
 # What comes before the C code of a SEC core, by the places before the end of the flash
 SEGMENTS, RESET_CODE, FLAT_CODE, ENTRIES, RESET = 0xA0, 0x80, 0x68, 0x20, 0x10
@@ -30,7 +33,9 @@ size entry(void)
 {
     (void)in; (void)out; (void)post;
     %s
-    (*(void (**)(void))(size)%#x)();
+    volatile size handoff[12];  // Whose stores need no wide registers, which nobody has allowed yet
+    handoff[10] = %#x; handoff[11] = %#x;
+    (*(void (**)(const volatile size*, const void*))(size)%#x)(handoff, 0);
     return 0;
 }
 '''
@@ -66,7 +71,7 @@ def image(bits, parts, form=NEW, core=None, size=SIZE, end=FOUR_GB):
     """A volume whose code is made for this end. Each part is a (GUID, name, source) of a module, or the bytes of a
     whole file. The core comes last, as in the boot volume of a board"""
     files, at = [], 0x48
-    sources = [*parts, (CORE, 'PeiCore', core or _source('pei.h') + FORMS[form] + _source('core.h'))]
+    sources = [*parts, (CORE, 'PeiCore', core or core_source(form))]
     for part in sources:
         at += -at % 8
         if isinstance(part, bytes):
@@ -74,7 +79,8 @@ def image(bits, parts, form=NEW, core=None, size=SIZE, end=FOUR_GB):
         else:
             guid, name, source = part
             code = terse_at(source, bits, end - size + at + HEADERS)
-            files.append(images.file(guid, {CORE: PEI_CORE, SEC: SEC_CORE}.get(guid, images.PEIM), images.sections(
+            kind = {CORE: PEI_CORE, OTHER_CORE: PEI_CORE, SEC: SEC_CORE}.get(guid, images.PEIM)
+            files.append(images.file(guid, kind, images.sections(
                 images.section(images.TE, code), *([images.name(name)] if name else []))))
         at += len(files[-1])
     return images.volume(files, size)
@@ -116,14 +122,20 @@ def _reset_parts(end, entries, bits):
         RESET: bytes.fromhex('E98DFF')}  # To RESET_CODE
 
 
-def sec_image(body, parts=(), bits=32, end=FOUR_GB):
+def core_source(form, knows_itself=True):
+    return '%s%s#define KNOWS_ITSELF %d\n%s' % (_source('pei.h'), FORMS[form], knows_itself, _source('core.h'))
+
+
+def sec_image(body, parts=(), bits=32, end=FOUR_GB, form=NEW, core=CORE):
     """An image that a processor can start from. Its SEC core has this body, and hands over to the PEI core then. With
-    another end all code is made for a copy of the image that ends there"""
-    content = bytearray(image(bits, [*parts, (SEC, 'SecCore', SEC_SOURCE % (body, end - ENTRIES))], end=end))
+    another end all code is made for a copy of the image that ends there. `form` is the only one in which the PEI core
+    can start"""
+    content = bytearray(image(bits, [*parts, (SEC, 'SecCore', SEC_SOURCE % (
+        body, end - SIZE, CACHE, end - ENTRIES))], form, end=end))
     flash = Flash(bytes(content))
     entries = {kind: loader.load(flash.code(address)).entry
-               for volume in flash.volumes for address, _, kind in flash.files(flash.base + volume)
-               if kind in (PEI_CORE, SEC_CORE)}
+               for volume in flash.volumes for address, guid, kind in flash.files(flash.base + volume)
+               if guid in (core, SEC)}
     for before, part in _reset_parts(end, entries, bits).items():
         content[len(content) - before:len(content) - before + len(part)] = part
     return bytes(content)

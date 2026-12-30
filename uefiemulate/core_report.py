@@ -2,24 +2,27 @@
 """What pei-core tells about the PEI core of an image, as text for people and as a stream in UTEF for programs"""
 import collections
 
-from uefiemulate import compare, core, guids, report
+from uefiemulate import compare, core, guids, report, sec_report
 from uefiemulate.core import IN_FLASH, IN_MEMORY
 from uefiemulate.machine import Ending
 from uefiemulate.report import MAIN
 
+GUESSED = 'made-up-handoff', 'guess', 'without-guess', 'no-guess'  # Messages about what nobody knows
 
-def as_text(run, setup):
-    """What the core of the original did, and what was not its own work"""
+
+def as_text(run, setup, missing=None):
+    """What the core of the original did, and what was not its own work. `missing` is that of the SEC code before it"""
     lines = ['Original: %d modules started, %s, %s, ended: %s' % (
         len({guid for guid, _ in run.started}), 'memory installed' if run.has_memory else 'no memory',
         compare.boot_mode_text(run.boot_mode), compare.ending_text(run))]
+    lines += [text for _, text in (_about_handoff(setup), *sec_report.about_guess(missing))]
     lines += [text for _, text, _ in _changes(run, setup)]
     if run.made_up:
         lines.append('Made up: %d registers and other things, which --log names' % len(run.made_up))
     return '\n'.join(lines)
 
 
-def as_stream(image, exit_code, ran, said=()):
+def as_stream(image, exit_code, ran, missing=None, said=()):
     """`ran` is the (Run, Flash, Setup) of the core, or None if it didn't come to an end. `said` has the messages about
     the whole image. They come before all that the run left, as the end of a stream that is too long is cut off"""
     lines = list(said)
@@ -28,8 +31,17 @@ def as_stream(image, exit_code, ran, said=()):
         modules, numbers, rest = _lines(run, flash)
         about = [report.message(code, text, **more) for code, text, guid in _changes(run, setup) for more in
                  [{'module': number} for number in numbers.get(guid, [])] or [{}]]
-        lines = [*modules, *lines, *about, *rest]
+        before = [report.message(code, text, 'warning' if code in GUESSED else 'info')
+                  for code, text in (_about_handoff(setup), *sec_report.about_guess(missing))]
+        lines = [*modules, *lines, *before, *about, *rest]
     return report.stream_of(image, lines, exit_code)
+
+
+def _about_handoff(setup):
+    """The (code, sentence) of what the core started with"""
+    if setup.form == core.LEFT:
+        return 'handoff', 'Handoff: what the SEC code of the image left'
+    return 'made-up-handoff', 'Handoff: made up' + (', as ' + setup.why if setup.why else '')
 
 
 def _changes(run, setup):

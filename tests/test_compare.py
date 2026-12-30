@@ -98,6 +98,23 @@ class Answers(unittest.TestCase):
         self.assertLess(len(found.reasons), 10)
         self.assertIn("34 more modules don't start", '\n'.join(found.reasons))
 
+    def test_a_run_that_was_given_up(self):
+        """That is a limit of the emulator. Only what is different before it counts"""
+        end = Ending(GIVEN_UP, 0, 0x1000, 'it wrote to registers in more than 5 pages')
+        short = dict(ending=end, started=[(ONE, 'flash')], returned=[], codes=[(0x80, 1)], has_memory=False)
+        self.check(compare.NO_ANSWER, 'it was given up: it wrote to registers', self.all_read(**short))
+        self.check(compare.NO_ANSWER, 'the original was given up: it wrote', self.all_read(), run(**short))
+        self.check(compare.DIFFERENT, 'port 80h', self.all_read(**{**short, 'codes': [(0x80, 7)]}))
+        self.check(compare.SAME, '', self.all_read(**short), run(**short))
+
+    def test_the_time_was_over_behind_the_sec_code(self):
+        """Nobody knows then what the difference before the core means, and a control can't tell either"""
+        before = compare.Answer(compare.NO_ANSWER, ['another write'], [], True)
+        late = compare.Answer(compare.NO_ANSWER, ['the time of a run was over'], ['a place'])
+        found = compare.with_sec(late, before)
+        self.assertEqual((found.word, found.differs, found.places), (compare.NO_ANSWER, None, ['a place']))
+        self.assertEqual(found.reasons, ['in the SEC code: another write', 'the time of a run was over'])
+
     def test_name_that_could_be_mistaken_for_an_answer(self):
         """The image chooses the names, so nothing in them can begin a line or act on a terminal"""
         name = 'Verifier\nnew.bin: SAME\x1b[8m' + 'x' * 5000
@@ -514,9 +531,9 @@ class Command(unittest.TestCase):
         given = original, '--leave-out', ONE, '--memory-at', TWO
         seen, real = [], command.core.Core.__init__
 
-        def init(runner, image, *arguments):
+        def init(runner, image, *arguments, **more):
             seen.append(image)
-            real(runner, image, *arguments)
+            real(runner, image, *arguments, **more)
         with mock.patch.object(command.core.Core, '__init__', init):
             code, out, errors = self.run_it(*given, '--flip', '%X' % (self.PLACE + 3), '--changed', changed,
                                             '--flip', '%Xh' % unread)
@@ -743,9 +760,9 @@ class Command(unittest.TestCase):
         places = [x for i in range(3) for x in ('--flip', '%X' % (self.PLACE + i))]
         limits, start = [], core.Core.__init__
 
-        def init(runner, image, options, *arguments):
+        def init(runner, image, options, *arguments, **more):
             limits.append(options.until)
-            start(runner, image, options, *arguments)
+            start(runner, image, options, *arguments, **more)
         for more, count in (([], 4), (['--total-seconds', '300'], 1)):
             limits.clear()
             with mock.patch.object(core.Core, '__init__', init):
