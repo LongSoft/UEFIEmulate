@@ -21,7 +21,8 @@ MAX_FILE_SIZE = 0xFFFF00  # What a file in a volume can hold, behind its headers
 # content is what lies in memory from the address base on. file is the address of the file's first byte, which is behind
 # the base for a TE file, and entry is one too. is_fixed says that it can't be anywhere else, and is_flat that the file
 # lies in memory as it is, so it can run in flash. subsystem is the kind of module that it says to be
-Module = collections.namedtuple('Module', 'content base file entry bits is_te is_fixed is_flat subsystem')
+# at_entry is how many bytes there are from the entry to the end of what the file has of its section
+Module = collections.namedtuple('Module', 'content base file entry bits is_te is_fixed is_flat subsystem at_entry')
 
 
 class DamagedModule(ValueError):
@@ -195,5 +196,7 @@ def load(data, address=None):
             _relocate(content, headers.relocations, base - headers.base)
     except struct.error:
         raise DamagedModule('it ends in the middle of its headers') from None
-    return Module(bytes(content), base, base + headers.moved, base + headers.entry, headers.bits, headers.is_te,
-                  headers.is_fixed, is_flat, headers.subsystem)
+    entry = headers.entry
+    ends = [address + size for address, _, size, _ in headers.sections if address <= entry < address + size]
+    return Module(bytes(content), base, base + headers.moved, base + entry, headers.bits, headers.is_te,
+                  headers.is_fixed, is_flat, headers.subsystem, max(ends, default=len(content)) - entry)

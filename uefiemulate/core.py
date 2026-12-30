@@ -498,14 +498,16 @@ def _module(code):
 
 def _placed(code, own, address, here):
     """The (start, size) of a module whose entry is at this address with these first bytes, or None. A core need not
-    have changed the addresses in it. What was left out of a TE file is at no address, and another file can be there"""
+    have changed the addresses in it. What was left out of a TE file is at no address, and another file can be there.
+    Behind the code, a file can have other bytes than the zeros of the loaded module"""
     start = own.entry - own.base
+    end = start + min(SAME_CODE, own.at_entry)
     contents = [own.content]
     try:
         contents.append(loader.load(code, address - start).content)
     except loader.DamagedModule:
         pass
-    if any(here.startswith(content[start:start + SAME_CODE]) for content in contents):
+    if any(here.startswith(content[start:end]) for content in contents):
         return address - own.entry + own.file, own.base + len(own.content) - own.file
     return None
 

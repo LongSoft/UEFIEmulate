@@ -105,6 +105,15 @@ class Starts(Core):
             self.assertEqual(run.started, [(ONE, 'flash'), (TWO, 'flash'), (THREE, 'memory'), *[(ONE, 'flash')] * 3])
             self.assertEqual([guid for guid, _ in run.returned], [ONE, TWO, ONE, ONE, ONE, THREE])
 
+    def test_an_entry_near_the_end_of_the_code(self):
+        """What fills the rest of the file up to the next section belongs to neither of them"""
+        parts = [self.module(ONE, 'Short', 'return number - 5;', 'static volatile size number = 5;'),
+                 self.module(TWO, 'MemoryInit'),
+                 self.module(THREE, 'Shorter', 'return number;', 'static volatile size number;')]
+        for _, run in self.runs(parts, core.Setup(training=TWO)):
+            self.assertEqual(run.started, [(ONE, 'flash'), (TWO, 'flash'), (THREE, 'memory')])
+            self.assertEqual(run.returned[0], (ONE, 0))
+
     def test_a_copy_of_code_in_memory(self):
         """Newer cores copy whole volumes to memory, so code can run there although the entry in front of it never did.
         It is known by its bytes, also beside another module with much of the same code"""
