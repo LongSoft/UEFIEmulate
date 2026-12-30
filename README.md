@@ -330,7 +330,8 @@ image's own order, on a board without a chipset:
 
 - **Registers** in memory, of PCI devices and MSRs keep what is written to them, and are 0 before that. Ports are
   always 0. This is also so where nothing is at an address, as no board tells the code about that. Only timers, the
-  clock, serial ports and the few MSRs that a reset sets have other values.
+  clock, serial ports and the few MSRs that a reset sets have other values. The bit that starts a message to another
+  part of an Intel chipset (PCI register D8h of 0:1F.1) is 0 again at once.
 - **The cache** is memory as soon as the code has set it up for that and switched it on. The only other memory is that
   for old programs, from C0000h to 1 MB, unless the SEC core is made for an address in memory. The security processor of
   some boards with a processor of AMD copies the flash there first, and `sec` starts in such a copy then. What is read

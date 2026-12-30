@@ -34,6 +34,11 @@ HAS_AVX, IS_ALLOWED, ALLOWED_IN_CR4 = 5 << 26, 1 << 27, 1 << 18
 # The function that lists the caches. The engine has none of the third level, and code looks for one without an end
 CACHES, THIRD_LEVEL, THIRD_LEVEL_CACHE = 4, 3, (0x1C163, 0x3C0003F, 0x1FFF, 6)  # 8 MB, shared by all cores
 PCI_ADDRESS, PCI_DATA, PCI_ENABLED = 0xCF8, range(0xCFC, 0xD00), 1 << 31
+# {number of a PCI register: bits that code sets to start something, and that the hardware clears when it is done}. This
+# is the way to all other parts of the chipset on Intel's boards. A register of the first bus is also in memory, where
+# all of them begin at a multiple of 256 MB in the upper half
+STARTED = {0xF9D8: 1}
+FIRST_BUS, BUSES = 1 << 20, 1 << 28
 # The first processor of the board with its interrupt controller, and which MTRRs there are: 10 for any range
 RESET_MSRS = {0x1B: 0xFEE00900, 0xFE: 0x50A}
 RANGES, IN_USE, KEEPS_WRITES = range(0x200, 0x220), 1 << 11, 6  # MTRRs, in pairs of a base with a type and a mask
@@ -289,6 +294,11 @@ class Board(Machine):
         return self.bits == 64 and number in ENGINE_MSRS
 
     def _keep(self, values, number, name, value, size):
+        register = number if values is self.pci else _pci_number(number) if values is self.memory else 0
+        done = value & STARTED.get(register, 0)
+        if done:
+            self.make_up(name)
+            value &= ~done
         if values is self.msrs:
             kept, new = self._kept_msrs, {number: value}
             if self._is_of_engine(number):
@@ -512,6 +522,13 @@ def _content_of(contents, page):
         if start <= page < start + len(content):
             return content[page - start:page - start + PAGE].ljust(PAGE, b'\0')
     return EMPTY
+
+
+def _pci_number(address):
+    """The number of the PCI register that is at this address in memory, if there can be one of the first bus, or 0"""
+    place = address % BUSES
+    is_there = FOUR_GB // 2 <= address < FOUR_GB and place < FIRST_BUS and not place & 0xF00
+    return place >> 4 & 0xFF00 | place & 0xFF if is_there else 0
 
 
 def pci_name(number):

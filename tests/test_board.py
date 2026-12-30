@@ -164,6 +164,18 @@ class Registers(BoardTest):
         self.assertGives(0x33, 'out32(0xCF8, 0x80000060); return in(0xCFE);',
                          lambda board: board.pci.update({0x60: 0x44332211}))
 
+    def test_a_bit_that_starts_something(self):
+        """The hardware clears it when it is done. Code sees it by a port, or in one of the usual places in memory"""
+        self.assertGives(0x7F06, """
+    out32(0xCF8, 0x8000F9D8); out16(0xCFC, 0x7F07); while (in16(0xCFC) & 1) {}
+    return in16(0xCFC);""")
+        self.assertEqual(list(self.board.made_up), ['PCI register D8h of 0:1Fh.1'])
+        self.assertGives(0x7F06, 'R16(0xF00F90D8) = 0x7F07; while (R8(0xF00F90D8) & 1) {} return R16(0xF00F90D8);')
+        self.assertEqual(list(self.board.made_up), ['memory at F00F90D8h'])
+        self.assertGives(7, 'R8(0xF00F90D4) = 7; return R8(0xF00F90D4);')
+        self.assertGives(1, 'R8(0xF00F90D8) = 1; return R8(0xF00F90D8);',
+                         lambda board: board.memory.update({0xF00F90D8: 1}))
+
     def test_other_ports_keep_nothing(self):
         self.assertGives(0, 'out(0x71, 5); return in(0x71);')
 
