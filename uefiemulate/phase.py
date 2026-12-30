@@ -9,7 +9,7 @@ import re
 import uuid
 
 from uefiemulate import loader
-from uefiemulate.flash import FOUR_GB, Flash
+from uefiemulate.flash import FOUR_GB, VISIBLE, Flash
 from uefiemulate.machine import FUNCTIONS, PAGE, Machine, with_patience
 
 SUCCESS, LOAD_ERROR, INVALID_PARAMETER, UNSUPPORTED, BAD_BUFFER_SIZE, BUFFER_TOO_SMALL = 0, 1, 2, 3, 4, 5
@@ -188,7 +188,13 @@ class Phase:
     # What of the image was read
 
     def _watched_places(self):
-        """The (start, end) in memory of what the user wants to know about"""
+        """The (start, end) in memory of what the user wants to know about, without what is behind registers there"""
+        found = [(max(start, first), min(end, last)) for start, end in self._wanted_places()
+                 for first, last in VISIBLE]
+        return [one for one in found if one[0] < one[1]]
+
+    def _wanted_places(self):
+        """The same for the whole flash"""
         flash, wanted = self.flash, self.options.reads
         if wanted is True:
             wanted = [(flash.place, flash.place + len(flash.image))]

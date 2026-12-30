@@ -9,6 +9,7 @@ FOUR_GB = 1 << 32
 MAX_SIZE = 0x4000000  # More of it would lie over the registers of the chipset
 # The interrupt controllers, the timer and the security processor have their registers here, over any flash
 REGISTERS, REGISTERS_END = 0xFEC00000, 0xFEF00000
+VISIBLE = (0, REGISTERS), (REGISTERS_END, FOUR_GB)  # Where the flash can be seen, by (start, end)
 FIRST_INSTRUCTION = FOUR_GB - 16  # Where the processor starts
 
 

@@ -776,6 +776,14 @@ class Reads(Pei):
             for result in self.results('return *(volatile u32*)(size)0x%Xu & 0;' % address, image=image, reads=True):
                 self.assertEqual((result.ending.kind, result.reads), ('returned', found), result.ending.reason)
 
+    def test_registers_over_a_large_flash(self):
+        """What is read there is no part of the image, which goes on behind them"""
+        image = flash()
+        image = bytes(0x1800000 - len(image)) + image
+        for address, found in ((0xFEE00020, []), (0xFEBFFFFC, [(0xFEBFFFFC - (FOUR_GB - len(image)), 4, '')])):
+            for result in self.results('return *(volatile u32*)(size)0x%Xu & 0;' % address, image=image, reads=True):
+                self.assertEqual((result.ending.kind, result.reads), ('returned', found), result.ending.reason)
+
     def test_some_places(self):
         """Then only those are watched. One can be outside of what is at an address"""
         image = bytes(0x120) + flash()
