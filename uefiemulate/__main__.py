@@ -182,7 +182,8 @@ def seconds(text):
 
 
 def parser():
-    top = Parser(prog='uefiemulate', description='Runs single UEFI modules on an emulated processor.')
+    top = Parser(prog='uefiemulate', description='Runs single UEFI modules, or the SEC and PEI code of an image, on an '
+                                                 'emulated processor.')
     top.add_argument('--version', action='version', version='UEFIEmulate %s with Unicorn %s' % (
         uefiemulate.__version__, unicorn.__version__))
     kinds = top.add_subparsers(dest='kind', required=True, metavar='KIND', parser_class=Parser)
