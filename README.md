@@ -1,14 +1,17 @@
 # UEFIEmulate
 
-Runs single UEFI modules on an emulated processor, and tells what they did. It is made for looking into a module
-without a board, and for asking the code of a firmware what it thinks about a changed image.
+Runs code of a UEFI firmware on an emulated processor, and tells what it did: a single module, the PEI core, or the SEC
+code. It is made for looking into a module without a board, and for asking the code of a firmware what it thinks about a
+changed image.
 
-PEI modules, DXE drivers and SMM drivers work, 32-bit and 64-bit ones. The SMI handlers that an SMM driver registers are
-listed, and called only when the command asks for one with `--smi`.
+| Command | What it runs |
+|---|---|
+| `sec` | the [SEC code](#the-sec-code) of an image: all that the processor runs from its reset to the start of the PEI core. Only 32-bit SEC cores work |
+| `pei-core` | the [PEI core](#the-pei-core) of an image, which starts the PEI modules of the image by itself |
+| `pei`, `dxe`, `smm` | a [single module](#running-a-module): a PEI module, a DXE driver or an SMM driver, 32-bit or 64-bit. The SMI handlers that an SMM driver registers are listed, and called only when the command asks for one with `--smi` |
 
-It can also run the PEI core of an image, which starts the modules of the image by itself, and compare what it does with
-a changed copy of the image, see [Comparing images](#comparing-images). The same works for the SEC code, which is what
-the processor runs before that. It doesn't start a whole firmware or an operating system. QEMU does that.
+All but `smm` can also run a changed copy of the image, and say if the firmware takes another way with it, see
+[Comparing images](#comparing-images). None of them starts a whole firmware or an operating system. QEMU does that.
 
 ## Installing
 
@@ -278,7 +281,30 @@ see below. Without `--changed` the exit code is 0 if the core got its memory, an
 ### The SEC code
 
 The SEC code is what a processor runs from its reset to the start of the PEI core. It can check volumes before the PEI
-core has them. `sec` runs all of it, in the image's own order, on a board without a chipset:
+core has them, and only `sec` shows such a check:
+
+```
+.venv/bin/python -m uefiemulate sec bios.bin
+.venv/bin/python -m uefiemulate sec bios.bin --flip 63
+```
+
+The first command tells whether the SEC code comes to the PEI core, and the codes that it shows at port 80h. If it
+doesn't come there, the output has the reason and what was written last. The second command does the same, and then runs
+a copy of the image whose byte at 63h is changed. If the SEC code checks this byte, the output can look like this:
+
+```
+Original: hands over to PeiCore 00000000-0000-4000-8000-0000000000C0, at FFFC2E5Ch
+Port 80h: 1 2
+Byte 63h flipped: DIFFERENT
+  it does not hand over to the PEI core: it is in an endless loop, at FFFC11E4h
+  before that it writes 4C6F6F70h to port E8h
+  port 80h shows nothing more instead of 2h
+  1 changed byte at 63h, read by the SEC code
+```
+
+The image has to have the code for the reset at its end, as the image of a whole flash mostly has.
+[Running a module](#running-a-module) says which part of it is at an address. `sec` runs all of the SEC code, in the
+image's own order, on a board without a chipset:
 
 - **Registers** in memory, of PCI devices and MSRs keep what is written to them, and are 0 before that. Ports are
   always 0. This is also so where nothing is at an address, as no board tells the code about that. Only timers, the
@@ -301,7 +327,8 @@ image for this.
 
 If the original doesn't come to its PEI core, no changed image has an answer. Mostly the code waits for hardware then,
 and the output says for what. A line such as "it waits for PCI register F0h of 1:1Dh.1" is a reason to try
-`--pci 1:1D.1:F0=80`, with each bit that the code can wait for.
+`--pci 1:1D.1:F0=80`, with each bit that the code can wait for. Some code checks something only if a register says
+so, as with [the PEI core](#the-pei-core), and needs the value of this register too.
 
 An error can come behind a delay of minutes. So the run of a changed image ends when it looked at the hardware ten times
 as often as the original, and at least a million times. This is the same on every computer. The answer is DIFFERENT if
@@ -339,12 +366,13 @@ The emulator can't know what a board would answer. A register that nobody gave a
 nobody installed isn't found, and a service that isn't written yet returns an error. What CPUID says comes from the
 engine if `--cpuid` doesn't give it, and random numbers always do. Each of these is in the output, as "Made up" or "Not
 found". A module can take another way because of them, so look at these lines before you believe a result. After 300
-names the rest is counted together, as "other places".
+names the rest is counted together, as "other places". `sec` and `pei-core` only print how many there are, and `--log`
+names them.
 
-For DXE and SMM drivers, for a PEI core, and for PEI modules with `--hardware`, some registers have a value that fits a
-board better than 0. They are "Made up" too: the timers at ports 408h, 508h, 808h and 1808h, at port 42h and at
-FED00000h go on, the serial ports at 3FDh and 2FDh are always ready, and the MSRs C0010064h to C001006Bh give the clock
-of the processor. A value from the command line goes before all of these.
+For DXE and SMM drivers, for the SEC code and a PEI core, and for PEI modules with `--hardware`, some registers have a
+value that fits a board better than 0. They are "Made up" too: the timers at ports 408h, 508h, 808h and 1808h, at port
+42h and at FED00000h go on, the serial ports at 3FDh and 2FDh are always ready, and the MSRs C0010064h to C001006Bh give
+the clock of the processor. A value from the command line goes before all of these.
 
 A known GUID has its name in brackets behind it, such as `Not found: PPI 7408D748-FC8C-4EE6-9288-C4BEC092A410
 (EfiPeiMasterBootModePpiGuid)`. The names come from `uefiemulate/guids.csv`, a copy of UEFITool's `common/guids.csv`. A
@@ -353,11 +381,13 @@ driver has the name that the image gives it. With `--utef` there is only the GUI
 With `--log`, the first use of a register names the instruction, but for a register in memory only the start of the code
 around it: "first used in the code from".
 
-Some things are different from a board without a line in the output:
+Some things are different from a board without a line in the output. What this list says about HOBs, notifications, the
+order of volumes and PCI registers isn't for `sec`, which has [a board of its own](#the-sec-code):
 
 - **The list of HOBs** of a PEI module has only its first one, for the handoff, and with `--volume-hobs` those of the
   volumes. HOBs about memory and the processor are missing.
-- **Control registers** and the descriptor tables are the ones of the engine.
+- **Control registers** and the descriptor tables are the ones of the engine. With `sec` the control registers start
+  with the values of a reset.
 - **Notifications** run as the PEI core runs them. One whose PPI nobody installs runs at the end, with a stand-in,
   or with `--installed-only` not at all.
 - **Volumes** come in the order of the PEI core: first the one that the processor starts from, then the others.
