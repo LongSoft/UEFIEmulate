@@ -32,10 +32,11 @@ HANDED_OVER = 'handed over'  # The kind of an ending: the PEI core starts, at th
 # image, or is None if nobody asked for it, and looks is how often a register was read. left and before say what the
 # code left in memory, as Board.left() gives it, stack is the address of what is on top of the stack then, and lowest
 # that of the deepest call that anybody knows of. registers has the wide ones of the processor, and code the (address,
-# size) of all that ran, and asked the (kind, number) of the first registers whose values were made up
+# size) of all that ran, and asked the (kind, number) of the first registers whose values were made up. file is the
+# address of the file of the SEC core, or None if the image has none any more
 Run = collections.namedtuple('Run', 'ending core names codes codes_left writes last written reads made_up seconds '
-                                    'looks left before stack lowest registers code all_codes way asked',
-                             defaults=((),))
+                                    'looks left before stack lowest registers code all_codes way asked '
+                                    'file', defaults=((), None))
 # How a board starts with an image, and with each changed copy of it, as no board asks the image for this. flash_end is
 # where the flash ends in the image, and distance how far from the flash its copy is where the processor starts, or 0.
 # entries has {address: GUID} of the PEI cores, and names is that of a Run. loops has the addresses where runs were
@@ -69,6 +70,7 @@ class Sec(hardware.Hardware, phase.Phase):
                     name = file_name(self.flash.image, address - self.flash.base, self.flash.system(address))
                     if name:
                         self.names[guid] = name
+        self._file = found[SEC_KIND][-1][0] if found[SEC_KIND] else None  # That nearest to where the processor starts
         self._distance = setup.distance if setup else self._find_distance(found[SEC_KIND])
         entries = [(self._entry_of(address), guid) for address, guid in found[CORE_KIND]]
         self._entries = {entry: guid for entry, guid in entries if entry}
@@ -83,7 +85,7 @@ class Sec(hardware.Hardware, phase.Phase):
         """How far from the flash the copy of it is where the SEC code runs. Raises NoSec if there is none that can"""
         if not cores:
             raise NoSec('the image has no SEC core in a volume that the processor sees')
-        address, guid = cores[-1]  # The last one is nearest to where the processor starts
+        address, guid = cores[-1]
         try:
             bits, wanted = loader.made_for(self.flash.code(address) or b'')  # Nobody loads it before it runs
         except loader.DamagedModule as error:
@@ -153,7 +155,7 @@ class Sec(hardware.Hardware, phase.Phase):
         return Run(ending, self._core, dict(self.names), list(self.codes), self.codes_left, self._writes,
                    tuple(self._last), self._written, self._reads(), dict(machine.made_up), seconds, machine.looks,
                    *machine.left(), stack, lowest, machine.wide_registers(), frozenset(self._code), self._all_codes,
-                   self._way, tuple(machine.asked))
+                   self._way, tuple(machine.asked), self._file)
 
     def _newcomer(self, address, size):
         """Notes code that runs for the first time, and how deep in calls that is"""

@@ -4,11 +4,13 @@ import io
 import os
 import tempfile
 import unittest
+import uuid
 from unittest import mock
 
 import firmware
 import images
 import modules
+import schema
 from uefiemulate import __main__ as command
 from uefiemulate import board, changed, compare, loader, machine, missing, phase, report, sec, sec_report
 from uefiemulate.flash import FOUR_GB, Flash
@@ -639,6 +641,70 @@ class Command(unittest.TestCase):
                 code, out, errors = self.run_it(*arguments)
                 self.assertEqual((code, out), (1, ''))
                 self.assertIn(reason, errors)
+
+    def test_an_image_alone_with_utef(self):
+        code, ((start, *lines, end),) = schema.output('sec', self.file('original.bin', self.image))
+        self.assertEqual((code, end), (0, {'kind': 'end', 'exit': 'done', 'exit_code': 0}))
+        self.assertEqual((start['content'], start['image']), ('run', report.described(self.image)))
+        module, = (line for line in lines if line['kind'] == 'module')
+        self.assertEqual((module['id'], module['role'], module['text'], module['item']['guid']),
+                         (1, 'main', 'SecCore', firmware.SEC))
+        place, = module['item']['place']
+        self.assertEqual(self.image[place['at']:place['at'] + 16], uuid.UUID(firmware.SEC).bytes_le)
+        found, = (line for line in lines if line.get('code') == 'hands-over')
+        self.assertRegex(found['text'], r'^Hands over to PeiCore %s, at \w{8}h$' % firmware.CORE)
+        self.assertEqual((found['module'], found['x-guid']), (1, firmware.CORE))
+        self.assertRegex(found['x-address'], '^0xf[0-9a-f]{7}$')
+        self.assertEqual([line['value'] for line in lines if line['kind'] == 'code'], ['0x1', '0x2'])
+        self.assertEqual([line for line in lines if line['kind'] == 'call'], [])
+
+    def test_changed_images_with_utef(self):
+        bad = firmware.with_byte(self.image, self.at + 3)
+        no_core = bytearray(self.image)  # Without a SEC core, for all who look at the types of files
+        no_core[self.image.index(uuid.UUID(firmware.SEC).bytes_le) + 18] = images.RAW
+        no_core = bytes(no_core)
+        paths = [self.file('bad.bin', bad), self.file('none.bin', no_core)]
+        code, found = schema.output('sec', self.file('original.bin', self.image), '--changed', paths[0],
+                                    '--changed', paths[1], '--flip', '%X' % (self.at + 0x35))
+        self.assertEqual(code, 2)
+        self.assertEqual([lines[0]['image'] for lines in found],
+                         [report.described(one) for one in (
+                             self.image, bad, no_core, firmware.with_byte(self.image, self.at + 0x35, 0xFF))])
+        self.assertEqual([lines[-1]['exit_code'] for lines in found], [0, 2, 3, 3])
+        self.assertEqual(schema.texts(found[1], 'different'), [paths[0] + ': DIFFERENT'])
+        self.assertEqual([('item' in line, 'text' in line) for lines in found for line in lines
+                          if line['kind'] == 'module'], [(True, True), (True, True), (False, False), (True, True)])
+        call, = (line for line in found[1] if line['kind'] == 'call')
+        self.assertEqual((call['module'], call['what'], call['ending'], call['reason']),
+                         (1, 'entry', 'loop', 'it is in an endless loop'))
+        self.assertEqual(schema.texts(found[1], 'hands-over'), [])
+        self.assertIn('4C6F6F70h to port E8h', schema.texts(found[1], 'last-writes')[0])
+        self.assertEqual(len(schema.texts(found[3], 'no-answer')), 1)
+
+    def test_a_guess_with_utef(self):
+        """Each stream says that the run has a guess, as the program that reads it can look at one of them alone"""
+        original = self.file('original.bin', firmware.sec_image(PCI_READY))
+        code, found = schema.output('sec', original, '--flip', '%X' % (self.at + 0x35))
+        self.assertEqual([schema.texts(lines, 'guess') for lines in found],
+                         [['Guess: --pci 1:1D.1:F0=80, found in 1 run']] * 2)
+        self.assertRegex(schema.texts(found[0], 'without-guess')[0], '^Without it: does not hand over .*F0h of 1:1Dh.1')
+        _, (lines,) = schema.output('sec', self.file('bad.bin', firmware.sec_image('in(0x1234); ' + FAILS)))
+        self.assertRegex(schema.texts(lines, 'no-guess')[0], '^Guess: none, as ')
+        self.assertIn('port 1234h', [line['text'] for line in lines if line['kind'] == 'made-up'])
+
+    def test_a_run_that_was_given_up_with_utef(self):
+        """The format has no word for that ending, but one for all limits"""
+        path = self.file('original.bin', firmware.sec_image(
+            'for (u32 at = 0x80000000; ; at += 0x100) { out(0xCF8, at); out(0xCFC, 1); }'))
+        with mock.patch.object(board, 'MOST_REGISTERS', 0x10000):
+            code, (lines,) = schema.output('sec', path)
+        self.assertEqual((code, [line['ending'] for line in lines if line['kind'] == 'call']), (3, ['limit']))
+
+    def test_no_time_with_utef(self):
+        with mock.patch.object(command.sec.Sec, 'run', side_effect=machine.AllOver(None)):
+            code, found = schema.output('sec', self.file('original.bin', self.image), '--flip', '0')
+        self.assertEqual((code, len(found)), (3, 2))
+        self.assertEqual([len(schema.texts(lines, 'no-answer')) for lines in found], [1, 1])
 
     def test_the_time_for_all(self):
         original = self.file('original.bin', self.image)

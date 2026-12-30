@@ -619,16 +619,10 @@ class Command(unittest.TestCase):
         self.assertIn('%s: NO ANSWER\n  %s\n%s: SAME\n' % (paths[1], reason, paths[2]), out)
 
     def streams(self, *arguments):
-        """(exit code, [the lines of each stream]). Each fits the format, and its places are those of its image"""
-        out, errors = io.TextIOWrapper(io.BytesIO(), encoding='utf-8'), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
-            code = command.main(['pei-core', *arguments, '--utef'])
-            out.flush()
-        self.assertEqual(schema.faults(out.buffer.getvalue()), [])
-        return code, schema.streams(out.buffer.getvalue())
+        return schema.output('pei-core', *arguments)
 
     def texts(self, lines, code):
-        return [line['text'] for line in lines if line['kind'] == 'message' and line['code'] == code]
+        return schema.texts(lines, code)
 
     def test_an_image_alone_with_utef(self):
         code, ((start, *lines, end),) = self.streams(self.file('original.bin', self.image))

@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Checks streams against the schema of UTEF"""
+import contextlib
+import io
 import json
 import os
 import re
 
+from uefiemulate import __main__ as command
 from uefiemulate import utef, utef_fields
 
 with open(os.path.join(os.path.dirname(utef_fields.__file__), 'utef.schema.json'), 'rb') as f:
@@ -21,6 +24,21 @@ def streams(content):
             lines.clear()
     assert not lines, 'the last stream has no end'
     return found
+
+
+def output(*arguments):
+    """(exit code, [the lines of each stream]) of a command. The streams have to fit the format"""
+    out = io.TextIOWrapper(io.BytesIO(), encoding='utf-8')
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = command.main([*arguments, '--utef'])
+        out.flush()
+    assert not faults(out.buffer.getvalue()), faults(out.buffer.getvalue())
+    return code, streams(out.buffer.getvalue())
+
+
+def texts(lines, code):
+    """What the messages of a stream with this code say"""
+    return [line['text'] for line in lines if line['kind'] == 'message' and line['code'] == code]
 
 
 def faults(content):

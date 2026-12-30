@@ -351,9 +351,10 @@ the code showed other codes or wrote to other registers up to there, and else th
 | `--pci BUS:DEVICE.FUNCTION:REGISTER=VALUE` | the value of a PCI register behind the ports CF8h and CFCh, such as `--pci 0:1F.0:A0=80`. All of these are hexadecimal. Registers of PCI devices that are in memory need `--memory` |
 | `--seconds N` | how long each run may take, 60 if not given |
 | `--total-seconds N` | how long all runs may take together, as for the PEI core |
+| `--utef` | [streams for programs](#streams-for-programs) |
 
 The SEC core has to be a 32-bit one, and the PEI core has to run where it is in the flash, or in the copy of that.
-Without `--changed` the exit code is 0 if the PEI core starts, and 3 if not. There is no `--utef` for it yet.
+Without `--changed` the exit code is 0 if the PEI core starts, and 3 if not.
 
 ### Streams for programs
 
@@ -370,6 +371,11 @@ A stream of `pei-core` has the modules that started, what they returned, the cod
 module that was left out or replaced has a message with the code `left-out` or `replaced`. Its call returned success
 only because the emulator said so. `x-starts` of a module says if it started in the `flash`, in `memory` or in both. A
 module that only packed data has is at no place that is known, and its GUID is in `x-guid`.
+
+A stream of `sec` has the SEC core as its only module, and the codes. If the PEI core starts, that is a message with the
+code `hands-over`, whose `x-guid` and `x-address` say which core it is and where it starts. Any other end is a `call`,
+with what was written last in a message with the code `last-writes`. If the original needs a guess, each stream has it
+in a message with the code `guess`. The stream of an image without a SEC core that could be found has no `item` for it.
 
 ## What the result means
 

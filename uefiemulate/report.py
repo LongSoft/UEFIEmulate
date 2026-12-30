@@ -4,6 +4,7 @@ import hashlib
 
 import uefiemulate
 from uefiemulate import dxe, events, guids, pei, smm, statuses, utef
+from uefiemulate.board import GIVEN_UP
 
 RETURNED, WRONG, ENDED_OTHERWISE = 0, 1, 2  # Exit codes
 NO_ANSWER = 3  # If no changed image is different, and one has no answer
@@ -233,7 +234,8 @@ def _hex(value):
 
 
 def call_line(what, ending, bits, module=MAIN, **more):
-    line = {'kind': 'call', 'module': module, 'what': what, 'ending': ending.kind, **more}
+    kind = 'limit' if ending.kind == GIVEN_UP else ending.kind  # The format has one word for all limits
+    line = {'kind': 'call', 'module': module, 'what': what, 'ending': kind, **more}
     if ending.kind == 'returned':
         name = statuses.name_of(ending.value, bits)
         return dict(line, status=_hex(ending.value), **({'status_name': name} if name else {}))

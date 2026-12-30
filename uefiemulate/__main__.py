@@ -224,7 +224,7 @@ def add_sec_options(one):
     one.add_argument('--seconds', type=seconds, default=60, help='for each run, 60 if not given')
     add_total(one, 'all runs together')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
-    one.set_defaults(utef=False)
+    add_streams(one)
 
 
 def add_images(one):
@@ -244,6 +244,10 @@ def add_core_options(one):
                      % CORE_SECONDS)
     add_total(one, 'all runs together')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
+    add_streams(one)
+
+
+def add_streams(one):
     one.add_argument('--utef', action='store_true', help='print a stream in the format UTEF for each image, for '
                      'programs')
 
@@ -500,21 +504,37 @@ def images_of(a, options, runs, **more):
 
 def compare_sec(a):
     """Runs the SEC code of the original and of each changed image, and prints what is different"""
-    _, copies, runs = images_of(a, sec.Options, changed.SecRuns, pci=dict(a.pci))
+    original, copies, runs = images_of(a, sec.Options, changed.SecRuns, pci=dict(a.pci))
+
+    def stream(content, answer, ran, said):
+        return sec_report.as_stream(content, code_of([answer.word]), ran, runs.missing, said)
     try:
         with ended_by_interrupt():
-            first, _ = runs.start()
-            print(sec_report.as_text(first, runs.missing), flush=True)
-            found = show_answers(a, changed.answers(runs, copies, a.control))
-            return found if found is not None else report.RETURNED if first.core else report.NO_ANSWER
+            first, flash = runs.start()
+            code = report.RETURNED if first.core else report.NO_ANSWER
+            if a.utef:
+                put(sec_report.as_stream(original, code, (first, flash), runs.missing))
+            else:
+                print(sec_report.as_text(first, runs.missing), flush=True)
+            found = show_answers(a, changed.answers(runs, copies, a.control), stream)
+            return code if found is None else found
     except AllOver:
-        print(changed.NOTHING_KNOWN, flush=True)
-        show_answers(a, ((name, content, changed.TOO_LATE, None) for name, content in copies))
-        return report.NO_ANSWER
+        return show_nothing_known(a, original, copies, sec_report.as_stream, stream)
     except (sec.NoSec, volumes.DamagedImage) as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
         raise Unusable(error) from None
+
+
+def show_nothing_known(a, original, copies, as_stream, stream):
+    """The time for all runs was over before the original came to an end. Returns the exit code"""
+    if a.utef:
+        put(as_stream(original, report.NO_ANSWER, None, said=[
+            report.message('no-answer', changed.NOTHING_KNOWN, 'warning')]))
+    else:
+        print(changed.NOTHING_KNOWN, flush=True)
+    show_answers(a, ((name, content, changed.TOO_LATE, None) for name, content in copies), stream)
+    return report.NO_ANSWER
 
 
 def compare_images(a):
@@ -536,13 +556,7 @@ def compare_images(a):
             found = show_answers(a, changed.answers(runs, copies, a.control), stream)
             return code if found is None else found
     except AllOver:
-        if a.utef:
-            put(core_report.as_stream(original, report.NO_ANSWER, None, [
-                report.message('no-answer', changed.NOTHING_KNOWN, 'warning')]))
-        else:
-            print(changed.NOTHING_KNOWN, flush=True)
-        show_answers(a, ((name, content, changed.TOO_LATE, None) for name, content in copies), stream)
-        return report.NO_ANSWER
+        return show_nothing_known(a, original, copies, core_report.as_stream, stream)
     except (core.NoCore, volumes.DamagedImage) as error:
         raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
     except ValueError as error:
