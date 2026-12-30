@@ -15,6 +15,7 @@ typedef struct {
     u64 memory;
     u32 count;
     const u8* volumes[2];
+    const Descriptor* notified;
     Table table;
 } Core;
 typedef struct {
@@ -70,6 +71,7 @@ static size install(Pei pei, const Descriptor* descriptor)
     post(0xF1);
     return 0;
 }
+static size notify(Pei pei, const Descriptor* descriptor) { ((Core*)pei)->notified = descriptor; return 0; }
 static size no_ppi(Pei pei, const Guid* guid, size number, Descriptor** descriptor, void** ppi)
 {
     (void)pei; (void)guid; (void)number; (void)descriptor; (void)ppi;
@@ -92,6 +94,7 @@ size entry(const u8* handoff, Pei ppis)
     core.table.get_hobs = get_hobs; core.table.create_hob = create_hob;
     core.table.install_memory = install_memory; core.table.locate = no_ppi;
     core.table.next_volume = next_volume; core.table.install = install;
+    core.table.notify = notify; core.notified = 0;
     core.volumes[0] = KNOWS_ITSELF ? volume : volume + 0x1000; core.volumes[1] = 0;
     core.memory = 0; core.count = 0;
     core.hobs = (u8*)HANDOFF_RAM;
@@ -122,6 +125,8 @@ size entry(const u8* handoff, Pei ppis)
         }
         file = volume + ((size)(file - volume) + count + 7) / 8 * 8;
     }
+    if (core.notified)
+        ((Notified)core.notified->what)(&core.pointer, (Descriptor*)core.notified, 0);
     post(0xDD); // Nothing is left to start
     for (;;)
         __asm__ volatile("pause");

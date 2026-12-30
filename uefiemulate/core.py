@@ -38,10 +38,15 @@ AROUND, STEP, PIECE, MOST_ALIKE, SAMPLE, ENOUGH = 48, 8, 12, 4, 64, 0.5
 # Values by which a write to a port resets the board
 RESETS = {'port CF9h': lambda value: value & 4, 'port 64h': lambda value: value & 0xFF == 0xFE}
 FLASH = 'the flash'
+# The end of the code in front of an address that a call comes back to: a call to another place, or by a register
+CALL = re.compile(rb'(?:\xE8.{4}|\xFF(?:[\x10-\x13\x16\x17\xD0-\xD7]|\x14.|[\x50-\x53\x55-\x57].|\x54..|'
+                  rb'[\x15\x90-\x93\x95-\x97].{4}|\x94.{5}))\Z', re.DOTALL)
+CALL_SIZE, MOST_STACK, MOST_CALLERS = 7, 0x4000, 30  # The longest such call, and how far to look for them
 HEADER_MARK = re.compile(b'MZ|VZ')
 TRAINING = re.compile('mem(ory)?_?init|mrc|fspm|fsp-?wrapper(pre|m)|siinitpremem|platforminitpremem', re.IGNORECASE)
 # How many runs look for modules to leave out, how many seconds each can take, and how many those for the handoff
 MOST_ROUNDS, SEARCH_SECONDS, FIRST_LOOK = 40, 40, 3
+MOST_NEEDED = 4  # Modules that are put back, as each of them can take the whole time of a run
 MANY_MORE = 5, 4  # From this proportion on, one number of modules that start is much better than another
 IN_FLASH, IN_MEMORY = 'flash', 'memory'
 
@@ -62,10 +67,10 @@ Setup = collections.namedtuple('Setup', 'form volume tells left_out training sec
 # went to each port, MSR and register, and places has a Loaded for each file whose place is known. volumes are the
 # (address, size) of those that the core is told of, and core_file is the address of the file of the core. sources has
 # the address of the file of each start, or None for one that isn't in the flash, and codes_left is the number of codes
-# that are not in codes
+# that are not in codes. callers has the GUIDs of the files whose code waited for a call then, the last one first
 Run = collections.namedtuple('Run', 'ending owner started returned has_memory boot_mode hobs codes reads names made_up '
                                     'bits seconds code written places volumes core core_file sources codes_left '
-                                    'ignored_writes', defaults=((), 0, 0))
+                                    'ignored_writes callers', defaults=((), 0, 0, ()))
 # done has a 1 for each byte of the place that a module read, and copied has a 1 for each byte that the core or unknown
 # code read, as a core can copy a whole volume without a check. by has the GUIDs of all that read a changed byte, with
 # None for unknown code. A place that isn't visible is at no address
@@ -226,13 +231,14 @@ class Core(hardware.Hardware, phase.Phase):
         reads = [Read(bytes(done), bytes(copied), tuple(by), visible) for done, copied, by, visible in reads]
         self._written[FLASH] = machine.ignored_writes
         made_up, codes, owner = dict(machine.made_up), list(self.codes), self._owner(ending.address)
+        callers = self._callers()
         boot_mode, left = self._ask_for_hobs()
         return Run(ending, owner, self.started, self.returned, self.has_memory, boot_mode, left, codes, reads,
                    dict(self.names), made_up, self.module.bits, seconds, frozenset(self._code), self._written,
                    (*reversed(self._loaded), *self._copies, *(one._replace(
                        start=(one.start + self._distance) % FOUR_GB) for one in self._files)),
                    self._volumes(), self.guid, self._file,
-                   self.sources, self.codes_left, machine.ignored_writes)
+                   self.sources, self.codes_left, machine.ignored_writes, callers)
 
     def _volumes(self):
         """The (address, size) of each volume that the core is told of"""
@@ -444,6 +450,17 @@ class Core(hardware.Hardware, phase.Phase):
         found = _around(address, reversed(self._loaded)) or _around(self._in_flash(address), self._files) or \
             self._copy_around(address)
         return found and found.guid
+
+    def _callers(self):
+        """The GUIDs of the files whose addresses are on the stack, each behind a call. Some can be left from before"""
+        stack, size, found = self.machine.stack, self.machine.registers.size, []
+        for page in range(stack, stack + MOST_STACK, PAGE):
+            content = self._bytes_at(page, PAGE)
+            for at in range(0, len(content), size):
+                address = int.from_bytes(content[at:at + size], 'little')
+                if len(found) < MOST_CALLERS and CALL.search(self._bytes_at(address - CALL_SIZE, CALL_SIZE)):
+                    found.append(self._owner(address))
+        return tuple(dict.fromkeys(guid for guid in found if guid))
 
     def _reader(self, address):
         """The same for code that reads. The copy that it is in is kept, as more of it can read"""
@@ -666,23 +683,39 @@ def _waiting(run):
 def _leave_out(image, options, log, setup, unwanted, handoff=None):
     """(the setup without one module after another that never comes back, how many modules start, whether the core got
     memory). When the core has nothing more to start, the stand-in for the memory training takes a module's place, and
-    it goes on from there"""
-    for _ in range(MOST_ROUNDS):
+    it goes on from there. The best of all setups on the way counts, and the last one of those that are as good"""
+    tried = []
+
+    def attempt(setup):
         run = _run(image, options, log, setup, handoff)
-        setup = learned(setup, run)
+        setup, count = learned(setup, run), len({guid for guid, _ in run.started})
+        more, less = MANY_MORE if run.ending.kind == 'limit' else (1, 1)  # Nobody can compare such a run later
+        tried.append(((run.has_memory, count * less / more, len(tried)), (setup, count, run.has_memory)))
+        return setup, run, count
+    setup, run, count = attempt(setup)
+    needed = set()  # Modules that have to stay, as far fewer start without them
+    for _ in range(MOST_ROUNDS):
         guids = [guid for guid, _ in run.started if guid not in unwanted]
-        blamed = _waiting(run) or run.owner
-        if blamed in guids and blamed not in (*setup.left_out, setup.training):
+        # At a good end the core has nothing more to do, and nobody waits for it
+        maybe = [_waiting(run), run.owner, *(run.callers if run.owner != run.core else ())]
+        blamed = next((guid for guid in maybe if guid in guids and guid not in (
+            *setup.left_out, setup.training, *needed)), None)
+        if blamed and len(needed) < MOST_NEEDED:
             log('%s is left out: %s' % (blamed, run.ending.reason))
-            setup = setup._replace(left_out=(*setup.left_out, blamed),
-                                   reasons=(*setup.reasons, (blamed, run.ending.reason)))
+            without = attempt(setup._replace(left_out=(*setup.left_out, blamed),
+                                             reasons=(*setup.reasons, (blamed, run.ending.reason))))
+            if _is_many_more(count, without[2]):
+                log('%s has to stay: only %d modules start without it, and not %d' % (blamed, without[2], count))
+                needed.add(blamed)
+            else:
+                setup, run, count = without
         elif setup.training is None and guids:
             named = [guid for guid in guids if TRAINING.search(run.names.get(guid, ''))]
             training = (named or guids)[-1]
             log('the memory training takes the place of %s' % training)
-            setup = setup._replace(training=training,
-                                   left_out=tuple(guid for guid in setup.left_out if guid != training),
-                                   reasons=tuple(one for one in setup.reasons if one[0] != training))
+            setup, run, count = attempt(setup._replace(
+                training=training, left_out=tuple(guid for guid in setup.left_out if guid != training),
+                reasons=tuple(one for one in setup.reasons if one[0] != training)))
         else:
             break
-    return setup, len({guid for guid, _ in run.started}), run.has_memory
+    return max(tried)[1]

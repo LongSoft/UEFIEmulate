@@ -9,7 +9,7 @@ import images
 import modules
 from uefiemulate import core, phase
 from uefiemulate.compare import Place
-from uefiemulate.machine import AllOver
+from uefiemulate.machine import AllOver, Ending
 
 ONE, TWO, THREE, FOUR = ('%d%d%d%d0000-0000-4000-8000-000000000000' % ((n,) * 4) for n in (1, 2, 3, 4))
 DATA = 'DDDD0000-0000-4000-8000-000000000000'
@@ -423,6 +423,53 @@ class Setups(Core):
                  self.module(THREE, 'Waits', '((void (*)(void))%s)(); return 0;' % place), self.module(FOUR, 'Last')]
         for setup in self.found(parts):
             self.assertEqual((setup.left_out, setup.training), ((THREE,), TWO))
+
+    def test_a_module_that_others_need(self):
+        """It has to stay, even if the run ends in its own code, when far fewer modules start without it"""
+        place = '*(volatile size*)(size)%#x' % (core.TEMPORARY + 0x8000)
+        gives = """static size give(void) { return 0; }
+static size wait(Pei pei, Descriptor* descriptor, void* ppi) { (void)pei; (void)descriptor; (void)ppi; %s }
+static const Descriptor told = { CALLBACK | LAST, &ONE, (void*)wait };""" % firmware.HANGS
+        parts = [self.module(ONE, 'Gives', '%s = (size)&give; return (*pei)->notify(pei, &told);' % place, gives),
+                 self.module(TWO, 'Takes', 'return ((size (*)(void))%s)();' % place), self.module(THREE, 'MemoryInit'),
+                 self.module(FOUR, 'Last')]
+        for setup in self.found(parts):
+            self.assertEqual((setup.left_out, setup.training, setup.reasons), ((), THREE, ()))
+
+    def test_a_callback_that_waits_in_the_code_of_another_module(self):
+        """All modules came back then. If many need the one with the code, the one that called it is left out"""
+        place = '*(volatile size*)(size)%#x' % (core.TEMPORARY + 0x8000)
+        gives = 'static size give(size n) { if (n) { %s } return 0; }' % firmware.HANGS
+        call = '((size (*)(size))%s)' % place
+        calls = """static __attribute__((noinline)) size ask(void) { return %s(1) + 1; }
+static size late(Pei pei, Descriptor* descriptor, void* ppi)
+{ (void)pei; (void)descriptor; (void)ppi; return ask() + 1; }
+static const Descriptor told = { CALLBACK | LAST, &ONE, (void*)late };""" % call
+        parts = [self.module(ONE, 'Gives', '%s = (size)&give; return 0;' % place, gives),
+                 self.module(TWO, 'Calls', 'return (*pei)->notify(pei, &told);', calls),
+                 self.module(THREE, 'MemoryInit', 'return %s(0);' % call), self.module(FOUR, 'Last')]
+        for setup in self.found(parts):
+            self.assertEqual((setup.left_out, setup.training), ((TWO,), THREE))
+
+    def test_the_best_of_all_tries(self):
+        """A try with fewer modules can still show the way to a better one. Runs at the time limit can't be compared
+        later, so those count less, and those without memory least of all"""
+        def run(count, owner, kind='loop', has_memory=True):
+            empty = dict.fromkeys(core.Run._fields)
+            return core.Run(**{**empty, 'ending': Ending(kind, 0, 0, 'why'), 'owner': owner, 'has_memory': has_memory,
+                               'started': [(str(i), 'flash') for i in range(count)], 'returned': [], 'names': {},
+                               'seconds': 1, 'callers': (), 'core': 'core'})
+        for first, second, third, wanted in (
+                (run(10, '1'), run(9, '2'), run(8, 'core'), ()),
+                (run(10, '1'), run(9, '2'), run(11, 'core'), ('1', '2')),
+                (run(10, '1'), run(10, 'core'), None, ('1',)), (run(10, '1', 'limit'), run(9, 'core'), None, ('1',)),
+                (run(10, '1', has_memory=False), run(9, 'core'), None, ('1',))):
+            runs = {(): first, ('1',): second, ('1', '2'): third}
+            with self.subTest(wanted=wanted), mock.patch.object(core, '_waiting', lambda _: None), \
+                    mock.patch.object(core, '_run', lambda _image, _options, _log, setup, _: runs[setup.left_out]):
+                setup, count, has_memory = core._leave_out(b'', None, lambda line: None, core.Setup(training='0'), ())
+                self.assertEqual((setup.left_out, count), (wanted, len(runs[wanted].started)))
+                self.assertTrue(has_memory)
 
     def test_a_memory_module_without_a_known_name(self):
         """It is the last one that started, as nothing starts behind it without memory"""

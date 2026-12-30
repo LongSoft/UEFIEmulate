@@ -255,7 +255,8 @@ that and the boot volume are. So the [SEC code](#the-sec-code) of the image runs
 everything as that left it, also the registers. A core can't run without a board as it is, so the original is tried
 first until most of its modules start:
 
-- **A module that never comes back,** mostly as it waits for hardware, is left out: it returns 0 at once.
+- **A module that never comes back,** mostly as it waits for hardware, is left out: it returns 0 at once. If others need
+  it, it stays, and the module that called it there is left out.
 - **The module that makes the memory work** is replaced by a stand-in, which tells the core of 256 MB of memory. It also
   tells the core of the volume that the core is in, unless another module has done that.
 - **The handoff** is made up if the SEC code doesn't come to the core, or if many more modules start with one that is
