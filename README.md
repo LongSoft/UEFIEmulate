@@ -383,10 +383,10 @@ in a message with the code `guess`. The stream of an image without a SEC core th
 
 The emulator can't know what a board would answer. A register that nobody gave a value is 0, a PPI or protocol that
 nobody installed isn't found, and a service that isn't written yet returns an error. What CPUID says comes from the
-engine if `--cpuid` doesn't give it, and random numbers always do. Each of these is in the output, as "Made up" or "Not
-found". A module can take another way because of them, so look at these lines before you believe a result. After 300
-names the rest is counted together, as "other places". `sec` and `pei-core` only print how many there are, and `--log`
-names them.
+engine if `--cpuid` doesn't give it, apart from functions 15h and 16h, whose clock fits the time stamp counter. Random
+numbers always come from the engine. Each of these is in the output, as "Made up" or "Not found". A module can take
+another way because of them, so look at these lines before you believe a result. After 300 names the rest is counted
+together, as "other places". `sec` and `pei-core` only print how many there are, and `--log` names them.
 
 For DXE and SMM drivers, for the SEC code and a PEI core, and for PEI modules with `--hardware`, some registers have a
 value that fits a board better than 0. They are "Made up" too: the timers at ports 408h, 508h, 808h and 1808h, at port

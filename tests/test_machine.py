@@ -10,7 +10,7 @@ from unittest import mock
 
 import modules
 from uefiemulate import loader
-from uefiemulate.machine import FUNCTIONS, RETURN, BadPointer, Machine, NoMemory
+from uefiemulate.machine import FUNCTIONS, MEGAHERTZ, RETURN, BadPointer, Machine, NoMemory
 
 FLASH, DEVICES = 0xFFF00000, 0xE0000000
 INSTRUCTIONS = '''
@@ -481,6 +481,21 @@ class Hardware(MachineTest):
                         machine.describe_processor({1: values, 2: (9,)})
                         self.assertEqual(machine.call(entry).value, expected[name])
                         self.assertEqual(list(machine.made_up), made_up)
+
+    def test_the_clock_of_the_processor(self):
+        """What it says of it fits its counter, and the engine has nothing of that"""
+        body = '{ u32 a = %#x, b, c = 1, d; ' \
+               '__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); return %s; }'
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                def value(function, name):
+                    machine, entry = self.machine(body % (function, name), bits)
+                    return machine.call(entry).value
+                self.assertEqual(value(0x15, 'c') * value(0x15, 'b') // value(0x15, 'a'), MEGAHERTZ * 1000000)
+                self.assertEqual((value(0x16, 'a'), value(0x15, 'd')), (MEGAHERTZ, 0))
+                machine, entry = self.machine(body % (0x15, 'b'), bits)
+                machine.describe_processor({0x15: (2,)})
+                self.assertEqual(machine.call(entry).value, value(0x15, 'b'))
 
     def test_segment_registers(self):
         """32-bit code can save and load them"""

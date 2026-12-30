@@ -41,6 +41,8 @@ WRMSR = b'\x30'  # And else RDMSR, behind 0Fh
 MILLION = 1000000
 # The clock of the processor, and the microseconds that each look at any timer takes
 MEGAHERTZ, CLOCK_STEP = 3400, 286
+# {function of CPUID: values} that say so: by a crystal of 24 MHz with a divisor and a factor, and by the number itself
+CLOCKS = {0x15: (3, MEGAHERTZ // 8, 24000000, 0), 0x16: (MEGAHERTZ, MEGAHERTZ, 100, 0)}
 # 32-bit code finds segments over all of the memory, one for its data and one for itself
 SEGMENTS, SEGMENT = FUNCTIONS + FUNCTIONS_SIZE, struct.Struct('<2H4B')
 DATA, CODE, DATA_KIND, CODE_KIND = 0x08, 0x10, 0x93, 0x9B
@@ -719,12 +721,12 @@ class Machine:
 
     def _cpuid(self, function):
         """What the processor says without the user"""
-        return _cpuid_of_engine(function)
+        return CLOCKS.get(function) or _cpuid_of_engine(function)
 
     def _on_cpuid(self, uc, _):
         """The engine describes a processor of its own"""
         function = uc.reg_read(x86.UC_X86_REG_EAX)
-        is_given, values = self._processor.get(function, (False, None))
+        is_given, values = self._processor.get(function, (False, CLOCKS.get(function)))
         if not is_given:
             self.make_up('CPUID function %Xh' % function)
         if values is None:
