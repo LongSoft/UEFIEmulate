@@ -554,6 +554,14 @@ def _first_setup(image, options, log):
     return best
 
 
+def _waiting(run):
+    """The module that started last of those that never came back, or None. At the end of a run it can be in the code of
+    another module that did, as that has functions for all"""
+    back = collections.Counter(guid for guid, _ in run.returned)
+    starts = collections.Counter(guid for guid, _ in run.started)
+    return next((guid for guid, _ in reversed(run.started) if starts[guid] > back[guid]), None)
+
+
 def _leave_out(image, options, log, setup, unwanted):
     """Leaves out one module after another that never comes back. When the core has nothing more to start, the stand-in
     for the memory training takes the place of a module, and it goes on from there"""
@@ -561,10 +569,11 @@ def _leave_out(image, options, log, setup, unwanted):
         run = _run(image, options, log, setup)
         setup = learned(setup, run)
         guids = [guid for guid, _ in run.started if guid not in unwanted]
-        if run.owner in guids and run.owner not in (*setup.left_out, setup.training):
-            log('%s is left out: %s' % (run.owner, run.ending.reason))
-            setup = setup._replace(left_out=(*setup.left_out, run.owner),
-                                   reasons=(*setup.reasons, (run.owner, run.ending.reason)))
+        blamed = _waiting(run) or run.owner
+        if blamed in guids and blamed not in (*setup.left_out, setup.training):
+            log('%s is left out: %s' % (blamed, run.ending.reason))
+            setup = setup._replace(left_out=(*setup.left_out, blamed),
+                                   reasons=(*setup.reasons, (blamed, run.ending.reason)))
         elif setup.training is None and guids:
             named = [guid for guid in guids if TRAINING.search(run.names.get(guid, ''))]
             training = (named or guids)[-1]

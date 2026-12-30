@@ -405,6 +405,15 @@ class Setups(Core):
             self.assertEqual((setup.left_out, setup.training, setup.form), ((ONE, THREE), TWO, core.NEW))
             self.assertEqual(dict(setup.reasons), dict.fromkeys((ONE, THREE), 'it is in an endless loop'))
 
+    def test_a_module_that_waits_in_the_code_of_another_one(self):
+        """The one that never comes back is left out, and not the one whose function it calls"""
+        place = '*(volatile size*)(size)%#x' % (core.TEMPORARY + 0x8000)
+        gives = 'static void wait(void) { %s }' % firmware.HANGS, '%s = (size)&wait; return 0;' % place
+        parts = [self.module(ONE, 'Gives', gives[1], gives[0]), self.module(TWO, 'MemoryInit'),
+                 self.module(THREE, 'Waits', '((void (*)(void))%s)(); return 0;' % place), self.module(FOUR, 'Last')]
+        for setup in self.found(parts):
+            self.assertEqual((setup.left_out, setup.training), ((THREE,), TWO))
+
     def test_a_memory_module_without_a_known_name(self):
         """It is the last one that started, as nothing starts behind it without memory"""
         parts = [self.module(ONE, 'First'), self.module(TWO, 'Something')]
