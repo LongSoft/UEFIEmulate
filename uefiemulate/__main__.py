@@ -45,7 +45,8 @@ Found = collections.namedtuple('Found', 'module image line problems files guid d
 DESCRIPTION = '''Runs one %s on an emulated processor, and prints how it ended and what it did.
 Exit code: 0 if it and all its notifications returned without an error, 2 if not, and 1 for wrong arguments and files
 that can't be used.'''
-EPILOG = '''All numbers but the seconds are hexadecimal: 1A0, 0x1A0 and 1A0h are the same. What nobody
+EPILOG = '''All numbers but the seconds are hexadecimal: 1A0, 0x1A0 and 1A0h are the same. An option for something
+that there can be many of, such as registers, stand-ins and changed images, can be given more than once. What nobody
 describes is 0 or missing for the module, and the output says so.'''
 
 
@@ -321,7 +322,7 @@ def add_options(one, interface):
     add_registers(one)
     one.add_argument('--stand-in', type=stand_in, action='append', default=[], metavar='GUID[=STATUS]',
                      help='give the module this %s, with' % interface +
-                     ' functions that only return the status')
+                     ' functions that only return the status, or with GUID=reset ask for a reset')
     one.add_argument('--seconds', type=seconds, default=60, help='for each call of the module, 60 if not given')
     add_total(one, 'the whole run, with all drivers that the module depends on')
     one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')

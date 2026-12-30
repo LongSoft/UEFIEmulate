@@ -1550,6 +1550,16 @@ static size on_smi(void* handle, const void* context, void* buffer, size* bytes)
                                 capture_output=True, env=dict(os.environ, PYTHONPATH=paths))
         self.assertEqual(helped.returncode, 0)
 
+    def test_help(self):
+        """It names what else the documents would have to say"""
+        for kind in ('pei', 'dxe', 'smm', 'pei-core', 'sec'):
+            out = io.StringIO()
+            with self.subTest(kind=kind), contextlib.redirect_stdout(out):
+                self.assertRaises(SystemExit, command.main, [kind, '--help'])
+                text = ' '.join(out.getvalue().split())
+                self.assertIn('can be given more than once', text)
+                self.assertEqual('=reset' in text, '--stand-in' in text)
+
 
 if __name__ == '__main__':
     unittest.main()
