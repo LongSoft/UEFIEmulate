@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: BSD-2-Clause
+"""A machine as it is on a board before there is memory, from the reset of the processor on"""
+import array
+import functools
+
+import unicorn
+from unicorn import x86_const as x86
+
+from uefiemulate.machine import (CPUID_REGISTERS, FLAGS, FLOATS, FUNCTIONS, HEAP, HEAP_SIZE, PAGE, SEGMENT, SEGMENTS,
+                                 STACK, STACK_SIZE, VECTORS, WIDEST, Machine, _cpuid_of_engine)
+
+MASK, FOUR_GB = 0xFFFFFFFF, 1 << 32
+# The first instruction, and the selector of its segment. It fits another base, as only a reset can bring about
+FIRST, FIRST_SELECTOR = 0xFFFFFFF0, 0xF000
+REAL_CODE_KIND, SEGMENT_LIMIT = 0x9B, 0xFFFF
+SEGMENT_PLACE = SEGMENTS + 0x800  # Of the entry that makes this segment, behind those that all machines have
+RESET_CR0 = 0x60000010  # Real mode, without the cache
+DATA_SEGMENTS = x86.UC_X86_REG_DS, x86.UC_X86_REG_ES, x86.UC_X86_REG_FS, x86.UC_X86_REG_GS, x86.UC_X86_REG_SS
+CLEARED = (x86.UC_X86_REG_EAX, x86.UC_X86_REG_EBX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI,
+           x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESP, x86.UC_X86_REG_CR3, x86.UC_X86_REG_CR4)
+SIGNATURE = 1  # The function of CPUID that gives in EAX what EDX has after a reset
+# The function that lists the caches. The engine has none of the third level, and code looks for one without an end
+CACHES, THIRD_LEVEL, THIRD_LEVEL_CACHE = 4, 3, (0x1C163, 0x3C0003F, 0x1FFF, 6)  # 8 MB, shared by all cores
+PCI_ADDRESS, PCI_DATA, PCI_ENABLED = 0xCF8, range(0xCFC, 0xD00), 1 << 31
+# The first processor of the board with its interrupt controller, and which MTRRs there are: 10 for any range
+RESET_MSRS = {0x1B: 0xFEE00900, 0xFE: 0x50A}
+RANGES, IN_USE, KEEPS_WRITES = range(0x200, 0x220), 1 << 11, 6  # MTRRs, in pairs of a base with a type and a mask
+SWITCH, LOW_IN_USE = 0x2FF, 1 << 10  # The MTRR that switches all others on by IN_USE, and has a bit for LOW_RANGES
+MOST_CACHE = 0x1000000  # A larger range is for the memory that comes later
+# {MTRR: the start and the size of each of its 8 parts}, which have a type each. AMD has two more bits in it
+LOW_RANGES = {0x250: (0, 0x10000), 0x258: (0x80000, 0x4000), 0x259: (0xA0000, 0x4000),
+              **{0x268 + i: (0xC0000 + i * 0x8000, 0x1000) for i in range(8)}}
+TYPE, MORE_BITS = 0xFF, 0x18
+# {name: register} of those that code uses to keep something as long as there is no memory
+WIDE_REGISTERS = {name + str(i): register + i for name, register, count in (
+    ('MM', FLOATS[0], 8), ('XMM', VECTORS[0], 8), ('DR', x86.UC_X86_REG_DR0, 4)) for i in range(count)}
+GIVEN_UP = 'given up'  # The kind of an ending: it is no end of the code, but a limit that is the same on each computer
+# The bytes that code can use before that: pages with registers that it writes to, and a memory that worked before it
+MOST_REGISTERS, MOST_MEMORY = 1 << 26, 1 << 27
+MSRS_IN_PAGE = 32  # That take as much memory of the computer as a page of other registers
+LATE_SIZE, EMPTY = 0x100000, bytes(PAGE)  # Of the parts in which a large memory comes, and a page without content
+
+
+class Places:
+    """What was written to single bytes, which can be anywhere. Whole pages of them take little memory"""
+    NOTHING = array.array('h', [-1]) * PAGE
+
+    def __init__(self):
+        self.pages = {}
+
+    def get(self, place, other=None):
+        """The byte at a place, or `other` if nobody has written it"""
+        page = self.pages.get(place // PAGE)
+        found = -1 if page is None else page[place % PAGE]
+        return other if found < 0 else found
+
+    def update(self, new):
+        for place, one in new.items():
+            page = self.pages.get(place // PAGE)
+            if page is None:
+                page = self.pages[place // PAGE] = self.NOTHING[:]
+            page[place % PAGE] = one
+
+
+class Board(Machine):
+    def __init__(self, bits, log):
+        self._code_start = 0  # Where the code segment starts in memory
+        self._follower = None  # The hook that finds this out, as long as the code of the reset runs
+        super().__init__(bits, log)
+        # {number as port CF8h takes it, without the highest bit: value}, as `ports`. A value has 4 bytes
+        self.pci = {}
+        self.looks, self.most_looks = 0, float('inf')  # How often a register is read, and how often it can be
+        self._pci_address = 0  # What port CF8h has
+        self._kept_memory, self._kept_pci = Places(), Places()  # What was written to these registers
+        self._kept_msrs = {}
+        self._kept_state = 0  # Stands for all that the registers have, without what a register had before
+        # The (start, end) of each range where the cache is memory, so that nobody sees what else is at this address
+        self.caches = []
+        self._watched = []  # The (start, end, work, hook) of each part whose reads somebody wants to hear of
+        # {function of CPUID: values} of the processor that the code is for, where the user says nothing. It is made up
+        self.assumed = {}
+        self._is_alone = False  # Whether nothing of the emulator is in the memory
+        self._late = 0, 0  # The (start, end) of the memory that is only there once code uses it
+        self._late_size = 0  # How much of it is there
+        self._memory = []  # The (start, end) of all memory, and the (address, bytes) of what was there at first
+        self._contents = []
+
+    # The processor
+
+    @property
+    def place(self):
+        """The address of the next instruction in memory. The register counts from the start of the code segment"""
+        place = self.uc.reg_read(self.registers.place)
+        return place + self._code_start & MASK if self._code_start else place
+
+    @place.setter
+    def place(self, address):
+        self.uc.reg_write(self.registers.place, address - self._code_start & MASK if self._code_start else address)
+
+    def reset(self, first=FIRST):
+        """Puts the processor where it is after a reset. Some start at another instruction than the usual one"""
+        uc, segment = self.uc, first & ~SEGMENT_LIMIT
+        entry = SEGMENT.pack(SEGMENT_LIMIT, segment & 0xFFFF, segment >> 16 & 0xFF, REAL_CODE_KIND, 0, segment >> 24)
+        uc.mem_write(SEGMENT_PLACE, entry)
+        uc.reg_write(x86.UC_X86_REG_GDTR, (0, SEGMENT_PLACE - FIRST_SELECTOR, SEGMENT_LIMIT, 0))
+        uc.reg_write(x86.UC_X86_REG_CS, FIRST_SELECTOR)
+        uc.reg_write(x86.UC_X86_REG_CR0, RESET_CR0)  # From here on a selector says where its segment starts
+        for register in DATA_SEGMENTS + CLEARED:
+            uc.reg_write(register, 0)
+        for table in x86.UC_X86_REG_GDTR, x86.UC_X86_REG_IDTR:
+            uc.reg_write(table, (0, 0, SEGMENT_LIMIT, 0))
+        uc.reg_write(x86.UC_X86_REG_EFLAGS, FLAGS)
+        _, values = self._processor.get(SIGNATURE, (False, None))
+        uc.reg_write(x86.UC_X86_REG_EDX, (values or self._assumed(SIGNATURE) or _cpuid_of_engine(SIGNATURE))[0])
+        self._code_start = segment
+        if self._follower is None:
+            self._follower = uc.hook_add(unicorn.UC_HOOK_CODE, self._follow)
+        self.place = first
+
+    def stand_alone(self):
+        """Takes what the emulator needs for functions out of the memory. Behind this only start() runs code"""
+        for start, end in ((FUNCTIONS, self._mapped), (SEGMENTS, SEGMENTS + PAGE), (STACK, STACK + STACK_SIZE),
+                           (HEAP, HEAP + HEAP_SIZE)):
+            self.uc.mem_unmap(start, end - start)
+        self.uc.hook_del(self._function_hook)
+        self._function_hook, self.end = None, FOUR_GB  # No code of 32 bits comes there
+        self._is_alone = True
+        self.fill_gaps()
+
+    def _claim(self, name, address, size, work):
+        if self._is_alone:
+            work()
+        else:
+            super()._claim(name, address, size, work)
+
+    def start(self):
+        """Runs from the place on, without a function that it could return from"""
+        self._frames.clear()
+        self._ending = None
+        try:
+            return self._go_on()
+        finally:
+            self._end = float('inf')
+
+    def _follow(self, uc, address, _size, _):
+        """Before each instruction, up to the first one in a segment that starts at 0, as all do from then on"""
+        self._code_start = address - uc.reg_read(self.registers.place) & MASK
+        if not self._code_start:
+            self._starts_anew = True
+            uc.emu_stop()
+
+    def _start_engine(self, count=0):
+        if self._follower is not None and not self._code_start:
+            self.uc.hook_del(self._follower)
+            self._follower = None
+            self.uc.ctl_flush_tb()
+        super()._start_engine(count)
+
+    def _on_cpuid(self, uc, data):
+        function, part = uc.reg_read(x86.UC_X86_REG_EAX), uc.reg_read(x86.UC_X86_REG_ECX)
+        values = THIRD_LEVEL_CACHE if (function, part) == (CACHES, THIRD_LEVEL) else self._assumed(function)
+        if function in self._processor or not values:
+            return super()._on_cpuid(uc, data)
+        self.make_up('CPUID function %Xh' % function)
+        for register, value in zip(CPUID_REGISTERS, values):
+            uc.reg_write(register, value)
+        return 1
+
+    def _assumed(self, function):
+        """All values of a function, with those of the engine behind the ones that are assumed. None without any"""
+        values = self.assumed.get(function)
+        return values and [*values, *_cpuid_of_engine(function)[len(values):]]
+
+    # Registers
+
+    def get_port(self, port, size):
+        if port in self.ports:
+            return super().get_port(port, size)
+        if port == PCI_ADDRESS and size == 4:
+            return self._pci_address
+        if port in PCI_DATA:
+            number, bit = self._pci_register(port)
+            return self._get(self.pci, number, pci_name(number), 8 if bit else size) >> bit & (1 << 8 * size) - 1
+        return super().get_port(port, size)
+
+    def set_port(self, port, value, size=4):
+        if port in self.ports:
+            super().set_port(port, value, size)
+        elif port == PCI_ADDRESS and size == 4:
+            self._pci_address = value
+        elif port in PCI_DATA:
+            number, _ = self._pci_register(port)
+            self._set(self.pci, number, pci_name(number), value, size)
+        else:
+            super().set_port(port, value, size)
+
+    def _pci_register(self, port):
+        """(number, bit) of the PCI register that a port shows. The user names a register by its start only"""
+        whole = self._pci_address & ~(PCI_ENABLED | 3)
+        number = whole + port - PCI_DATA.start
+        return (whole, 8 * (number - whole)) if number not in self.pci and whole in self.pci else (number, 0)
+
+    def _get(self, values, number, name, size=8):
+        self.looks += 1
+        if self.looks > self.most_looks:
+            self._give_up('it looked at the hardware more than %d times, the last time at %s' % (self.most_looks, name))
+        return super()._get(values, number, name, size)
+
+    def _give_up(self, reason):
+        self.stop(GIVEN_UP, 0, reason)
+        self.uc.emu_stop()
+
+    def _kept(self, values):
+        """The Places of what was written to registers of this kind. Ports don't keep it"""
+        return self._kept_memory if values is self.memory else self._kept_pci if values is self.pci else None
+
+    def _unknown(self, values, number, name, size):
+        """What was written there. The rest is made up: what a reset leaves, or 0"""
+        if values is self.msrs and number in self._kept_msrs:
+            return self._kept_msrs[number]
+        kept = self._kept(values)
+        found = [kept and kept.get(number + i) for i in range(size)]
+        if None in found:
+            super()._unknown(values, number, name, size)
+        if values is self.msrs:
+            return RESET_MSRS.get(number, 0)
+        return int.from_bytes(bytes(one or 0 for one in found), 'little')
+
+    def _keep(self, values, number, name, value, size):
+        if values is self.msrs:
+            kept, new = self._kept_msrs, {number: value}
+        else:
+            kept, new = self._kept(values), {number + i: value >> 8 * i & 0xFF for i in range(size)}
+        if kept is None:
+            super()._keep(values, number, name, value, size)
+            return
+        for place, one in new.items():
+            before = kept.get(place, RESET_MSRS.get(place, 0) if values is self.msrs else 0)
+            if before != one:
+                kind = values is self.msrs, values is self.pci
+                self._kept_state ^= hash((*kind, place, before)) ^ hash((*kind, place, one))
+        kept.update(new)
+        pages = len(self._kept_memory.pages) + len(self._kept_pci.pages) + len(self._kept_msrs) // MSRS_IN_PAGE
+        if pages > MOST_REGISTERS // PAGE:
+            self._give_up('it wrote to registers in more than %d pages' % (MOST_REGISTERS // PAGE))
+        # The size in a pair that is in use follows its new start, and until then it is no range that the code wants
+        if values is self.msrs and (number in RANGES and number & 1 or number in LOW_RANGES or number == SWITCH):
+            self._use_cache()
+
+    def _content(self):
+        """A loop comes back to a state only if all registers have the same again"""
+        return self._kept_state, self._pci_address
+
+    def wide_registers(self):
+        """{name: value} of the registers of the processor that hardly any compiler uses, but SEC code does"""
+        return {name: self.uc.reg_read(register) for name, register in WIDE_REGISTERS.items()}
+
+    def fill_gaps(self):
+        """Puts registers where nothing is. On a board nobody hears of it when code uses such an address"""
+        for start, end in self._gaps(0, FOUR_GB):
+            self.device('registers', start, end)
+
+    def _gaps(self, start, end):
+        """The (start, end) of each part of this range where the engine has nothing"""
+        found = []
+        for first, last, _ in sorted(self.uc.mem_regions()):
+            if start < min(first, end):
+                found.append((start, min(first, end)))
+            start = max(start, last + 1)
+        return found + [(start, end)] if start < end else found
+
+    # Memory
+
+    def add_memory(self, start, end, place, content):
+        """Memory that worked before the reset, in the place of all else that was there, with this content at a place"""
+        self._take_away(start, end)
+        self._late = start, end
+        self._contents.append((place, content))
+        self._fill_memory(place, place + len(content))
+        self.uc.mem_write(place, content)
+        self.log('memory at %Xh to %Xh' % (start, end))
+
+    def left(self):
+        """({page: bytes} of all memory that has something else than before code ran, a function that gives the bytes of
+        any page before that)"""
+        before, found = functools.partial(_content_of, tuple(self._contents)), {}
+        for start, end in self._memory:
+            for page in range(start, end, PAGE):
+                now = bytes(self.uc.mem_read(page, PAGE))
+                if now != before(page):
+                    found[page] = now
+        return found, before
+
+    def map(self, name, address, content, is_flash=False):
+        super().map(name, address, content, is_flash)
+        self._contents.append((address, content))
+        if not is_flash:
+            self._memory.append((address, address - (-len(content) // PAGE) * PAGE))
+
+    def _on_nothing(self, uc, access, address, size, value, data):
+        start, end = self._late
+        if not start <= address < end:
+            return super()._on_nothing(uc, access, address, size, value, data)
+        first = address & -LATE_SIZE
+        for one in self._gaps(max(first, start), min(first + 2 * LATE_SIZE, end)):  # It can go on in the next part
+            self._late_size += one[1] - one[0]
+            if self._late_size > MOST_MEMORY:
+                self._give_up('it uses more than %d MB of memory' % (MOST_MEMORY >> 20))
+                return False
+            self._fill_memory(*one)
+        return True
+
+    def _fill_memory(self, start, end):
+        """Maps what is missing of this memory"""
+        for first, last in self._gaps(start, end):
+            self.uc.mem_map(first, last - first)
+        self._memory.append((start, end))
+
+    def on_read(self, start, end, work):
+        """As that of the machine, but without the reads of the cache. The stack is there, with most of all reads"""
+        def tell(_uc, _access, address, size, *_):
+            first, last = max(address, start), min(address + size, end)
+            if first < last:
+                work(first, last - first)
+        hook = self.uc.hook_add(unicorn.UC_HOOK_MEM_READ, tell, None, start - WIDEST, end - 1)
+        self._watched.append((start, end, work, hook))
+
+    def _use_cache(self):
+        """Each small range that the MTRRs describe is memory from now on, if it keeps what is written"""
+        given = self.msrs.get(SWITCH)
+        switch = given if isinstance(given, int) else self._kept_msrs.get(SWITCH, 0)
+        if not switch & IN_USE:
+            return
+        for number in RANGES[::2]:
+            base, mask = (self._kept_msrs.get(number + i, 0) for i in range(2))
+            size = (~mask & MASK & -PAGE) + PAGE
+            start = base & -size
+            end = start + size
+            if mask & IN_USE and base & TYPE == KEEPS_WRITES and size <= MOST_CACHE and end <= FOUR_GB:
+                self._use_as_memory(start, end)
+        for number, (first, size) in LOW_RANGES.items() if switch & LOW_IN_USE else ():
+            types = self._kept_msrs.get(number, 0)
+            for i in range(8):
+                if types >> 8 * i & TYPE & ~MORE_BITS == KEEPS_WRITES:
+                    self._use_as_memory(first + i * size, first + (i + 1) * size)
+
+    def _use_as_memory(self, start, end):
+        if any(first <= start and end <= last for first, last in self.caches):
+            return
+        self.caches.append((start, end))
+        self._take_away(start, end)
+        self._fill_memory(start, end)
+        self.log('the cache is memory at %Xh to %Xh' % (start, end))
+
+    def _take_away(self, start, end):
+        """What is not memory in this range. The flash stays, but can be written from now on"""
+        for watched in [one for one in self._watched if one[0] < end and start < one[1]]:
+            first, last, work, hook = watched
+            self._watched.remove(watched)
+            self.uc.hook_del(hook)
+            for a, b in ((first, start), (end, last)):
+                if a < b:
+                    self.on_read(a, b, work)
+        for device in [one for one in self._devices if one[0] < end and start < one[1]]:
+            self._devices.remove(device)
+            self.uc.mem_unmap(device[0], device[1] - device[0])
+            for first, last in ((device[0], start), (end, device[1])):
+                if first < last:
+                    self.device('registers', first, last)
+        for flash in [one for one in self._flash if one[0] < end and start < sum(one)]:
+            self._flash.remove(flash)
+            first, last = max(flash[0], start), min(sum(flash), end)
+            self.uc.mem_protect(first, last - first, unicorn.UC_PROT_ALL)
+            self._flash += [(a, b - a) for a, b in ((flash[0], start), (end, sum(flash))) if a < b]
+
+
+def _content_of(contents, page):
+    """The bytes that a page has from these (address, bytes), of which the last one wins"""
+    for start, content in reversed(contents):
+        if start <= page < start + len(content):
+            return content[page - start:page - start + PAGE].ljust(PAGE, b'\0')
+    return EMPTY
+
+
+def pci_name(number):
+    """The number is as port CF8h takes it, where some processors have more bits of the register above the bus"""
+    return 'PCI register %Xh of %X:%Xh.%X' % (number & 0xFF | number >> 16 & 0xF00, number >> 16 & 0xFF,
+                                              number >> 11 & 0x1F, number >> 8 & 7)

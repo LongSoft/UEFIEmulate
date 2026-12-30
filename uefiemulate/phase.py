@@ -113,6 +113,7 @@ def left_out(**kept):
 class Phase:
     INTERFACE = 'interface'  # What the phase calls that by which modules find each other
     REGISTERS = REGISTERS  # Where the registers begin
+    MACHINE = Machine
 
     def __init__(self, image, options, log):
         for name, limit in LIMITS.items():
@@ -163,7 +164,7 @@ class Phase:
         """A new one, on which nothing happened yet"""
         self.close()
         self.lines = Kept()
-        self.machine = Machine(bits, self.lines.append)
+        self.machine = self.MACHINE(bits, self.lines.append)
         self.machine.seconds, self.machine.until = seconds, self.options.until
         self.machine.msrs.update(self.options.msrs)
         self.machine.memory.update(self.options.memory)
@@ -428,7 +429,7 @@ class Phase:
         self._read_block(self.machine.get_port, *arguments, False)
 
     def _write_port_block(self, *arguments):
-        self._write_block(lambda port, value, _: self.machine.set_port(port, value), *arguments, False)
+        self._write_block(self.machine.set_port, *arguments, False)
 
     def _note_configuration(self, address):
         """Notes the use of a PCI register, by the address that the services for them take. It is always 0"""

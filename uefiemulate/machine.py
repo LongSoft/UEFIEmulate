@@ -3,6 +3,7 @@
 doesn't is made up, and each such place is named in `made_up`"""
 import collections
 import contextlib
+import functools
 import gc
 import itertools
 import re
@@ -295,6 +296,7 @@ class Arguments:
             return self._machine.number(self._stack + (1 + number) * registers.size)
 
 
+@functools.lru_cache(maxsize=256)
 def _cpuid_of_engine(function):
     """What the processor of the engine says in EAX, EBX, ECX and EDX"""
     uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32)
@@ -302,7 +304,7 @@ def _cpuid_of_engine(function):
     uc.mem_write(0, CPUID)
     uc.reg_write(x86.UC_X86_REG_EAX, function)
     uc.emu_start(0, len(CPUID))
-    return [uc.reg_read(register) for register in CPUID_REGISTERS]
+    return tuple(uc.reg_read(register) for register in CPUID_REGISTERS)
 
 
 class Machine:
@@ -328,6 +330,8 @@ class Machine:
         self.chance = None  # A random.Random for random numbers that are the same in each run, or else the engine's
         self.stack_top = STACK_TOP  # Where the stack of a call starts
         self.ignored_writes = 0  # Those to flash
+        self.refused = 0  # Stands for what these writes were
+        self.end = END  # The address where a call is over
         self._flash, self._devices = [], []
         self._unlocked = False  # Whether flash takes the write that _ignore_write makes now
         self._handlers = {}
@@ -343,7 +347,8 @@ class Machine:
         self._map_functions(CONTINUE)
         self.uc.mem_map(STACK, STACK_SIZE)
         self.uc.mem_map(HEAP, HEAP_SIZE)
-        self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_function, None, CONTINUE, FUNCTIONS + FUNCTIONS_SIZE - 1)
+        self._function_hook = self.uc.hook_add(unicorn.UC_HOOK_CODE, self._on_function, None, CONTINUE,
+                                               FUNCTIONS + FUNCTIONS_SIZE - 1)
         self.uc.hook_add(unicorn.UC_HOOK_MEM_UNMAPPED, self._on_nothing)
         self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE_PROT, self._on_refused)
         self.uc.hook_add(unicorn.UC_HOOK_INSN, self._on_in, None, 1, 0, x86.UC_X86_INS_IN)
@@ -404,8 +409,8 @@ class Machine:
         def read(_uc, offset, size, _):
             return self._get_register(start + offset, size)
 
-        def write(_uc, offset, _size, value, _):
-            self._set_register(start + offset, value)
+        def write(_uc, offset, size, value, _):
+            self._set_register(start + offset, value, size)
         self._claim(name, start, end - start, lambda: self.uc.mmio_map(start, end - start, read, None, write, None))
         self._devices.append((start, end))
         self.log('%s at %Xh to %Xh' % (name, start, end))
@@ -418,11 +423,12 @@ class Machine:
 
     def _get_register(self, address, size):
         address, bit = self._register(address)
-        return self._get(self.memory, address, 'memory at %Xh' % address) >> bit & (1 << 8 * size) - 1
+        value = self._get(self.memory, address, 'memory at %Xh' % address, 8 if bit else size)
+        return value >> bit & (1 << 8 * size) - 1
 
-    def _set_register(self, address, value):
+    def _set_register(self, address, value, size):
         address, _ = self._register(address)
-        self._set(self.memory, address, 'memory at %Xh' % address, value)
+        self._set(self.memory, address, 'memory at %Xh' % address, value, size)
 
     def is_device(self, address):
         return any(start <= address < end for start, end in self._devices)
@@ -513,18 +519,18 @@ class Machine:
 
     def set(self, address, value, size):
         if self.is_device(address):
-            self._set_register(address, value)
+            self._set_register(address, value, size)
         else:
             self.put(address, value, size)
 
     def get_port(self, port, size):
         return self._get(self.ports, port, 'port %Xh' % port, size)
 
-    def set_port(self, port, value):
+    def set_port(self, port, value, size=4):
         if port in self.listeners:
             self.listeners[port](value)
         if port in self.ports or port not in self.listeners:
-            self._set(self.ports, port, 'port %Xh' % port, value)
+            self._set(self.ports, port, 'port %Xh' % port, value, size)
 
     def watch(self, address, size):
         """Finds the instructions for MSRs, the time and random numbers in this code, as the engine has no other way to
@@ -567,7 +573,7 @@ class Machine:
         other memory or into its own data, so what watch() did not see is looked at here. The engine then has to start
         at this block anew, as it asks for hooks only while it translates"""
         address = block.pc
-        if FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
+        if self._function_hook is not None and FUNCTIONS <= address < FUNCTIONS + FUNCTIONS_SIZE:
             return
         places = [(address + at, handler, data) for at, handler, data in self._places(self._peek(address, block.size))
                   if (address + at, handler == self._on_jump) not in self._hooked]
@@ -604,18 +610,27 @@ class Machine:
         if self._is_suspect:  # Only then somebody asks
             self._touched[name] = not callable(value)
         if value is None:
-            self.make_up(name, values is self.memory)
+            value = self._unknown(values, number, name, size)
         elif callable(value):
             value = value(None)
         return (value or 0) & (1 << 8 * size) - 1
 
-    def _set(self, values, number, name, value):
+    def _unknown(self, values, _number, name, _size):
+        """What a register gives that has no value among these"""
+        self.make_up(name, values is self.memory)
+        return 0
+
+    def _set(self, values, number, name, value, size=8):
         """This is no change by itself. Only what the module reads afterwards can be one"""
         self.on_set(name, value)
         if number not in values:
-            self.make_up(name, values is self.memory)
+            self._keep(values, number, name, value, size)
         elif callable(values[number]):
             values[number](value)
+
+    def _keep(self, values, _number, name, _value, _size):
+        """What is written to such a register is lost"""
+        self.make_up(name, values is self.memory)
 
     def listen(self, on_step, on_access):
         """Until the function that this returns is called, on_step(address) is told of each instruction that runs, and
@@ -687,8 +702,8 @@ class Machine:
     def _on_in(self, _uc, port, size, _):
         return self.get_port(port, size)
 
-    def _on_out(self, uc, port, _size, value, _):
-        self.set_port(port, value)
+    def _on_out(self, uc, port, size, value, _):
+        self.set_port(port, value, size)
         if self._ending:
             uc.emu_stop()
 
@@ -881,14 +896,18 @@ class Machine:
     def _call(self, address, *arguments):
         self._frames.clear()
         self._ending = None
-        self._enter(self.stack_top, END, address, arguments)
+        self._enter(self.stack_top, self.end, address, arguments)
+        return self._go_on()
+
+    def _go_on(self):
+        """Runs from the place on until something ends the call"""
         self._end = min(time.monotonic() + self.seconds, self.until)
         while True:
             is_over = self._run(self._end - time.monotonic())
             if self._ending:
                 return self._ending
-            if self.place == END:
-                return Ending('returned', self.uc.reg_read(self.registers.result), END, '')
+            if self.place == self.end:
+                return Ending('returned', self.uc.reg_read(self.registers.result), self.end, '')
             if self._is_suspect:
                 ending = self._look() or self._ending
                 if ending:
@@ -924,7 +943,7 @@ class Machine:
         self._starts_anew = False
         try:
             with _Alarm(seconds, self.uc.emu_stop) as alarm:
-                self.uc.emu_start(self.place, END)
+                self._start_engine()
         except unicorn.UcError as error:
             self._settle(error)
             return None
@@ -932,6 +951,10 @@ class Machine:
             self.uc.ctl_flush_tb()
             return None
         return alarm.is_over
+
+    def _start_engine(self, count=0):
+        """Runs the next instructions, so many of them if there is a count"""
+        self.uc.emu_start(self.uc.reg_read(self.registers.place), self.end, count=count)
 
     def _settle(self, error):
         """What an error of the engine means: a write to flash changes nothing, and all others end the call"""
@@ -949,7 +972,7 @@ class Machine:
         """Runs so many instructions. The engine only counts those that it translates anew"""
         self.uc.ctl_flush_tb()
         try:
-            self.uc.emu_start(self.place, END, count=count)
+            self._start_engine(count)
         finally:
             self.uc.ctl_flush_tb()
 
@@ -964,7 +987,8 @@ class Machine:
         """Lets one instruction write to flash and puts the old bytes back"""
         old = []
 
-        def remember(_uc, _access, address, size, _value, _):
+        def remember(_uc, _access, address, size, value, _):
+            self.refused = hash((self.refused, address, size, value))
             for start, flash_size in self._flash:
                 first, end = max(start, address), min(start + flash_size, address + size)
                 if first < end:
@@ -1006,7 +1030,7 @@ class Machine:
 
         def on_step(uc, address, _size, _):
             # Not the register for the place, which is behind an instruction that a handler took over
-            state = (address, *(uc.reg_read(r) for r in registers))
+            state = (address, *(uc.reg_read(r) for r in registers), *self._content())
             if state in seen and not found:
                 found.append(self._changes - seen[state])
             seen[state] = self._changes
@@ -1022,13 +1046,13 @@ class Machine:
         hooks = [self.uc.hook_add(unicorn.UC_HOOK_CODE, on_step),
                  self.uc.hook_add(unicorn.UC_HOOK_MEM_WRITE, on_write)]
         try:
-            while not found and not self._ending and self.place != END and len(states) < LOOK_STEPS:
+            while not found and not self._ending and self.place != self.end and len(states) < LOOK_STEPS:
                 self._starts_anew = False
                 try:
                     self._steps(LOOK_STEPS - len(states))
                     if self._starts_anew:
                         continue
-                    if not self._ending and self.place != END and len(states) < LOOK_STEPS:
+                    if not self._ending and self.place != self.end and len(states) < LOOK_STEPS:
                         self._ending = self._halted()
                 except unicorn.UcError as error:
                     if states:
@@ -1045,6 +1069,10 @@ class Machine:
         if self._touched and all(self._touched.values()):
             return Ending('waits', 0, self.place, 'it waits for ' + ', '.join(self._touched))
         return None
+
+    def _content(self):
+        """What else belongs to a state that a loop can come back to"""
+        return ()
 
     def _keeps_nothing(self, address, size):
         """Whether what is written there is lost: in a register, and in flash"""

@@ -80,12 +80,14 @@ static void blocks(u32* s, const u8* data, size count)
 
 @unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
 class MachineTest(unittest.TestCase):
+    MACHINE = Machine
+
     def machine(self, body, bits=32, more=''):
         """A machine with a module whose entry has this body, and the address of the entry"""
         entry = 'size entry(size a, size b, size c, size d, size e, size f)\n{\n    %s\n    %s\n}\n' % (UNUSED, body)
         module = loader.load(modules.build(INSTRUCTIONS + more + entry, bits), 0x2000000)
         self.log = []
-        machine = Machine(bits, self.log.append)
+        machine = self.MACHINE(bits, self.log.append)
         self.addCleanup(machine.close)
         machine.map('module', module.base, module.content)
         machine.watch(module.base, len(module.content))
