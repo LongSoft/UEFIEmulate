@@ -38,10 +38,10 @@ Run = collections.namedtuple('Run', 'ending core names codes codes_left writes l
                                     'looks left before stack lowest registers code all_codes way asked '
                                     'file', defaults=((), None))
 # How a board starts with an image, and with each changed copy of it, as no board asks the image for this. flash_end is
-# where the flash ends in the image, and distance how far from the flash its copy is where the processor starts, or 0.
-# entries has {address: GUID} of the PEI cores, and names is that of a Run. loops has the addresses where runs were
-# in an endless loop, which only makes the next ones quicker
-Setup = collections.namedtuple('Setup', 'flash_end distance is_for_amd entries names loops', defaults=((),))
+# where the flash ends in the image, bits what the SEC core is made for, and distance how far from the flash its copy is
+# where the processor starts, or 0. entries has {address: GUID} of the PEI cores, and names is that of a Run. loops has
+# the addresses where runs were in an endless loop, which only makes the next ones quicker
+Setup = collections.namedtuple('Setup', 'flash_end bits distance is_for_amd entries names loops', defaults=((),))
 
 
 class NoSec(ValueError):
@@ -71,18 +71,19 @@ class Sec(hardware.Hardware, phase.Phase):
                     if name:
                         self.names[guid] = name
         self._file = found[SEC_KIND][-1][0] if found[SEC_KIND] else None  # That nearest to where the processor starts
-        self._distance = setup.distance if setup else self._find_distance(found[SEC_KIND])
+        self._bits, self._distance = (setup.bits, setup.distance) if setup else self._look_at_core(found[SEC_KIND])
         entries = [(self._entry_of(address), guid) for address, guid in found[CORE_KIND]]
         self._entries = {entry: guid for entry, guid in entries if entry}
         if setup:  # A core that says something else of itself is still where it was for code that doesn't ask it
             self._entries.update(setup.entries)
         if not self._entries:
             raise NoSec('the image has no PEI core that runs where it lies, so nobody would see when the SEC code ends')
-        self.setup = setup or Setup(self.flash.place + len(self.flash.image), self._distance, self.flash.is_for_amd(),
-                                    self._entries, self.names)
+        self.setup = setup or Setup(self.flash.place + len(self.flash.image), self._bits, self._distance,
+                                    self.flash.is_for_amd(), self._entries, self.names)
 
-    def _find_distance(self, cores):
-        """How far from the flash the copy of it is where the SEC code runs. Raises NoSec if there is none that can"""
+    def _look_at_core(self, cores):
+        """(for how many bits it is, how far from the flash the copy of it is where the SEC code runs). Raises NoSec if
+        there is none that can"""
         if not cores:
             raise NoSec('the image has no SEC core in a volume that the processor sees')
         address, guid = cores[-1]
@@ -90,9 +91,7 @@ class Sec(hardware.Hardware, phase.Phase):
             bits, wanted = loader.made_for(self.flash.code(address) or b'')  # Nobody loads it before it runs
         except loader.DamagedModule as error:
             raise NoSec('its SEC core %s can not run: %s' % (guid, error)) from None
-        if bits != 32:
-            raise NoSec('64-bit SEC cores are not run yet, and %s is one' % guid)
-        return self._distance_to_copy(address, wanted)
+        return bits, self._distance_to_copy(address, wanted)
 
     def _place_of(self, file):
         """Where the code of a file is, or None if it is packed"""
@@ -121,7 +120,7 @@ class Sec(hardware.Hardware, phase.Phase):
         return super().run(None)
 
     def _try(self, _data, seconds):
-        self._make_machine(32, seconds)
+        self._make_machine(self._bits, seconds)
         machine = self.machine
         self._writes, self._written, self._core = phase.Kept(), {}, None
         self._last = collections.deque(maxlen=MOST_LAST)

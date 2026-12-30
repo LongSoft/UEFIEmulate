@@ -308,6 +308,7 @@ def _cpuid_of_engine(function):
 
 
 class Machine:
+
     def __init__(self, bits, log):
         self.bits, self.registers, self.log = bits, REGISTERS[bits], log
         self.seconds = 60  # For each call
@@ -712,8 +713,13 @@ class Machine:
         aren't there or None stay those of the engine"""
         for function, given in functions.items():
             given = (*given, *(None,) * (len(CPUID_REGISTERS) - len(given)))
-            values = [own if value is None else value for value, own in zip(given, _cpuid_of_engine(function))]
+            own = self._cpuid(function)
+            values = [one if value is None else value for value, one in zip(given, own)]
             self._processor[function] = None not in given, values
+
+    def _cpuid(self, function):
+        """What the processor says without the user"""
+        return _cpuid_of_engine(function)
 
     def _on_cpuid(self, uc, _):
         """The engine describes a processor of its own"""
@@ -723,9 +729,13 @@ class Machine:
             self.make_up('CPUID function %Xh' % function)
         if values is None:
             return 0  # So that the instruction still runs
-        for register, value in zip(CPUID_REGISTERS if self.bits == 32 else CPUID_WIDE_REGISTERS, values):
-            uc.reg_write(register, value)  # The upper halves become 0
+        self._say_of_processor(values)
         return 1
+
+    def _say_of_processor(self, values):
+        """In the registers for the answer of CPUID, whose upper halves become 0"""
+        for register, value in zip(CPUID_REGISTERS if self.bits == 32 else CPUID_WIDE_REGISTERS, values):
+            self.uc.reg_write(register, value)
 
     def _on_chance(self, uc, address, size, _):
         self.make_up('random numbers')

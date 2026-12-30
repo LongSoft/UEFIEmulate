@@ -2,12 +2,14 @@
 """A machine as it is on a board before there is memory, from the reset of the processor on"""
 import array
 import functools
+import struct
 
 import unicorn
 from unicorn import x86_const as x86
 
-from uefiemulate.machine import (CPUID_REGISTERS, FLAGS, FLOATS, FUNCTIONS, HEAP, HEAP_SIZE, PAGE, SEGMENT, SEGMENTS,
-                                 STACK, STACK_SIZE, VECTORS, WIDEST, Machine, _cpuid_of_engine)
+from uefiemulate import avx
+from uefiemulate.machine import (ALL_REGISTERS, FLAGS, FLOATS, FUNCTIONS, HEAP, HEAP_SIZE, PAGE, SEGMENT, SEGMENTS,
+                                 STACK, STACK_SIZE, VECTORS, WIDEST, Machine)
 
 MASK, FOUR_GB = 0xFFFFFFFF, 1 << 32
 # The first instruction, and the selector of its segment. It fits another base, as only a reset can bring about
@@ -16,9 +18,17 @@ REAL_CODE_KIND, SEGMENT_LIMIT = 0x9B, 0xFFFF
 SEGMENT_PLACE = SEGMENTS + 0x800  # Of the entry that makes this segment, behind those that all machines have
 RESET_CR0 = 0x60000010  # Real mode, without the cache
 DATA_SEGMENTS = x86.UC_X86_REG_DS, x86.UC_X86_REG_ES, x86.UC_X86_REG_FS, x86.UC_X86_REG_GS, x86.UC_X86_REG_SS
-CLEARED = (x86.UC_X86_REG_EAX, x86.UC_X86_REG_EBX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI,
-           x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESP, x86.UC_X86_REG_CR3, x86.UC_X86_REG_CR4)
+PAGING = x86.UC_X86_REG_CR3, x86.UC_X86_REG_CR4
+# An engine for 64 bits starts in that mode. These are the steps out of it: (register, value)
+LEAVE_LONG_MODE = ((x86.UC_X86_REG_CR4, 0x20), (x86.UC_X86_REG_CR0, 0x80000011), (x86.UC_X86_REG_CR0, 0x11),
+                   (x86.UC_X86_REG_CR4, 0))
+FAR_JUMP = struct.Struct('<BIH')
+# The MSRs that the engine needs itself for 64 bits: the one that switches this mode on, and the bases of FS and GS
+MODE_MSR, ENGINE_MSRS = 0xC0000080, (0xC0000080, 0xC0000100, 0xC0000101, 0xC0000102)
+HIGH_END = 1 << 46  # Of the registers above 4 GB that a board for 64-bit code has
 SIGNATURE = 1  # The function of CPUID that gives in EAX what EDX has after a reset
+# What this function says in ECX: that the processor has AVX and saves its registers, and that CR4 allows the use
+HAS_AVX, IS_ALLOWED, ALLOWED_IN_CR4 = 5 << 26, 1 << 27, 1 << 18
 # The function that lists the caches. The engine has none of the third level, and code looks for one without an end
 CACHES, THIRD_LEVEL, THIRD_LEVEL_CACHE = 4, 3, (0x1C163, 0x3C0003F, 0x1FFF, 6)  # 8 MB, shared by all cores
 PCI_ADDRESS, PCI_DATA, PCI_ENABLED = 0xCF8, range(0xCFC, 0xD00), 1 << 31
@@ -32,8 +42,9 @@ LOW_RANGES = {0x250: (0, 0x10000), 0x258: (0x80000, 0x4000), 0x259: (0xA0000, 0x
               **{0x268 + i: (0xC0000 + i * 0x8000, 0x1000) for i in range(8)}}
 TYPE, MORE_BITS = 0xFF, 0x18
 # {name: register} of those that code uses to keep something as long as there is no memory
-WIDE_REGISTERS = {name + str(i): register + i for name, register, count in (
-    ('MM', FLOATS[0], 8), ('XMM', VECTORS[0], 8), ('DR', x86.UC_X86_REG_DR0, 4)) for i in range(count)}
+WIDE_REGISTERS = {bits: {name + str(i): register + i for name, register, count in (
+    ('MM', FLOATS[0], 8), vectors, ('DR', x86.UC_X86_REG_DR0, 4)) for i in range(count)}
+    for bits, vectors in ((32, ('XMM', VECTORS[0], 8)), (64, ('YMM', avx.YMM[0], 16)))}
 KINDS = 'memory', 'ports', 'msrs', 'pci'  # Of registers
 GIVEN_UP = 'given up'  # The kind of an ending: it is no end of the code, but a limit that is the same on each computer
 # The bytes that code can use before that: pages with registers that it writes to, and a memory that worked before it
@@ -68,6 +79,8 @@ class Board(Machine):
     def __init__(self, bits, log):
         self._code_start = 0  # Where the code segment starts in memory
         self._follower = None  # The hook that finds this out, as long as the code of the reset runs
+        # {function of CPUID: values} of the processor that the code is for, where the user says nothing. It is made up
+        self.assumed = {}
         super().__init__(bits, log)
         # {number as port CF8h takes it, without the highest bit: value}, as `ports`. A value has 4 bytes
         self.pci = {}
@@ -80,13 +93,14 @@ class Board(Machine):
         # The (start, end) of each range where the cache is memory, so that nobody sees what else is at this address
         self.caches = []
         self._watched = []  # The (start, end, work, hook) of each part whose reads somebody wants to hear of
-        # {function of CPUID: values} of the processor that the code is for, where the user says nothing. It is made up
-        self.assumed = {}
+        self._own = {}  # {(start, end) of a copy: a 1 for each byte that code wrote there}
         self._is_alone = False  # Whether nothing of the emulator is in the memory
         self._late = 0, 0  # The (start, end) of the memory that is only there once code uses it
         self._late_size = 0  # How much of it is there
         self._memory = []  # The (start, end) of all memory, and the (address, bytes) of what was there at first
         self._contents = []
+        if bits == 64:
+            self.uc.hook_add(unicorn.UC_HOOK_INSN_INVALID, lambda uc, _: avx.run(uc))
 
     # The processor
 
@@ -103,18 +117,28 @@ class Board(Machine):
     def reset(self, first=FIRST):
         """Puts the processor where it is after a reset. Some start at another instruction than the usual one"""
         uc, segment = self.uc, first & ~SEGMENT_LIMIT
+        if self.bits == 64:
+            for register, value in LEAVE_LONG_MODE:
+                uc.reg_write(register, value)
+            uc.msr_write(MODE_MSR, 0)
+            uc.mem_map(SEGMENTS, PAGE)
         entry = SEGMENT.pack(SEGMENT_LIMIT, segment & 0xFFFF, segment >> 16 & 0xFF, REAL_CODE_KIND, 0, segment >> 24)
         uc.mem_write(SEGMENT_PLACE, entry)
         uc.reg_write(x86.UC_X86_REG_GDTR, (0, SEGMENT_PLACE - FIRST_SELECTOR, SEGMENT_LIMIT, 0))
-        uc.reg_write(x86.UC_X86_REG_CS, FIRST_SELECTOR)
+        if self.bits == 32:
+            uc.reg_write(x86.UC_X86_REG_CS, FIRST_SELECTOR)
+        else:  # Here that would only change the selector, and nothing but an instruction loads the segment
+            jump = FAR_JUMP.pack(0xEA, first & SEGMENT_LIMIT, FIRST_SELECTOR)
+            uc.mem_write(SEGMENT_PLACE + SEGMENT.size, jump)
+            uc.emu_start(SEGMENT_PLACE + SEGMENT.size, first, count=1)
         uc.reg_write(x86.UC_X86_REG_CR0, RESET_CR0)  # From here on a selector says where its segment starts
-        for register in DATA_SEGMENTS + CLEARED:
+        for register in DATA_SEGMENTS + PAGING + ALL_REGISTERS[self.bits]:
             uc.reg_write(register, 0)
         for table in x86.UC_X86_REG_GDTR, x86.UC_X86_REG_IDTR:
             uc.reg_write(table, (0, 0, SEGMENT_LIMIT, 0))
         uc.reg_write(x86.UC_X86_REG_EFLAGS, FLAGS)
         _, values = self._processor.get(SIGNATURE, (False, None))
-        uc.reg_write(x86.UC_X86_REG_EDX, (values or self._assumed(SIGNATURE) or _cpuid_of_engine(SIGNATURE))[0])
+        uc.reg_write(self.registers.upper, (values or self._cpuid(SIGNATURE))[0])
         self._code_start = segment
         if self._follower is None:
             self._follower = uc.hook_add(unicorn.UC_HOOK_CODE, self._follow)
@@ -126,9 +150,13 @@ class Board(Machine):
                            (HEAP, HEAP + HEAP_SIZE)):
             self.uc.mem_unmap(start, end - start)
         self.uc.hook_del(self._function_hook)
-        self._function_hook, self.end = None, FOUR_GB  # No code of 32 bits comes there
+        # No instruction starts in the last byte of the flash. Whenever the engine stops, it asks the page tables of the
+        # code for this address, and takes it for a fault of the code if they don't have it
+        self._function_hook, self.end = None, FOUR_GB - 1
         self._is_alone = True
         self.fill_gaps()
+        if self.bits == 64:
+            self.device('registers', FOUR_GB, HIGH_END)
 
     def _claim(self, name, address, size, work):
         if self._is_alone:
@@ -161,18 +189,29 @@ class Board(Machine):
 
     def _on_cpuid(self, uc, data):
         function, part = uc.reg_read(x86.UC_X86_REG_EAX), uc.reg_read(x86.UC_X86_REG_ECX)
-        values = THIRD_LEVEL_CACHE if (function, part) == (CACHES, THIRD_LEVEL) else self._assumed(function)
-        if function in self._processor or not values:
+        has_avx = self.bits == 64 and function == SIGNATURE
+        is_given, values = self._processor.get(function, (False, None))
+        if values is None and (function, part) == (CACHES, THIRD_LEVEL):
+            values = THIRD_LEVEL_CACHE
+        elif values is None and (has_avx or function in self.assumed):
+            values = self._cpuid(function)
+        elif not has_avx:
             return super()._on_cpuid(uc, data)
-        self.make_up('CPUID function %Xh' % function)
-        for register, value in zip(CPUID_REGISTERS, values):
-            uc.reg_write(register, value)
+        if has_avx:  # One bit only says what CR4 has
+            is_allowed = uc.reg_read(x86.UC_X86_REG_CR4) & ALLOWED_IN_CR4
+            values = [*values[:2], values[2] & ~IS_ALLOWED | (IS_ALLOWED if is_allowed else 0), values[3]]
+        if not is_given:
+            self.make_up('CPUID function %Xh' % function)
+        self._say_of_processor(values)
         return 1
 
-    def _assumed(self, function):
-        """All values of a function, with those of the engine behind the ones that are assumed. None without any"""
-        values = self.assumed.get(function)
-        return values and [*values, *_cpuid_of_engine(function)[len(values):]]
+    def _cpuid(self, function):
+        """As that of the machine, but with what is assumed. 64-bit code needs AVX, and avx.run() is there for that"""
+        own, assumed = super()._cpuid(function), self.assumed.get(function, ())
+        values = [*assumed, *own[len(assumed):]]
+        if self.bits == 64 and function == SIGNATURE:
+            values[2] |= HAS_AVX
+        return values
 
     # Registers
 
@@ -220,7 +259,7 @@ class Board(Machine):
     def _unknown(self, values, number, name, size):
         """What was written there. The rest is made up: what a reset leaves, or 0"""
         if values is self.msrs and number in self._kept_msrs:
-            return self._kept_msrs[number]
+            return self._kept_msrs[number] if not self._is_of_engine(number) else self.uc.msr_read(number)
         kept = self._kept(values)
         found = [kept and kept.get(number + i) for i in range(size)]
         if None in found:
@@ -231,9 +270,14 @@ class Board(Machine):
             return RESET_MSRS.get(number, 0)
         return int.from_bytes(bytes(one or 0 for one in found), 'little')
 
+    def _is_of_engine(self, number):
+        return self.bits == 64 and number in ENGINE_MSRS
+
     def _keep(self, values, number, name, value, size):
         if values is self.msrs:
             kept, new = self._kept_msrs, {number: value}
+            if self._is_of_engine(number):
+                self.uc.msr_write(number, value)
         else:
             kept, new = self._kept(values), {number + i: value >> 8 * i & 0xFF for i in range(size)}
         if kept is None:
@@ -258,7 +302,7 @@ class Board(Machine):
 
     def wide_registers(self):
         """{name: value} of the registers of the processor that hardly any compiler uses, but SEC code does"""
-        return {name: self.uc.reg_read(register) for name, register in WIDE_REGISTERS.items()}
+        return {name: self.uc.reg_read(register) for name, register in WIDE_REGISTERS[self.bits].items()}
 
     def fill_gaps(self):
         """Puts registers where nothing is. On a board nobody hears of it when code uses such an address"""

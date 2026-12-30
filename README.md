@@ -6,7 +6,7 @@ changed image.
 
 | Command | What it runs |
 |---|---|
-| `sec` | the [SEC code](#the-sec-code) of an image: all that the processor runs from its reset to the start of the PEI core. Only 32-bit SEC cores work |
+| `sec` | the [SEC code](#the-sec-code) of an image: all that the processor runs from its reset to the start of the PEI core |
 | `pei-core` | the [PEI core](#the-pei-core) of an image, which starts the PEI modules of the image by itself |
 | `pei`, `dxe`, `smm` | a [single module](#running-a-module): a PEI module, a DXE driver or an SMM driver, 32-bit or 64-bit. The SMI handlers that an SMM driver registers are listed, and called only when the command asks for one with `--smi` |
 
@@ -314,7 +314,9 @@ image's own order, on a board without a chipset:
   some boards with a processor of AMD copies the flash there first, and `sec` starts in such a copy then. What is read
   of the copy counts as read of the image.
 - **The processor** is the first one of the board. An image with the table for the security processor of AMD gets one of
-  AMD, others get that of the engine. `--cpuid` gives another one.
+  AMD, others get that of the engine. `--cpuid` gives another one. For a 64-bit SEC core it says that it has AVX, as such
+  code keeps registers in the upper halves of the YMM registers. The two instructions for that work, but no others of
+  AVX, so code that uses more of it ends in a fault.
 
 The answer is DIFFERENT if the PEI core doesn't start any more, if it is another one, or if port 80h shows other codes.
 The lines below it say where the run ended, and what was written last before that, which can be an error code. There is
@@ -353,7 +355,7 @@ the code showed other codes or wrote to other registers up to there, and else th
 | `--total-seconds N` | how long all runs may take together, as for the PEI core |
 | `--utef` | [streams for programs](#streams-for-programs) |
 
-The SEC core has to be a 32-bit one, and the PEI core has to run where it is in the flash, or in the copy of that.
+The SEC core can be a 32-bit or a 64-bit one. The PEI core has to run where it is in the flash, or in the copy of that.
 Without `--changed` the exit code is 0 if the PEI core starts, and 3 if not.
 
 ### Streams for programs

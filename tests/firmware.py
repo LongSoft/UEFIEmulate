@@ -21,6 +21,7 @@ FORMS = {NEW: '#define HANDOFF_VOLUME ((const Handoff*)handoff)->volume\n'
 HANGS = 'for (;;) __asm__ volatile("pause");'
 # What comes before the C code of a SEC core, by the places before the end of the flash
 SEGMENTS, RESET_CODE, FLAT_CODE, ENTRIES, RESET = 0xA0, 0x80, 0x68, 0x20, 0x10
+PAGES, LONG_CODE = 0x3000, 0x100  # The same of what only 64-bit code needs: two pages of tables, and the way there
 SEC_SOURCE = '''
 static u8 in(u16 port) { u8 value; __asm__ volatile("inb %%1, %%0" : "=a"(value) : "d"(port)); return value; }
 static void out(u16 port, u32 value) { __asm__ volatile("outl %%0, %%1" : : "a"(value), "d"(port)); }
@@ -79,19 +80,39 @@ def image(bits, parts, form=NEW, core=None, size=SIZE, end=FOUR_GB):
     return images.volume(files, size)
 
 
-def _reset_parts(end, entries):
+def _long_mode_parts(end):
+    """What _reset_parts() has besides for 64-bit code. The tables are in the flash, so the processor can't mark there
+    what it used, and they say that already"""
+    pages, code = end - PAGES, end - LONG_CODE
+    tables = struct.pack('<Q4088x', pages + 0x1000 | 0x23) + struct.pack('<512Q', *(i << 30 | 0xE3 for i in range(512)))
+    # mov eax, cr4; or eax, 620h; mov cr4, eax; mov eax, PAGES; mov cr3, eax; mov ecx, C0000080h; rdmsr
+    # or eax, 100h; wrmsr; mov eax, cr0; or eax, 80000000h; mov cr0, eax; jmp far 18h:the next one
+    before = (bytes.fromhex('0F20E0 0D20060000 0F22E0 B8') + struct.pack('<I', pages) +
+              bytes.fromhex('0F22D8 B9800000C0 0F32 0D00010000 0F30 0F20C0 0D00000080 0F22C0 EA'))
+    # mov esp, FEF0FFF0h; mov eax, ENTRIES + 8; call [rax]; hlt
+    return {PAGES: tables, LONG_CODE: before + struct.pack('<IH', code + len(before) + 6, 0x18) +
+            bytes.fromhex('BCF0FFF0FE B8') + struct.pack('<I', end - ENTRIES + 8) + bytes.fromhex('FF10 F4')}
+
+
+def _reset_parts(end, entries, bits):
     """{place before the end: bytes} of the code that runs after a reset, for an image that ends there in the memory"""
+    parts = _long_mode_parts(end) if bits == 64 else {}
+    if bits == 32:  # mov esp, FEF0FFF0h; call [ENTRIES + 4]; hlt
+        start = bytes.fromhex('BCF0FFF0FE FF15') + struct.pack('<IB', end - ENTRIES + 4, 0xF4)
+    else:  # mov eax, LONG_CODE; jmp eax
+        start = b'\xB8' + struct.pack('<I', end - LONG_CODE) + b'\xFF\xE0'
     return {
-        SEGMENTS: struct.pack('<HIHQQ', 23, end - SEGMENTS, 0, 0x00CF93000000FFFF, 0x00CF9B000000FFFF),
+        **parts,
+        SEGMENTS: struct.pack('<HIHQQQ', 31, end - SEGMENTS, 0, 0x00CF93000000FFFF, 0x00CF9B000000FFFF,
+                              0x00AF9B000000FFFF),
         # lgdt cs:[FF60h]; mov eax, cr0; or al, 1; mov cr0, eax; jmp far 10h:FLAT_CODE
         RESET_CODE: bytes.fromhex('2E660F011660FF 0F20C0 0C01 0F22C0 66EA') + struct.pack('<IH', end - FLAT_CODE, 16),
         # mov ax, 8; mov ds, ax; mov es, ax; mov ss, ax; mov ecx, 200h; mov eax, FEF00006h; xor edx, edx; wrmsr
         # inc ecx; mov eax, FFFF0800h; mov dl, 0Fh; wrmsr; mov cx, 2FFh; mov eax, C00h; xor edx, edx; wrmsr
-        # mov esp, FEF0FFF0h; call [ENTRIES + 4]; hlt
         FLAT_CODE: bytes.fromhex('66B80800 668ED8 668EC0 668ED0 B900020000 B80600F0FE 31D2 0F30 41 B80008FFFF B20F'
-                                 '0F30 66B9FF02 B8000C0000 31D2 0F30 BCF0FFF0FE FF15') +
-                   struct.pack('<IB', end - ENTRIES + 4, 0xF4),
-        ENTRIES: struct.pack('<2I', *(entries[kind] & 0xFFFFFFFF for kind in (PEI_CORE, SEC_CORE))),
+                                 '0F30 66B9FF02 B8000C0000 31D2 0F30') + start,
+        ENTRIES: struct.pack('<2I' if bits == 32 else '<2Q', *(
+            entries[kind] & 0xFFFFFFFF for kind in (PEI_CORE, SEC_CORE))),
         RESET: bytes.fromhex('E98DFF')}  # To RESET_CODE
 
 
@@ -103,7 +124,7 @@ def sec_image(body, parts=(), bits=32, end=FOUR_GB):
     entries = {kind: loader.load(flash.code(address)).entry
                for volume in flash.volumes for address, _, kind in flash.files(flash.base + volume)
                if kind in (PEI_CORE, SEC_CORE)}
-    for before, part in _reset_parts(end, entries).items():
+    for before, part in _reset_parts(end, entries, bits).items():
         content[len(content) - before:len(content) - before + len(part)] = part
     return bytes(content)
 

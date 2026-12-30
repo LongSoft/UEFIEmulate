@@ -46,6 +46,12 @@ def header_of(image, wanted):
 
 @unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
 class Sec(unittest.TestCase):
+    BITS = 32
+    FOR_THE_MODE = []  # The register that the way to code of so many bits reads and writes once
+
+    def sec_image(self, body, parts=(), **more):
+        return firmware.sec_image(body, parts, self.BITS, **more)
+
     def run_image(self, image, **options):
         self.lines = []
         runner = sec.Sec(image, sec.Options(**options), self.lines.append)
@@ -53,7 +59,7 @@ class Sec(unittest.TestCase):
         return runner.run()
 
     def run_sec(self, body, parts=(), **options):
-        return self.run_image(firmware.sec_image(body, parts), **options)
+        return self.run_image(self.sec_image(body, parts), **options)
 
     def answers_for(self, image, *places, control=False, **options):
         runs = changed.SecRuns(image, sec.Options(**options), lambda line: None)
@@ -70,7 +76,7 @@ class Runs(Sec):
         self.assertEqual([value for _, value in run.codes], [1, 2])
 
     def test_a_check_that_fails(self):
-        image = firmware.sec_image(CHECK, [firmware.data(DATA, CONTENT)])
+        image = self.sec_image(CHECK, [firmware.data(DATA, CONTENT)])
         self.assertEqual(self.run_image(image).ending.kind, sec.HANDED_OVER)
         run = self.run_image(firmware.with_byte(image, image.index(CONTENT) + 5))
         self.assertEqual((run.ending.kind, run.core), ('loop', None))
@@ -80,7 +86,8 @@ class Runs(Sec):
     def test_writes(self):
         run = self.run_sec('out(0xCF8, 0x80000060); out(0xCFC, 5); out(0xE8, 7);')
         self.assertEqual([name for name, _ in run.writes],
-                         ['MSR 200h', 'MSR 201h', 'MSR 2FFh', 'PCI register 60h of 0:0h.0', 'port E8h'])
+                         ['MSR 200h', 'MSR 201h', 'MSR 2FFh', *self.FOR_THE_MODE, 'PCI register 60h of 0:0h.0',
+                          'port E8h'])
         self.assertEqual(run.written['port E8h'], self.run_sec('out(0xE8, 7);').written['port E8h'])
         self.assertNotEqual(run.written['port E8h'], self.run_sec('out(0xE8, 8);').written['port E8h'])
 
@@ -88,11 +95,11 @@ class Runs(Sec):
         """They say how it came to its end, however many were before them"""
         with mock.patch.object(phase, 'MOST_KEPT', 10):
             run = self.run_sec('for (u32 i = 0; i < 20; i++) out(0xEB, i); out(0xE8, 5); ' + FAILS)
-        self.assertEqual((len(run.writes), run.writes.left), (10, 15))
+        self.assertEqual((len(run.writes), run.writes.left), (10, 15 + len(self.FOR_THE_MODE)))
         self.assertEqual(run.last, (('port EBh', 19), ('port E8h', 5), ('port E8h', 0x4C6F6F70)))
 
     def test_what_it_reads(self):
-        image = firmware.sec_image(CHECK, [firmware.data(DATA, CONTENT)])
+        image = self.sec_image(CHECK, [firmware.data(DATA, CONTENT)])
         at = image.index(CONTENT)
         run = self.run_image(image, reads=[(at - 8, at + len(CONTENT) + 8)])
         self.assertEqual(run.reads, [(at, len(CONTENT), '')])
@@ -165,12 +172,12 @@ class Runs(Sec):
             volatile u32* low = (volatile u32*)(size)0; for (u32 i = 0; i < 0x20000; i++) low[i] = i;
             out(0xE8, low[0x4000] + low[0x1FFFF]);''')
         self.assertEqual((run.ending.kind, run.writes[-1], run.looks),
-                         (sec.HANDED_OVER, ('port E8h', 0x23FFF), 0))
+                         (sec.HANDED_OVER, ('port E8h', 0x23FFF), len(self.FOR_THE_MODE)))
 
     def test_an_image_for_processors_of_amd(self):
         ask = 'u32 a = %#x, b, c = 0, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); ' \
               'out(0xE8, a); out(0xE8, b);'
-        image = bytearray(firmware.sec_image(ask % 1 + '{ %s }' % (ask % 0), [firmware.data(DATA, bytes(0x22000))]))
+        image = bytearray(self.sec_image(ask % 1 + '{ %s }' % (ask % 0), [firmware.data(DATA, bytes(0x22000))]))
         self.assertNotIn(('port E8h', 0x870F10), self.run_image(bytes(image)).writes)
         self.assertEqual(image[0x20000:0x20004], bytes(4))
         image[0x20000:0x20004] = b'\xAA\x55\xAA\x55'
@@ -183,7 +190,7 @@ class Runs(Sec):
 
     def test_the_limit_of_looks(self):
         body = 'for (u32 i = 0; i < 5000; i++) in(0xED);'
-        self.assertEqual(self.run_sec(body).looks, 5000)
+        self.assertEqual(self.run_sec(body).looks, 5000 + len(self.FOR_THE_MODE))
         self.assertEqual(self.run_sec(body, most_looks=4000).ending.kind, board.GIVEN_UP)
 
 
@@ -248,7 +255,7 @@ class Copy(Sec):
 
 class Changed(Sec):
     def answers(self, body, *flips, control=False, **options):
-        image = firmware.sec_image(body, [firmware.data(DATA, CONTENT)])
+        image = self.sec_image(body, [firmware.data(DATA, CONTENT)])
         return self.answers_for(image, *(image.index(CONTENT) + at for at in flips), control=control, **options)
 
     def test_verdicts_without_another_way(self):
@@ -258,9 +265,9 @@ class Changed(Sec):
                 ('for (u32 i = 0; i < 2 + sum % 2; i++) post(9);', 'something else is written to port 80h'),
                 ('__asm__ volatile("movd %0, %%mm3" : : "r"(sum));',
                  'the PEI core finds something else in register MM3'),
-                ('''__asm__ volatile("mov %%cr4, %%eax; or $0x200, %%eax; mov %%eax, %%cr4; movd %0, %%xmm3"
-                                     : : "r"(sum) : "eax");''',
-                 'the PEI core finds something else in register XMM3'),
+                ('''size cr4; __asm__ volatile("mov %%cr4, %0; or $0x200, %0; mov %0, %%cr4; movd %1, %%xmm3"
+                                               : "=&r"(cr4) : "r"(sum));''',
+                 'the PEI core finds something else in register %s' % ('XMM3' if self.BITS == 32 else 'YMM3')),
                 ('*(volatile u32*)(size)0xFEF00000 = sum;',
                  'something else is in memory for the PEI core, at FEF00000h'),
                 ('*(volatile u32*)(size)0xC0000 = sum;', 'something else is in memory for the PEI core, at C0000h')):
@@ -285,7 +292,8 @@ class Changed(Sec):
         self.assertRegex(answer.reasons[0], '^code runs that did not run before, first at FFFC[0-9A-F]{4}h$')
 
     def test_what_a_call_left_below_the_stack(self):
-        answer, = self.answers(SUM + '__asm__ volatile("push %0; push %0; jmp 1f; 1: pop %0; pop %0" : "+r"(sum));', 5)
+        push = 'size own = sum; __asm__ volatile("push %0; push %0; jmp 1f; 1: pop %0; pop %0" : "+r"(own));'
+        answer, = self.answers(SUM + push, 5)
         self.assertEqual(answer.word, compare.SAME)
         self.assertRegex(answer.reasons[0], '^only below the stack something else is in memory, at FEF0F')
 
@@ -297,7 +305,7 @@ class Changed(Sec):
 
     def test_registers_over_a_large_flash(self):
         """What is read there is not the image, which has a part behind them"""
-        image = firmware.sec_image('*(volatile u32*)(size)0xFEE00020;')
+        image = self.sec_image('*(volatile u32*)(size)0xFEE00020;')
         image = bytes(0x1400000 - len(image)) + image
         answer, = self.answers_for(image, 0x200020)
         self.assertEqual((answer.word, answer.places),
@@ -305,7 +313,7 @@ class Changed(Sec):
 
     def test_what_the_emulator_reads_of_the_image_itself(self):
         """The code jumps to a fixed address, and never looks at the header or at the mark for another processor"""
-        image = bytearray(firmware.sec_image('''u32 a = 0, b, c, d;
+        image = bytearray(self.sec_image('''u32 a = 0, b, c, d;
     __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); post(b);'''))
         self.assertEqual(image[0x20000:0x20004], b'\xFF' * 4)
         image[0x20000:0x20004] = bytes.fromhex('AA55AA55')
@@ -361,13 +369,78 @@ class Changed(Sec):
                 self.assertEqual(self.answers(begin + check(fails=fails), 5)[0].word, word)
 
     def test_a_copy_that_can_not_run(self):
-        image = firmware.sec_image('')
+        image = self.sec_image('')
         runs = changed.SecRuns(image, sec.Options(), lambda line: None)
         runs.start()
         other = bytes(len(image))
         answer, _ = runs.ask(other, compare.places(image, other))
         self.assertEqual(answer.word, compare.DIFFERENT)
         self.assertIn('it does not hand over to the PEI core: ', answer.reasons[0])
+
+
+class Runs64(Runs):
+    BITS, FOR_THE_MODE = 64, ['MSR C0000080h']
+
+    def test_registers_above_4_gb(self):
+        """Newer chipsets have some there, and SEC code comes to them before anybody asks where they are"""
+        run = self.run_sec('volatile u32* at = (volatile u32*)0x4000B20A9Cull; *at |= 6; post((u8)*at);')
+        self.assertEqual((run.ending.kind, [value for _, value in run.codes]), (sec.HANDED_OVER, [6]))
+        self.assertIn(('memory at 4000B20A9Ch', 6), run.writes)
+
+    def test_what_it_keeps_in_the_large_registers(self):
+        """The processor says that it has them, as this code needs them, but the engine has no instructions for them"""
+        body = '''u32 a, b, c = 0, d; __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "+c"(c), "=d"(d) : "0"(1));
+    if ((c >> 26 & 7) != 5) for (;;) {}  // The one in the middle only says that CR4 has it
+    u64 low;
+    __asm__ volatile("mov %%cr4, %0; or $0x40000, %0; mov %0, %%cr4; xor %%ecx, %%ecx; xgetbv; or $7, %%eax; xsetbv"
+                     : "=r"(low) : : "eax", "ecx", "edx");
+    a = 1, c = 0; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); if ((c >> 26 & 7) != 7) for (;;) {}
+    __asm__ volatile("movq %0, %%xmm5; vinsertf128 $1, %%xmm5, %%ymm9, %%ymm9; xorps %%xmm5, %%xmm5;"
+                     "vextractf128 $1, %%ymm9, %%xmm5" : : "r"(0x1122334455667788ull) : "xmm5", "xmm9");
+    __asm__ volatile("movq %%xmm5, %0" : "=r"(low)); post((u8)(low >> 56)); post((u8)low);'''
+        run = self.run_sec(body)
+        self.assertEqual((run.ending.kind, [value for _, value in run.codes]), (sec.HANDED_OVER, [0x11, 0x88]))
+        self.assertEqual(run.registers['YMM9'] >> 128, 0x1122334455667788)
+
+    def test_the_other_half_of_a_large_register(self):
+        body = '''u64 low, high;
+    __asm__ volatile("movq %2, %%xmm5; movq %3, %%xmm6; vinsertf128 $1, %%xmm5, %%ymm6, %%ymm9;"
+        "xorps %%xmm6, %%xmm6; vextractf128 $0, %%ymm9, %%xmm5; vextractf128 $1, %%ymm9, %%xmm6; movq %%xmm5, %0;"
+        "movq %%xmm6, %1" : "=r"(low), "=r"(high) : "r"(0x55ull), "r"(0x66ull) : "xmm5", "xmm6", "xmm9");
+    post((u8)low); post((u8)high);'''
+        self.assertEqual([value for _, value in self.run_sec(body).codes], [0x66, 0x55])
+
+    def test_a_processor_of_the_user_has_them_too(self):
+        """--cpuid can give the first value alone. One for the third is the word of the user"""
+        body = '''u32 a = 1, b, c = 0, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    post((u8)(a >> 12)); post(c >> 26 & 7);'''
+        for given, wanted in (((0xA0671,), 5), ((0xA0671, None, 1 << 26), 1)):
+            with self.subTest(given=given):
+                run = self.run_sec(body, cpuid={1: given})
+                self.assertEqual([value for _, value in run.codes], [0xA0, wanted])
+
+    def test_what_the_processor_says_fills_whole_registers(self):
+        """The upper halves become 0, as with each instruction for 32 bits"""
+        body = '''u64 a = 0xFFFFFFFF00000000ull | %d, b = ~0ull, c = 0xFFFFFFFF00000003ull, d = ~0ull;
+    __asm__ volatile("cpuid" : "+a"(a), "+b"(b), "+c"(c), "+d"(d)); if ((a | b | c | d) >> 32) post(1); post(2);'''
+        for function in 0, 1, 4:
+            with self.subTest(function=function):
+                self.assertEqual([value for _, value in self.run_sec(body % function).codes], [2])
+
+    def test_the_large_registers_after_many_stops(self):
+        """The engine stops for each block with an instruction that needs help, and asks the page tables of the code
+        for the end address then. Without it there, that was a fault, and the third one halted the processor"""
+        stops = ''.join('if (in(0x%X) != 0x55) %s ' % (at, wrmsr(at, 1)) for at in range(0x1230, 0x1238))
+        run = self.run_sec(stops + '__asm__ volatile("vinsertf128 $1, %%xmm5, %%ymm9, %%ymm9" : : : "xmm9"); post(7);')
+        self.assertEqual((run.ending.kind, run.codes[-1:]), (sec.HANDED_OVER, [(0x80, 7)]), run.ending)
+
+    def test_another_instruction_that_the_engine_does_not_know(self):
+        run = self.run_sec('__asm__ volatile("vaddps %%ymm1, %%ymm1, %%ymm1" : : : "xmm1");')
+        self.assertEqual((run.ending.kind, 'nvalid instruction' in run.ending.reason), ('fault', True), run.ending)
+
+
+class Changed64(Changed):
+    BITS = 64
 
 
 # What code does that waits for a bit of a chipset, and code that ends without one
@@ -499,8 +572,6 @@ class Refused(Sec):
     def test_images_that_can_not_run(self):
         self.assertEqual(self.refused(firmware.image(32, [])), 'the image has no SEC core in a volume that the '
                          'processor sees')
-        self.assertEqual(self.refused(firmware.sec_image('', bits=64)), '64-bit SEC cores are not run yet, and %s is '
-                         'one' % firmware.SEC)
         broken = images.file(firmware.SEC, firmware.SEC_CORE, images.section(images.TE, b'no code'))
         self.assertIn('its SEC core %s can not run: it starts with neither' % firmware.SEC,
                       self.refused(firmware.image(32, [broken])))
