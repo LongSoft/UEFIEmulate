@@ -11,7 +11,8 @@ import firmware
 import modules
 import schema
 from uefiemulate import __main__ as command
-from uefiemulate import compare, core, report, utef_lines
+from uefiemulate import compare, core, phase, report, sec, utef_lines
+from uefiemulate.board import GIVEN_UP
 from uefiemulate.compare import Place
 from uefiemulate.machine import AllOver, Ending
 
@@ -273,6 +274,191 @@ class Answers(unittest.TestCase):
 
 
 @unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
+class SecAnswers(unittest.TestCase):
+    WHERE = [Place(0x10, 0x14, b'\1\0\0\1')]
+    READ = [(0x10, 4, '')]
+
+    class Flash:
+        @staticmethod
+        def address_of(at, _size):
+            return 0xFFFC0000 + at
+
+    def run_of(self, kind=sec.HANDED_OVER, reason='', address=0xFFFF1000, writes=(('port 70h', 5),), **changes):
+        values = dict(ending=Ending(kind, 0, address, reason), core=CORE if kind == sec.HANDED_OVER else None,
+                      names=NAMES, codes=[(0x80, 1), (0x80, 2)], codes_left=0, writes=list(writes),
+                      last=tuple(writes[-3:]), written={name: value for name, value in writes}, reads=self.READ,
+                      made_up={}, seconds=1, looks=9, left={}, before=lambda _page: bytes(0x1000),
+                      stack=0xFEF10F00, lowest=0xFEF10E00, registers={'MM0': 0}, code=frozenset({(0xFFFF0000, 16)}),
+                      all_codes=0, way=[11, 12, 13])
+        values.update(changes)
+        return sec.Run(**values)
+
+    def ask(self, changed, original=None, again=None):
+        original = original or self.run_of()
+        return compare.answer_of_sec(original, again or original, changed, self.Flash, self.WHERE)
+
+    def test_same(self):
+        answer = self.ask(self.run_of())
+        self.assertEqual((answer.word, answer.reasons, answer.differs), (compare.SAME, [], False))
+        self.assertEqual(answer.places, ['2 changed bytes at 10h to 14h, read by the SEC code'])
+
+    def test_no_hand_over(self):
+        answer = self.ask(self.run_of('loop', 'it is in an endless loop', 0xFFFF2000,
+                                      [('port 70h', 5), ('port CACh', 0x61), ('port E8h', 0x4C6F6F70)]))
+        self.assertEqual((answer.word, answer.differs), (compare.DIFFERENT, True))
+        self.assertEqual(answer.reasons, [
+            'it does not hand over to the PEI core: it is in an endless loop, at FFFF2000h',
+            'before that it writes 61h to port CACh, 4C6F6F70h to port E8h'])
+
+    def test_writes_past_the_limit(self):
+        writes = phase.Kept()
+        writes += [('port 70h', 5), ('port 71h', 1)]
+        writes.left = 2
+        answer = self.ask(self.run_of('loop', 'it is in an endless loop', 0xFFFF2000)._replace(
+            writes=writes, last=(('port 71h', 1), ('port 71h', 2), ('port E8h', 3))))
+        self.assertEqual(answer.reasons[1], 'before that it writes 1h to port 71h, 2h to port 71h, 3h to port E8h')
+
+    def test_no_hand_over_without_other_writes(self):
+        answer = self.ask(self.run_of('fault', 'read from nothing at 10h, from FFFF2000h', 0xFFFF2000, ()))
+        self.assertEqual(answer.reasons, ['it does not hand over to the PEI core: read from nothing at 10h, from '
+                                          'FFFF2000h'])
+
+    def test_another_core(self):
+        answer = self.ask(self.run_of(core=TWO))
+        self.assertEqual((answer.word, answer.reasons), (compare.DIFFERENT, [
+            'it hands over to Verifier at FFFF1000h instead of PeiCore at FFFF1000h']))
+
+    def test_other_codes(self):
+        answer = self.ask(self.run_of(codes=[(0x80, 1), (0x80, 0xE1)]))
+        self.assertEqual((answer.word, answer.reasons), (compare.DIFFERENT, ['port 80h shows E1h instead of 2h']))
+
+    def test_other_writes_can_be_other_data(self):
+        answer = self.ask(self.run_of(writes=[('port 70h', 6)]))
+        self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, True))
+        self.assertEqual(answer.reasons, ['something else is written to port 70h',
+                                          'that can be a verdict, or only come from the other data'])
+
+    def left(self, *places):
+        """What is in memory at the hand-over, with other bytes than 0 at these places"""
+        pages = {}
+        for place in places:
+            pages.setdefault(place & -0x1000, bytearray(0x1000))[place & 0xFFF] = 1
+        return self.run_of(left={page: bytes(content) for page, content in pages.items()})
+
+    def test_other_data_in_memory_can_be_a_verdict(self):
+        """The PEI core gets it by the stack, or finds it anywhere else"""
+        for places, text in (((0xFEF10F00, 0xFEF10F09), 'FEF10F00h to FEF10F0Ah'), ((0xFEF80000,), 'FEF80000h'),
+                             ((0x1000,), '1000h'), ((0xFEF10E00, 0xFEF00000), 'FEF00000h to FEF10E01h')):
+            with self.subTest(text=text):
+                answer = self.ask(self.left(*places))
+                self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, True))
+                self.assertEqual(answer.reasons, ['something else is in memory for the PEI core, at ' + text,
+                                                  'that can be a verdict, or only come from the other data'])
+
+    def test_other_data_below_the_stack(self):
+        """Calls that are over leave it there, and no code gets a pointer to it"""
+        answer = self.ask(self.left(0xFEF10E00, 0xFEF10E02))
+        self.assertEqual((answer.word, answer.differs), (compare.SAME, False))
+        self.assertEqual(answer.reasons, ['only below the stack something else is in memory, at FEF10E00h to '
+                                          'FEF10E03h, which is mostly what calls left there'])
+
+    def test_the_changed_byte_itself_in_memory(self):
+        """The image can be in memory too. Its changed byte is a difference once code wrote something else there"""
+        content = [bytes([value]) + bytes(0xFFF) for value in range(4)]
+
+        def of(before, now):
+            return self.run_of(before=lambda _page: content[before],
+                               left={0x1000: content[now]} if now != before else {})
+        for original, changed, word in ((of(1, 1), of(2, 2), compare.SAME), (of(1, 3), of(2, 3), compare.SAME),
+                                        (of(1, 1), of(2, 1), compare.SAME), (of(1, 1), of(2, 3), compare.NO_ANSWER)):
+            self.assertEqual(self.ask(changed, original).word, word)
+
+    def test_much_other_data_in_memory(self):
+        """Only the first and the last address are named, so nobody looks at all that is between them"""
+        looks = []
+
+        def before(page):
+            looks.append(page)
+            return bytes(0x1000)
+        run = self.run_of(left={page: b'\1' * 0x1000 for page in range(0x100000, 0x1100000, 0x1000)}, before=before)
+        answer = self.ask(run, self.run_of(before=before))
+        self.assertEqual(answer.reasons[0], 'something else is in memory for the PEI core, at 100000h to 1100000h')
+        self.assertLess(len(looks), 100)
+
+    def test_other_data_deep_below_the_stack(self):
+        """No call came that far, so some code wants it there"""
+        answer = self.ask(self.left(0xFEF10DFF))
+        self.assertEqual(answer.word, compare.NO_ANSWER)
+        self.assertEqual(self.ask(self.left(0xFEF10E00)).word, compare.SAME)
+
+    def test_other_code(self):
+        answer = self.ask(self.run_of(code=frozenset({(0xFFFF0000, 16), (0xFFFF2000, 8), (0xFFFF3000, 8)})))
+        self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, True))
+        self.assertEqual(answer.reasons[0], 'code runs that did not run before, first at FFFF2000h')
+        answer = self.ask(self.run_of(code=frozenset({(0xFFFF0000, 8)})))
+        self.assertEqual(answer.reasons[0], 'code does not run any more, first at FFFF0000h')
+        self.assertEqual(self.ask(self.run_of(code=frozenset({(0xFFFF0000, 8), (0xFFFF0008, 8)}))).word, compare.SAME)
+
+    def test_other_registers_of_the_processor(self):
+        answer = self.ask(self.run_of(registers={'MM0': 5}))
+        self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, True))
+        self.assertEqual(answer.reasons[0], 'the PEI core finds something else in register MM0')
+        answer = self.ask(self.run_of(stack=0xFEF10EFC))
+        self.assertEqual(answer.word, compare.NO_ANSWER)
+        self.assertEqual(answer.reasons[0], 'the PEI core finds something else in register ESP')
+
+    def test_other_codes_past_the_limit(self):
+        answer = self.ask(self.run_of(codes_left=1, all_codes=5), self.run_of(codes_left=1, all_codes=6))
+        self.assertEqual((answer.word, answer.reasons),
+                         (compare.DIFFERENT, ['port 80h shows other codes after the first 2']))
+
+    def test_a_run_that_was_given_up(self):
+        """That says nothing by itself, as the code could still come to the PEI core. Going another way does"""
+        def given_up(**changes):
+            return self.run_of(GIVEN_UP, 'it looked at the hardware more than 90 times', **changes)
+        for changes in ({}, {'way': [11, 12]}, {'way': []}, {'writes': [('port 70h', 6)]},
+                        {'code': frozenset({(0xFFFF2000, 8)})}):
+            with self.subTest(changes=changes):
+                answer = self.ask(given_up(**changes))
+                self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, None))
+                self.assertEqual(answer.reasons, ['it has not handed over to the PEI core yet: it looked at the '
+                                                  'hardware more than 90 times, at FFFF1000h',
+                                                  'up to there it went the way of the original'])
+        for changes in ({'way': [11, 14]}, {'way': [11, 12, 13, 14]}):
+            with self.subTest(changes=changes):
+                answer = self.ask(given_up(**changes))
+                self.assertEqual((answer.word, answer.differs), (compare.DIFFERENT, True))
+                self.assertIn('it has not handed over to the PEI core yet: ', answer.reasons[0])
+        answer = self.ask(self.run_of(), given_up())
+        self.assertEqual(answer.word, compare.NO_ANSWER)
+        self.assertIn('the SEC code of the original has not handed over to the PEI core yet: ', answer.reasons[0])
+
+    def test_data_that_is_never_the_same(self):
+        original, again = self.left(0xFEF80000), self.left(0xFEF80001)
+        self.assertEqual(self.ask(self.left(), original, again).word, compare.SAME)
+        self.assertEqual(self.ask(self.left(0xFEF80002), original, again).word, compare.NO_ANSWER)
+
+    def test_bytes_that_nobody_read(self):
+        answer = self.ask(self.run_of(reads=[(0x10, 1, '')]))
+        self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, False))
+        self.assertEqual(answer.reasons, ['all goes on as before, but not all of the changed bytes were read'])
+        self.assertEqual(answer.places, ['2 changed bytes at 10h to 14h, of which 1 were read, by the SEC code'])
+
+    def test_runs_that_say_nothing(self):
+        late = self.run_of('limit', 'it was still running after 1 s')
+        no_time = 'the time of a run was over, and --seconds gives it more: it was still running after 1 s'
+        for changed, original, again, reason in (
+                (late, None, None, no_time), (self.run_of(), late, late, no_time),
+                (self.run_of(), self.run_of('waits', 'it waits for port 64h', 0xFFFF2000), None,
+                 'the SEC code of the original does not hand over to the PEI core: it waits for port 64h, at '
+                 'FFFF2000h'),
+                (self.run_of(), None, self.run_of(writes=[('port 70h', 6)]),
+                 'the runs of the original are not the same twice')):
+            with self.subTest(reason=reason):
+                answer = self.ask(changed, original, again)
+                self.assertEqual((answer.word, answer.reasons, answer.differs), (compare.NO_ANSWER, [reason], None))
+
+
 class Command(unittest.TestCase):
     PLACE = 0x48 + 24  # Of the data that a module checks
 

@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: BSD-2-Clause
+import unittest
+from unittest import mock
+
+import firmware
+import images
+import modules
+from uefiemulate import board, changed, compare, loader, phase, sec
+from uefiemulate.flash import FOUR_GB, Flash
+
+DATA = 'DDDD0000-0000-4000-8000-000000000000'
+NOT_READ = 'all goes on as before, but not all of the changed bytes were read'
+CONTENT = bytes(range(1, 65))
+START = FOUR_GB - firmware.SIZE + 0x48 + 24  # Where the content of the first file is
+FAILS = 'out(0xE8, 0x4C6F6F70); for (;;) {}'
+
+
+def check(size=len(CONTENT), fails=FAILS):
+    """The body of a SEC core that looks at the first bytes of the content"""
+    code = firmware.checks(START, size, sum(CONTENT[:size]), fails)
+    return 'post(1); %s post(2);' % code.replace('return 0;', '')
+
+
+CHECK = check()
+SUM = 'u32 sum = 0; for (size i = 0; i < %d; i++) sum += ((const volatile u8*)(size)%#x)[i]; ' % (len(CONTENT), START)
+FEW = 1000
+
+
+def wrmsr(number, value):
+    return '__asm__ volatile("wrmsr" : : "c"(%#x), "a"(%#x), "d"(%#x));' % (number, value & 0xFFFFFFFF, value >> 32)
+
+
+def header_of(image, wanted):
+    """Where the TE header of the core of this type is in the image"""
+    flash = Flash(image)
+    return next(image.index(flash.code(address)) for volume in flash.volumes
+                for address, _, kind in flash.files(flash.base + volume) if kind == wanted)
+
+
+@unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
+class Sec(unittest.TestCase):
+    def run_image(self, image, **options):
+        self.lines = []
+        runner = sec.Sec(image, sec.Options(**options), self.lines.append)
+        self.addCleanup(runner.close)
+        return runner.run()
+
+    def run_sec(self, body, parts=(), **options):
+        return self.run_image(firmware.sec_image(body, parts), **options)
+
+    def answers_for(self, image, *places, control=False, **options):
+        runs = changed.SecRuns(image, sec.Options(**options), lambda line: None)
+        self.first, _ = runs.start()
+        copies = [('%X' % at, firmware.with_byte(image, at)) for at in places]
+        return [answer for _, _, answer, _ in changed.answers(runs, copies, control)]
+
+
+class Runs(Sec):
+    def test_it_hands_over(self):
+        run = self.run_sec('post(1); post(2);')
+        self.assertEqual((run.ending.kind, run.core, run.names[run.core]), (sec.HANDED_OVER, firmware.CORE, 'PeiCore'))
+        self.assertGreater(run.ending.address, FOUR_GB - firmware.SIZE)
+        self.assertEqual([value for _, value in run.codes], [1, 2])
+
+    def test_a_check_that_fails(self):
+        image = firmware.sec_image(CHECK, [firmware.data(DATA, CONTENT)])
+        self.assertEqual(self.run_image(image).ending.kind, sec.HANDED_OVER)
+        run = self.run_image(firmware.with_byte(image, image.index(CONTENT) + 5))
+        self.assertEqual((run.ending.kind, run.core), ('loop', None))
+        self.assertEqual(run.writes[-1], ('port E8h', 0x4C6F6F70))
+        self.assertEqual([value for _, value in run.codes], [1])
+
+    def test_writes(self):
+        run = self.run_sec('out(0xCF8, 0x80000060); out(0xCFC, 5); out(0xE8, 7);')
+        self.assertEqual([name for name, _ in run.writes],
+                         ['MSR 200h', 'MSR 201h', 'MSR 2FFh', 'PCI register 60h of 0:0h.0', 'port E8h'])
+        self.assertEqual(run.written['port E8h'], self.run_sec('out(0xE8, 7);').written['port E8h'])
+        self.assertNotEqual(run.written['port E8h'], self.run_sec('out(0xE8, 8);').written['port E8h'])
+
+    def test_the_last_writes(self):
+        """They say how it came to its end, however many were before them"""
+        with mock.patch.object(phase, 'MOST_KEPT', 10):
+            run = self.run_sec('for (u32 i = 0; i < 20; i++) out(0xEB, i); out(0xE8, 5); ' + FAILS)
+        self.assertEqual((len(run.writes), run.writes.left), (10, 15))
+        self.assertEqual(run.last, (('port EBh', 19), ('port E8h', 5), ('port E8h', 0x4C6F6F70)))
+
+    def test_what_it_reads(self):
+        image = firmware.sec_image(CHECK, [firmware.data(DATA, CONTENT)])
+        at = image.index(CONTENT)
+        run = self.run_image(image, reads=[(at - 8, at + len(CONTENT) + 8)])
+        self.assertEqual(run.reads, [(at, len(CONTENT), '')])
+        self.assertIsNone(self.run_image(image).reads)
+
+    def test_its_own_data_in_the_cache_is_not_read_from_the_flash(self):
+        """The stack can be where a part of the flash would be. The bytes there are those of the code itself"""
+        use = wrmsr(0x202, FOUR_GB - firmware.SIZE | 6) + wrmsr(0x203, 0xFFFFFF800)
+        use += 'volatile u32* own = (volatile u32*)(size)%#x; *own = 1; if (*own != 1) for (;;) {}' % START
+        run = self.run_sec(use, [firmware.data(DATA, CONTENT)], reads=True)
+        self.assertEqual(run.ending.kind, sec.HANDED_OVER)
+        self.assertFalse([at for at, _, _ in run.reads if at < 0x1000])
+
+    def test_code_below_1_mb(self):
+        """The emulator needs nothing there while SEC code runs, so all of it is the board's"""
+        for place in (0, 0x10000, 0x20000, 0x50000, 0x60000):
+            with self.subTest(place=place):
+                run = self.run_sec(wrmsr(0x250, 0x0606060606060606) + '''volatile size at = %#x;
+    *(volatile u8*)at = 0xC3; ((void (*)(void))at)(); post(7);''' % place)
+                self.assertEqual((run.ending.kind, run.codes[-1:]), (sec.HANDED_OVER, [(0x80, 7)]), run.ending)
+
+    def test_too_many_registers(self):
+        """Pages count, however much of each is written, as they need the memory of the computer"""
+        fill = 'for (u32 at = 0x20000000; at < 0x20000000 + %d; at += %d) *(volatile u32*)(size)at = at;'
+        with mock.patch.object(board, 'MOST_REGISTERS', 0x8000):
+            for size, step, kind in ((0x8000, 4, sec.HANDED_OVER), (0x9000, 0x1000, board.GIVEN_UP)):
+                run = self.run_sec(fill % (size, step))
+                self.assertEqual(run.ending.kind, kind)
+            self.assertEqual(run.ending.reason, 'it wrote to registers in more than 8 pages')
+            run = self.run_sec('for (u32 at = 0x80000000; ; at += 0x100) { out(0xCF8, at); out(0xCFC, 1); }')
+            self.assertEqual(run.ending.kind, board.GIVEN_UP)
+            write = '__asm__ volatile("wrmsr" : : "c"(at), "a"(1), "d"(0));'
+            run = self.run_sec('for (u32 at = 0x1000; ; at++) ' + write)
+            self.assertEqual(run.ending.kind, board.GIVEN_UP)
+
+    def test_what_it_leaves_in_memory(self):
+        """The pages that have something else than before"""
+        body = '*(volatile u32*)(size)0xFEF00010 = 0x12345678; *(volatile u32*)(size)0xFEF00020 = 0;'
+        run = self.run_sec(body)
+        self.assertEqual(run.left[0xFEF00000], bytes(0x10) + b'\x78\x56\x34\x12' + bytes(0xFEC))
+        self.assertTrue(0xFEF0FF00 < run.stack <= 0xFEF0FFF0)
+        self.assertEqual(set(run.left), {0xFEF00000, 0xFEF0F000})
+
+    def test_a_reset(self):
+        run = self.run_sec('__asm__ volatile("outb %0, %1" : : "a"((u8)6), "d"((u16)0xCF9)); for (;;) {}')
+        self.assertEqual(run.ending.kind, 'reset')
+
+    def test_values_of_the_user(self):
+        body = 'out(0xCF8, 0x8001E9F0); if (!(in(0xCFC) & 0x80)) for (;;) in(0xCFC);'
+        run = self.run_sec(body, seconds=0.5)
+        self.assertEqual((run.ending.kind, run.ending.reason), ('waits', 'it waits for PCI register F0h of 1:1Dh.1'))
+        self.assertEqual(self.run_sec(body, pci={0x1E9F0: 0x80}).ending.kind, sec.HANDED_OVER)
+
+    def test_an_address_where_nothing_is(self):
+        """On a board nobody hears of it"""
+        run = self.run_sec('*(volatile u32*)(size)0x7A78 = 5; if (*(volatile u32*)(size)0x7A78 != 5) for (;;) {}')
+        self.assertEqual(run.ending.kind, sec.HANDED_OVER)
+        self.assertIn(('memory at 7A78h', 5), run.writes)
+        for place in 0x100000, 0x4000000:  # The emulator has its own memory there when it calls functions
+            run = self.run_sec('*(volatile u32*)(size)%#x;' % place)
+            self.assertIn('memory at %Xh' % place, run.made_up)
+
+    def test_code_where_nothing_is(self):
+        run = self.run_sec('((void (*)(void))(size)0x40000000)();')
+        self.assertEqual(run.ending.kind, 'fault')
+        self.assertIn('40000000h', run.ending.reason)
+
+    def test_the_cache_below_1_mb(self):
+        run = self.run_sec('''__asm__ volatile("wrmsr" : : "c"(0x250), "a"(0x1E1E1E1E), "d"(0x1E1E1E1E));
+            volatile u32* low = (volatile u32*)(size)0; for (u32 i = 0; i < 0x20000; i++) low[i] = i;
+            out(0xE8, low[0x4000] + low[0x1FFFF]);''')
+        self.assertEqual((run.ending.kind, run.writes[-1], run.looks),
+                         (sec.HANDED_OVER, ('port E8h', 0x23FFF), 0))
+
+    def test_an_image_for_processors_of_amd(self):
+        ask = 'u32 a = %#x, b, c = 0, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); ' \
+              'out(0xE8, a); out(0xE8, b);'
+        image = bytearray(firmware.sec_image(ask % 1 + '{ %s }' % (ask % 0), [firmware.data(DATA, bytes(0x22000))]))
+        self.assertNotIn(('port E8h', 0x870F10), self.run_image(bytes(image)).writes)
+        self.assertEqual(image[0x20000:0x20004], bytes(4))
+        image[0x20000:0x20004] = b'\xAA\x55\xAA\x55'
+        run = self.run_image(bytes(image))
+        self.assertIn(('port E8h', 0x870F10), run.writes)
+        self.assertIn(('port E8h', int.from_bytes(b'Auth', 'little')), run.writes)
+        self.assertIn('CPUID function 1h', run.made_up)
+        run = self.run_image(bytes(image), cpuid={1: (0x500F20,)})
+        self.assertIn(('port E8h', 0x500F20), run.writes)
+
+    def test_the_limit_of_looks(self):
+        body = 'for (u32 i = 0; i < 5000; i++) in(0xED);'
+        self.assertEqual(self.run_sec(body).looks, 5000)
+        self.assertEqual(self.run_sec(body, most_looks=4000).ending.kind, board.GIVEN_UP)
+
+
+class Copy(Sec):
+    """Some processors start in a copy of the flash, which a security processor has put into the memory"""
+    END = 0x2000000
+    IN_COPY = END - firmware.SIZE + 0x48 + 24
+
+    def image(self, body):
+        return firmware.sec_image(body, [firmware.data(DATA, CONTENT)], end=self.END)
+
+    def test_it_hands_over(self):
+        run = self.run_image(self.image('post(1); *(volatile u32*)(size)0x40000000 = 5;'))
+        self.assertEqual((run.ending.kind, run.core), (sec.HANDED_OVER, firmware.CORE))
+        self.assertTrue(self.END - firmware.SIZE < run.ending.address < self.END)
+        self.assertEqual({name for name, _ in run.writes},
+                         {'MSR 200h', 'MSR 201h', 'MSR 2FFh'})  # That is memory, and no register
+        self.assertEqual(run.left[0x40000000][:5], b'\5\0\0\0\0')
+        self.assertEqual(set(run.left), {0x40000000, 0xFEF0F000})
+
+    def test_what_it_reads_of_the_copy_is_read_of_the_image(self):
+        body = 'post(1); ' + firmware.checks(self.IN_COPY, 0x30, sum(CONTENT[:0x30]), FAILS).replace('return 0;', '')
+        image = self.image(body)
+        at = image.index(CONTENT)
+        run = self.run_image(image, reads=[(at - 8, at + 0x40)])
+        self.assertEqual((run.ending.kind, run.reads), (sec.HANDED_OVER, [(at, 0x30, '')]))
+        run = self.run_image(firmware.with_byte(image, at + 5), reads=True)
+        self.assertEqual(run.ending.kind, 'loop')
+
+    def test_what_it_wrote_itself_is_not_read_of_the_image(self):
+        image = self.image('volatile u8* own = (volatile u8*)(size)%#x; own[1] = 5; if (own[1] != 5) for (;;) {} '
+                           'post(own[2]);' % self.IN_COPY)
+        at = image.index(CONTENT)
+        self.assertEqual(self.run_image(image, reads=[(at, at + 8)]).reads, [(at + 2, 1, '')])
+
+    def test_a_verdict_in_memory(self):
+        """Also where programs of old expect their code, as that is memory too"""
+        for place in (0x80000, 0xC0000, 0x40000000):
+            image = self.image(SUM.replace('%#x' % START, '%#x' % self.IN_COPY) + '*(volatile u32*)(size)%#x = sum;' %
+                               place)
+            answer, = self.answers_for(image, image.index(CONTENT) + 5)
+            self.assertEqual(answer.word, compare.NO_ANSWER)
+            self.assertIn('something else is in memory for the PEI core, at %Xh' % place, answer.reasons)
+
+    def test_the_original_says_where_a_changed_copy_starts(self):
+        """The processor doesn't read this address, so another one there changes nothing"""
+        image = self.image('post(1);')
+        answer, = self.answers_for(image, header_of(image, firmware.SEC_CORE) + 18)
+        self.assertEqual(answer.reasons, [NOT_READ])
+
+    def test_too_much_memory(self):
+        with mock.patch.object(board, 'MOST_MEMORY', 0x400000):
+            run = self.run_image(self.image('for (u32 at = 0x40000000; ; at += 0x1000) *(volatile u32*)(size)at = at;'))
+        self.assertEqual((run.ending.kind, run.ending.reason), (board.GIVEN_UP, 'it uses more than 4 MB of memory'))
+
+    def test_a_copy_that_is_no_copy(self):
+        """An image that was cut in the wrong place has such addresses too"""
+        image = firmware.sec_image('', end=FOUR_GB - 0xA6000)
+        with self.assertRaisesRegex(sec.NoSec, 'no PEI core that runs where it lies'):
+            sec.Sec(image, sec.Options(), lambda line: None)
+
+
+class Changed(Sec):
+    def answers(self, body, *flips, control=False, **options):
+        image = firmware.sec_image(body, [firmware.data(DATA, CONTENT)])
+        return self.answers_for(image, *(image.index(CONTENT) + at for at in flips), control=control, **options)
+
+    def test_verdicts_without_another_way(self):
+        """All that the PEI core or another part of the board can find later. No other code runs for it"""
+        for use, reason in (
+                ('*(volatile u32*)(size)0xFFFC2000 = sum;', 'something else is written to the flash'),
+                ('for (u32 i = 0; i < 2 + sum % 2; i++) post(9);', 'something else is written to port 80h'),
+                ('__asm__ volatile("movd %0, %%mm3" : : "r"(sum));',
+                 'the PEI core finds something else in register MM3'),
+                ('''__asm__ volatile("mov %%cr4, %%eax; or $0x200, %%eax; mov %%eax, %%cr4; movd %0, %%xmm3"
+                                     : : "r"(sum) : "eax");''',
+                 'the PEI core finds something else in register XMM3'),
+                ('*(volatile u32*)(size)0xFEF00000 = sum;',
+                 'something else is in memory for the PEI core, at FEF00000h'),
+                ('*(volatile u32*)(size)0xC0000 = sum;', 'something else is in memory for the PEI core, at C0000h')):
+            with self.subTest(use=use):
+                answer, = self.answers(SUM + use, 5)
+                self.assertEqual((answer.word, answer.differs), (compare.NO_ANSWER, True))
+                self.assertIn(reason, answer.reasons)
+
+    def test_writes_to_very_many_registers(self):
+        """Only the first ones have a line of their own, but none is lost"""
+        body = SUM + 'for (u32 i = 0; i < 20; i++) out((u16)(0x1000 + i), i); out(0x2000, sum);'
+        with mock.patch.object(sec, 'MOST_NAMES', 10):
+            answer, = self.answers(body, 5)
+            self.assertEqual((answer.word, answer.reasons[0]),
+                             (compare.NO_ANSWER, 'something else is written to other registers'))
+            self.assertEqual(self.answers(body.replace('sum);', 'sum & 0);'), 5)[0].word, compare.SAME)
+            self.assertLess(len(self.first.written), 14)
+
+    def test_a_verdict_by_other_code(self):
+        answer, = self.answers(check(fails='in(0x1234); in(0x1235);'), 5)
+        self.assertEqual(answer.word, compare.NO_ANSWER)
+        self.assertRegex(answer.reasons[0], '^code runs that did not run before, first at FFFC[0-9A-F]{4}h$')
+
+    def test_what_a_call_left_below_the_stack(self):
+        answer, = self.answers(SUM + '__asm__ volatile("push %0; push %0; jmp 1f; 1: pop %0; pop %0" : "+r"(sum));', 5)
+        self.assertEqual(answer.word, compare.SAME)
+        self.assertRegex(answer.reasons[0], '^only below the stack something else is in memory, at FEF0F')
+
+    def test_codes_past_the_limit(self):
+        with mock.patch.object(phase, 'MOST_CODES_KEPT', 10):
+            answer, = self.answers(SUM + 'for (u32 i = 0; i < 20; i++) post(i); post(sum);', 5)
+        self.assertEqual((answer.word, answer.reasons),
+                         (compare.DIFFERENT, ['port 80h shows other codes after the first 10']))
+
+    def test_registers_over_a_large_flash(self):
+        """What is read there is not the image, which has a part behind them"""
+        image = firmware.sec_image('*(volatile u32*)(size)0xFEE00020;')
+        image = bytes(0x1400000 - len(image)) + image
+        answer, = self.answers_for(image, 0x200020)
+        self.assertEqual((answer.word, answer.places),
+                         (compare.NO_ANSWER, ['1 changed byte at 200020h, at no address']))
+
+    def test_what_the_emulator_reads_of_the_image_itself(self):
+        """The code jumps to a fixed address, and never looks at the header or at the mark for another processor"""
+        image = bytearray(firmware.sec_image('''u32 a = 0, b, c, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); post(b);'''))
+        self.assertEqual(image[0x20000:0x20004], b'\xFF' * 4)
+        image[0x20000:0x20004] = bytes.fromhex('AA55AA55')
+        for place in (header_of(bytes(image), firmware.PEI_CORE) + 8, 0x20001):
+            with self.subTest(place=place):
+                answer, = self.answers_for(bytes(image), place)
+                self.assertEqual((answer.word, answer.reasons), (compare.NO_ANSWER, [NOT_READ]))
+
+    def test_a_check(self):
+        """The bytes behind the ones that the SEC code checks belong to the same file"""
+        found = self.answers(check(0x30), 5, 0x35)
+        self.assertEqual([one.word for one in found], [compare.DIFFERENT, compare.NO_ANSWER])
+        self.assertIn('4C6F6F70h to port E8h', found[0].reasons[1])
+        self.assertEqual(found[1].reasons, ['all goes on as before, but not all of the changed bytes were read'])
+
+    def test_a_changed_byte_in_the_cache(self):
+        """The flash is under it, and the content of the cache is that of the flash until code writes there"""
+        use = wrmsr(0x202, FOUR_GB - firmware.SIZE | 6) + wrmsr(0x203, 0xFFFFFF800)
+        for write, word in (('', compare.SAME), ('*(volatile u8*)(size)%#x = 9;' % (START + 5), compare.SAME),
+                            ('*(volatile u8*)(size)%#x += 9;' % (START + 5), compare.NO_ANSWER)):
+            with self.subTest(write=write):
+                answer, = self.answers('post(*(volatile u8*)(size)%#x > 200);' % (START + 5) + use + write, 5)
+                self.assertEqual(answer.word, word, answer.reasons)
+
+    def test_a_verdict_in_memory(self):
+        answer, = self.answers(check(fails='*(volatile u32*)(size)0xFEF0FFF8 = 1;'), 5)
+        self.assertEqual(answer.word, compare.NO_ANSWER)
+        self.assertIn('something else is in memory for the PEI core, at FEF0FFF8h', answer.reasons)
+
+    def test_bytes_that_are_only_read(self):
+        body = check(fails='')
+        self.assertEqual([one.word for one in self.answers(body, 5)], [compare.SAME])
+        self.assertEqual([one.word for one in self.answers(body, 5, control=True)], [compare.NO_ANSWER])
+
+    def test_a_long_delay_before_the_end(self):
+        """Nobody waits for its end. What the code did before says if it went another way"""
+        wait = 'for (u32 n = 0; n < 100000000; n++) in(0xED);'
+        for fails, word in ((wait, compare.NO_ANSWER), ('out(0xE8, 5);' + wait, compare.DIFFERENT),
+                            ('post(7);' + wait, compare.DIFFERENT)):
+            with self.subTest(fails=fails), mock.patch.object(changed, 'LEAST_LOOKS', FEW):
+                answer, = self.answers(check(fails=fails), 5)
+                self.assertEqual(answer.word, word)
+                self.assertIn('it looked at the hardware more than 1000 times', answer.reasons[0])
+
+    def test_another_way_after_very_many_writes(self):
+        """The lists of writes and codes are full by then, but the way of the code is known up to its end"""
+        begin = 'for (u32 i = 0; i < 20; i++) { out(0x1000, i); post(0x40 + i % 2); }'
+        wait = 'for (u32 n = 0; n < 100000000; n++) in(0xED);'
+        for fails, word in ((wait, compare.NO_ANSWER), ('out(0xE8, 5);' + wait, compare.DIFFERENT),
+                            ('post(7);' + wait, compare.DIFFERENT)):
+            with self.subTest(fails=fails), mock.patch.object(changed, 'LEAST_LOOKS', FEW), \
+                    mock.patch.object(phase, 'MOST_KEPT', 10), mock.patch.object(phase, 'MOST_CODES_KEPT', 10):
+                self.assertEqual(self.answers(begin + check(fails=fails), 5)[0].word, word)
+
+    def test_a_copy_that_can_not_run(self):
+        image = firmware.sec_image('')
+        runs = changed.SecRuns(image, sec.Options(), lambda line: None)
+        runs.start()
+        other = bytes(len(image))
+        answer, _ = runs.ask(other, compare.places(image, other))
+        self.assertEqual(answer.word, compare.DIFFERENT)
+        self.assertIn('it does not hand over to the PEI core: ', answer.reasons[0])
+
+
+class Refused(Sec):
+    def refused(self, image):
+        with self.assertRaises(sec.NoSec) as raised:
+            sec.Sec(image, sec.Options(), lambda line: None)
+        return str(raised.exception)
+
+    def test_images_that_can_not_run(self):
+        self.assertEqual(self.refused(firmware.image(32, [])), 'the image has no SEC core in a volume that the '
+                         'processor sees')
+        self.assertEqual(self.refused(firmware.sec_image('', bits=64)), '64-bit SEC cores are not run yet, and %s is '
+                         'one' % firmware.SEC)
+        broken = images.file(firmware.SEC, firmware.SEC_CORE, images.section(images.TE, b'no code'))
+        self.assertIn('its SEC core %s can not run: it starts with neither' % firmware.SEC,
+                      self.refused(firmware.image(32, [broken])))
+
+    def test_a_core_that_no_loader_takes(self):
+        """It runs where it lies, so nobody needs its size to be right"""
+        image = bytearray(firmware.sec_image('post(1);'))
+        flash = Flash(bytes(image))
+        place = next(address for volume in flash.volumes for address, _, kind in flash.files(flash.base + volume)
+                     if kind == firmware.SEC_CORE)
+        code = image.index(flash.code(place))
+        self.assertEqual(image[code:code + 2], b'VZ')
+        image[code + 16:code + 20] = b'\0\xFF\xFF\xFF'  # Its address, so high that it does not fit
+        with self.assertRaisesRegex(loader.DamagedModule, 'does not fit'):
+            loader.load(Flash(bytes(image)).code(place))
+        self.assertEqual(self.run_image(bytes(image)).ending.kind, sec.HANDED_OVER)
+
+    def test_an_image_without_a_pei_core(self):
+        """Nobody would see when the SEC code is over"""
+        image = bytearray(firmware.sec_image(''))
+        core = image.index(images.file(firmware.CORE, firmware.PEI_CORE, b'')[:16])
+        image[core + 16] = (image[core + 16] + image[core + 18] - images.RAW) & 0xFF
+        image[core + 18] = images.RAW
+        self.assertIn('no PEI core', self.refused(bytes(image)))
+
+
+if __name__ == '__main__':
+    unittest.main()

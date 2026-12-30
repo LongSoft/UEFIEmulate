@@ -115,7 +115,7 @@ class Phase:
     REGISTERS = REGISTERS  # Where the registers begin
     MACHINE = Machine
 
-    def __init__(self, image, options, log):
+    def __init__(self, image, options, log, flash_end=None):
         for name, limit in LIMITS.items():
             too_large = [number for number in getattr(options, name) if number >= limit]
             if too_large:
@@ -123,7 +123,7 @@ class Phase:
         for function, values in options.cpuid.items():
             if len(values) > 4 or any(value is not None and value >> 32 for value in values):
                 raise ValueError('CPUID function %Xh gives four values of 32 bits' % function)
-        self.flash, self.options, self.log = Flash(image), options, log
+        self.flash, self.options, self.log = Flash(image, flash_end), options, log
         self.machine = None
 
     def close(self):

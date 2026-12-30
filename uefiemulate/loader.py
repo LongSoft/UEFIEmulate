@@ -147,6 +147,16 @@ def _relocate_one(content, kind, place, distance):
     struct.pack_into(letter, content, place, value & (1 << 8 * struct.calcsize(letter)) - 1)
 
 
+def made_for(data):
+    """(the bits of the processor, the address of the file) that a module is made for, also if it can't be loaded.
+    Raises DamagedModule"""
+    try:
+        headers = _Headers(data)
+        return headers.bits, headers.base + headers.moved
+    except struct.error:
+        raise DamagedModule('it ends in the middle of its headers') from None
+
+
 def entry_and_size(data):
     """What the headers of a loaded module, whose first bytes these are, say of it: the place of its entry and its size
     in memory, both from the headers on. None if these are no headers"""

@@ -5,6 +5,8 @@ import collections
 import uuid
 
 from uefiemulate import guids, hobs, report
+from uefiemulate.board import GIVEN_UP
+from uefiemulate.machine import PAGE
 
 SAME, DIFFERENT, NO_ANSWER = 'same', 'different', 'no answer'
 MOST_PLACES, NEAR = 32, 0x40  # Places with changed bytes, and how many bytes can be between two of one place
@@ -98,6 +100,35 @@ def answer_of_module(original, again, changed, flash, where):
     return Answer(SAME, [], about, False)
 
 
+def answer_of_sec(original, again, changed, flash, where):
+    """The same for three runs of SEC code. Only code that hands over to the PEI core has come to a good end"""
+    about, all_read = _about_places(Readers([_read_of(place, changed.reads, flash) for place in where], MODULE,
+                                            {'': 'the SEC code'}), where)
+    late = next((run for run in (original, again, changed) if run.ending.kind == 'limit'), None)
+    if late:
+        reason = 'the time of a run was over, and --seconds gives it more: ' + late.ending.reason
+        return Answer(NO_ANSWER, [reason], about)
+    if not original.core:
+        return Answer(NO_ANSWER, ['the SEC code of the original ' + no_hand_over(original)], about)
+    if _sec_ways(original, again) or _sec_traces(original, again):
+        return Answer(NO_ANSWER, ['the runs of the original are not the same twice'], about)
+    if changed.ending.kind == GIVEN_UP and not _goes_another_way(original, changed):
+        return Answer(NO_ANSWER, ['it ' + no_hand_over(changed), 'up to there it went the way of the original'], about)
+    ways, traces = _sec_ways(original, changed), _sec_traces(original, changed)
+    if ways:
+        return Answer(DIFFERENT, ways, about, True)
+    stack, others = _other_memory(original, again, changed)
+    if others:
+        traces.append('something else is in memory for the PEI core, at ' + _span(stack + others))
+    if traces:
+        return Answer(NO_ANSWER, traces + ['that can be a verdict, or only come from the other data'], about, True)
+    if not all_read:
+        return Answer(NO_ANSWER, ['all goes on as before, but not all of the changed bytes were read'], about, False)
+    reasons = ['only below the stack something else is in memory, at %s, which is mostly what calls left there' %
+               _span(stack)] if stack else []
+    return Answer(SAME, reasons, about, False)
+
+
 def with_control(answer, original, content, where, ask):
     """The Answer for a changed image that takes no other way, after a control: a run with a damaged byte for each
     changed place. `content` is that of the changed image, and ask(content, places) gives the Answer for another one.
@@ -148,7 +179,7 @@ def _read_of(place, reads, flash):
             done[first:last] = bytes([1]) * (last - first)
             if who not in by and any(place.changed[first:last]):
                 by.append(who)
-    return Read(bytes(done), bytes(size), by, flash.address_of(place.start, size) is not None)
+    return Read(bytes(done), bytes(size), by, bool(by) or flash.address_of(place.start, size) is not None)
 
 
 def _other_lines(original, changed):
@@ -232,17 +263,113 @@ def _ways(original, changed):
     if changed.has_memory != original.has_memory:
         found.append('the core has %s memory' % ('now' if changed.has_memory else 'no'))
     found += _other_modules(original, changed)
-    if changed.codes != original.codes:
-        at = next((i for i, (a, b) in enumerate(zip(original.codes, changed.codes)) if a != b),
-                  min(len(original.codes), len(changed.codes)))
-        now, before = ('%Xh' % codes[at][1] if at < len(codes) else 'nothing more'
-                       for codes in (changed.codes, original.codes))
-        found.append('port 80h shows %s instead of %s' % (now, before))
+    found += _other_codes(original, changed)
     is_elsewhere = None not in (changed.owner, original.owner) and changed.owner != original.owner
     if changed.ending.kind != original.ending.kind or is_elsewhere:
         where = name_of(changed, changed.owner) if changed.owner else 'unknown code'
         found.append('it ends in %s with a %s: %s' % (where, changed.ending.kind, changed.ending.reason))
     return found
+
+
+def no_hand_over(run):
+    """The rest of a sentence about SEC code that ended another way. The reason of a fault has the address"""
+    where = '' if run.ending.kind == 'fault' else ', at %Xh' % run.ending.address
+    how = 'has not handed over to the PEI core yet' if run.ending.kind == GIVEN_UP else (
+        'does not hand over to the PEI core')
+    return '%s: %s%s' % (how, run.ending.reason, where)
+
+
+def writes_text(writes):
+    return ', '.join('%Xh to %s' % (value, name) for name, value in writes)
+
+
+def _sec_ways(original, changed):
+    """The sentences that say how the SEC code went another way"""
+    found = []
+    if not changed.core and original.core:
+        found.append('it ' + no_hand_over(changed))
+        at = next((i for i, (a, b) in enumerate(zip(original.writes, changed.writes)) if a != b),
+                  min(len(original.writes), len(changed.writes)))
+        new = len(changed.writes) + getattr(changed.writes, 'left', 0) - at
+        if new and changed.last:
+            found.append('before that it writes ' + writes_text(changed.last[-new:]))
+    elif (changed.core, changed.ending.kind, changed.ending.address) != (
+            original.core, original.ending.kind, original.ending.address):
+        found.append('it hands over to %s at %Xh instead of %s at %Xh' % (
+            name_of(changed, changed.core), changed.ending.address,
+            name_of(original, original.core), original.ending.address))
+    codes = _other_codes(original, changed)
+    if not codes and changed.core and changed.all_codes != original.all_codes:
+        codes = ['port 80h shows other codes after the first %d' % len(original.codes)]
+    return found + codes
+
+
+def _goes_another_way(original, changed):
+    """Whether SEC code did something that the original didn't do, before nobody waited for its end any more. Only other
+    codes and writes to other registers say so. Other values can come from the other data"""
+    end = len(changed.way)
+    return end > len(original.way) or end > 0 and changed.way[end - 1] != original.way[end - 1]
+
+
+def _sec_traces(original, changed):
+    """What SEC code did besides, and what the PEI core finds in the processor"""
+    found = []
+    for run, other, text in ((changed, original, 'code runs that did not run before'),
+                             (original, changed, 'code does not run any more')):
+        places = list(_only_in(run.code, other.code))
+        if places:
+            found.append('%s, first at %Xh' % (text, min(places)))
+    before, now = ({'ESP': run.stack, **run.registers} for run in (original, changed))
+    names = [name for name in before if before[name] != now[name]]
+    if names:
+        found.append('the PEI core finds something else in register ' + _listed(names))
+    return found + _other_writes(original, changed)
+
+
+def _other_memory(original, again, changed):
+    """The addresses where the two runs left something else in memory, below the stack as far as calls came there, and
+    the first and the last one in all other memory. What is not even the same in both runs of the original says nothing.
+    Neither does a changed byte of the image that is in memory, as long as no code wrote there"""
+    below = range(max(original.lowest, changed.lowest), original.stack)
+
+    def differing(page):
+        old, twice, now = (run.left.get(page) or run.before(page) for run in (original, again, changed))
+        if old == now:
+            return []
+        first_old, first_now = original.before(page), changed.before(page)
+        return [page + at for at in range(PAGE) if old[at] != now[at] and old[at] == twice[at] and
+                (old[at], now[at]) != (first_old[at], first_now[at])]
+
+    def first(pages, choose):
+        """Of the other memory, from one end on. There can be a lot of it"""
+        found = ([at for at in differing(page) if at not in below] for page in pages)
+        return next(([choose(one)] for one in found if one), [])
+
+    pages = sorted({*original.left, *changed.left})
+    stack = [at for page in pages if page < below.stop and below.start < page + PAGE
+             for at in differing(page) if at in below]
+    return stack, first(pages, min) + first(reversed(pages), max)
+
+
+def _span(addresses):
+    first, last = min(addresses), max(addresses)
+    return '%Xh to %Xh' % (first, last + 1) if first < last else '%Xh' % first
+
+
+def _other_writes(original, changed):
+    names = [name for name in dict.fromkeys((*original.written, *changed.written))
+             if original.written.get(name) != changed.written.get(name)]
+    return ['something else is written to ' + _listed(names)] if names else []
+
+
+def _other_codes(original, changed):
+    if changed.codes == original.codes:
+        return []
+    at = next((i for i, (a, b) in enumerate(zip(original.codes, changed.codes)) if a != b),
+              min(len(original.codes), len(changed.codes)))
+    now, before = ('%Xh' % codes[at][1] if at < len(codes) else 'nothing more'
+                   for codes in (changed.codes, original.codes))
+    return ['port 80h shows %s instead of %s' % (now, before)]
 
 
 def _other_modules(original, changed):
@@ -284,11 +411,7 @@ def _traces(original, changed):
         others = [guid for guid in now if guid in before and now[guid] != before[guid]]
         found += ['%s returns %Xh instead of %Xh' % (name_of(changed, guid), now[guid], before[guid])
                   for guid in others[:MOST_NAMED]] or ['the modules do not return the same']
-    names = [name for name in dict.fromkeys((*original.written, *changed.written))
-             if original.written.get(name) != changed.written.get(name)]
-    if names:
-        found.append('something else is written to ' + _listed(names))
-    return found
+    return found + _other_writes(original, changed)
 
 
 def _only_in(first, second):

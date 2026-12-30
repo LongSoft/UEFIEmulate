@@ -24,9 +24,15 @@ def _end(image):
     return len(image)
 
 
+# How the table for the security processor starts, and where it can be in each 16 MB
+SECURITY_TABLE, SECURITY_STEP = b'\xAA\x55\xAA\x55', 0x1000000
+SECURITY_PLACES = 0x20000, 0x820000, 0xC20000, 0xE20000, 0xF20000, 0xFA0000
+
+
 class Flash:
-    def __init__(self, image):
-        end = _end(image)
+    def __init__(self, image, end=None):
+        """The flash ends where the image says so, or at this place of it"""
+        end = _end(image) if end is None else end
         size = min(end, MAX_SIZE)
         self.image = image[end - size // PAGE * PAGE:end]
         self.base = FOUR_GB - len(self.image)
@@ -46,6 +52,11 @@ class Flash:
         for volume, files in self._files.items():
             self._systems.update(dict.fromkeys(self._places[volume], volumes.file_system(self.image, volume)))
             self._guids.update((address, guid) for address, guid, _ in files)
+
+    def is_for_amd(self):
+        """Whether it has the table that tells a security processor of AMD where its own firmware is"""
+        return any(self.image[start + place:start + place + 4] == SECURITY_TABLE
+                   for start in range(0, len(self.image), SECURITY_STEP) for place in SECURITY_PLACES)
 
     def _starts_the_processor(self, volume):
         start = self.base + volume

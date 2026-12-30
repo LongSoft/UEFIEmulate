@@ -3,12 +3,14 @@
 import dataclasses
 import time
 
-from uefiemulate import compare, core, report, volumes
+from uefiemulate import compare, core, report, sec, volumes
 from uefiemulate.machine import AllOver
 
 TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
                           [])
 NOTHING_KNOWN = 'Original: nothing is known, as ' + TOO_LATE.reasons[0]
+# The SEC code of a changed image can look at the hardware so many times as often as that of the original, or this often
+MOST_TIMES, LEAST_LOOKS = 10, 1000000
 IDENTICAL = compare.Answer(compare.SAME, ['it is the same as the original'], [])
 
 
@@ -34,13 +36,23 @@ def messages(name, answer):
             *(report.message('changed-bytes', text) for text in answer.places)]
 
 
-class CoreRuns:
-    """The runs of an image's own PEI core. What one of them teaches about the image is known to the next. `limit` gives
-    the time when the runs for one more image are over, or is None if there is one limit for all"""
+class ImageRuns:
+    """The runs of an image, and of its changed copies. `limit` gives the time when the runs for one more image are
+    over, or is None if there is one limit for all"""
     def __init__(self, original, options, log, limit=None):
-        self.original, self.setup = original, None
+        self.original = original
         self._options, self._log, self._limit = options, log, limit
         self._first = self._again = None
+
+    def begin(self):
+        """Before the first question about a copy"""
+        if self._limit:
+            self._options = dataclasses.replace(self._options, until=self._limit())
+
+
+class CoreRuns(ImageRuns):
+    """Those of an image's own PEI core. What one of them teaches about the image is known to the next"""
+    setup = None
 
     def start(self, left_out, memory_at):
         """The (Run, Flash) of the original. Raises AllOver, and ValueError if it can't run or a GUID is unknown"""
@@ -53,11 +65,6 @@ class CoreRuns:
             if guid not in known:
                 raise ValueError("%s isn't a module that the core finds in the image" % guid)
         return ran
-
-    def begin(self):
-        """Before the first question about a copy"""
-        if self._limit:
-            self._options = dataclasses.replace(self._options, until=self._limit())
 
     def ask(self, content, where):
         """The Answer about an image that differs from the original at these places, and its (Run, Flash) or None"""
@@ -74,6 +81,38 @@ class CoreRuns:
     def _run(self, content, places=()):
         runner = core.Core(content, self._options, self._log, self.setup, places)
         try:
+            return runner.run(), runner.flash
+        finally:
+            runner.close()
+
+
+class SecRuns(ImageRuns):
+    """Those of an image's SEC code"""
+    _setup = None  # The sec.Setup of the original, which the first run finds
+
+    def start(self):
+        """The (Run, Flash) of the original. Raises AllOver, and NoSec if it can't run"""
+        ran = self._run(self.original)
+        self._first = ran[0]
+        return ran
+
+    def ask(self, content, where):
+        """As that of CoreRuns. A delay on the way to an error can take longer than anybody waits. The number of looks
+        at the hardware is the same on each computer, so their end is an answer, and that of the time is none"""
+        try:
+            self._again = self._again or self._run(self.original)[0]
+            ran = self._run(content, reads=[(start, end) for start, end, _ in where],
+                            most_looks=max(MOST_TIMES * self._first.looks, LEAST_LOOKS))
+        except (sec.NoSec, volumes.DamagedImage) as error:
+            return compare.Answer(compare.NO_ANSWER, [str(error)], []), None
+        except AllOver:
+            return TOO_LATE, None
+        return compare.answer_of_sec(self._first, self._again, *ran, where), ran
+
+    def _run(self, content, **more):
+        runner = sec.Sec(content, dataclasses.replace(self._options, **more), self._log, self._setup)
+        try:
+            self._setup = runner.setup
             return runner.run(), runner.flash
         finally:
             runner.close()
