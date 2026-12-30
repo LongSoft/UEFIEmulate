@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: BSD-2-Clause
+import contextlib
+import io
+import os
+import tempfile
 import unittest
 from unittest import mock
 
 import firmware
 import images
 import modules
-from uefiemulate import board, changed, compare, loader, phase, sec
+from uefiemulate import __main__ as command
+from uefiemulate import board, changed, compare, loader, phase, report, sec
 from uefiemulate.flash import FOUR_GB, Flash
 
 DATA = 'DDDD0000-0000-4000-8000-000000000000'
@@ -398,6 +403,110 @@ class Refused(Sec):
         image[core + 16] = (image[core + 16] + image[core + 18] - images.RAW) & 0xFF
         image[core + 18] = images.RAW
         self.assertIn('no PEI core', self.refused(bytes(image)))
+
+
+@unittest.skipUnless(modules.can_build(), 'no clang or lld-link')
+class Command(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        self.image = firmware.sec_image(check(0x30), [firmware.data(DATA, CONTENT)])
+        self.at = self.image.index(CONTENT)
+
+    def file(self, name, content):
+        path = os.path.join(self.folder, name)
+        with open(path, 'wb') as file:
+            file.write(content)
+        return path
+
+    def run_it(self, *arguments):
+        out, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errors):
+            code = command.main(['sec', *arguments])
+        return code, out.getvalue(), errors.getvalue()
+
+    def test_an_image_alone(self):
+        code, out, errors = self.run_it(self.file('original.bin', self.image))
+        self.assertEqual((code, errors), (0, ''))
+        self.assertRegex(out, r'^Original: hands over to PeiCore %s, at [0-9A-F]{8}h\n' % firmware.CORE)
+        self.assertIn('\nPort 80h: 1 2\n', out)
+
+    def test_an_image_that_does_not_hand_over(self):
+        image = firmware.sec_image('post(3); out(0xE8, 7); ' + FAILS)
+        code, out, errors = self.run_it(self.file('original.bin', image))
+        self.assertEqual((code, errors), (3, ''))
+        self.assertRegex(out, r'^Original: does not hand over to the PEI core: it is in an endless loop, at \w{8}h\n')
+        self.assertIn('\nLast writes: ', out)
+        self.assertIn('7h to port E8h, 4C6F6F70h to port E8h\nPort 80h: 3\n', out)
+
+    def test_changed_images(self):
+        original = self.file('original.bin', self.image)
+        bad = self.file('bad.bin', firmware.with_byte(self.image, self.at + 3))
+        code, out, errors = self.run_it(original, '--changed', bad, '--changed', original,
+                                        '--flip', '%X' % (self.at + 0x35))
+        self.assertEqual((code, errors), (2, ''))
+        self.assertIn('%s: DIFFERENT\n  it does not hand over to the PEI core: it is in an endless loop' % bad, out)
+        self.assertIn('4C6F6F70h to port E8h\n', out)
+        self.assertIn('\n  1 changed byte at %Xh, read by the SEC code\n' % (self.at + 3), out)
+        self.assertIn('%s: SAME\n  it is the same as the original' % original, out)
+        self.assertIn('Byte %Xh flipped: NO ANSWER' % (self.at + 0x35), out)
+        self.assertEqual(self.run_it(original, '--flip', '%X' % (self.at + 0x35))[0], 3)
+        self.assertEqual(self.run_it(original, '--changed', original)[0], 0)
+
+    def test_control(self):
+        """The checksum in the code stays right if two bytes change places, and the control finds that it is checked"""
+        original = self.file('original.bin', self.image)
+        swapped = self.file('swapped.bin', self.image.replace(CONTENT[:0x30], CONTENT[:0x30][::-1]))
+        code, out, errors = self.run_it(original, '--changed', swapped, '--control')
+        self.assertEqual((code, errors), (0, ''), out)
+        self.assertIn('%s: SAME\n' % swapped, out)
+
+    def test_values_that_can_not_be(self):
+        """The places that the emulator itself needs at first are registers of the board like all others"""
+        original = self.file('original.bin', firmware.sec_image('post(*(volatile u8*)(size)0x20000);'))
+        for values, text in ((('--port', '10000=1'), '10000h is too large'),
+                             (('--memory', 'C0000=5'), 'would lie over something else at C0000h'),
+                             (('--memory', 'FFFFF000=5'), 'would lie over something else at FFFFF000h')):
+            with self.subTest(values=values):
+                code, out, errors = self.run_it(original, *values)
+                self.assertEqual((code, out), (report.WRONG, ''))
+                self.assertIn(text, errors)
+        self.assertIn('Port 80h: 55\n', self.run_it(original, '--memory', '20000=55')[1])
+
+    def test_values_of_registers(self):
+        body = 'out(0xCF8, 0x8001E9F0); while (!(in(0xCFC) & 0x80));'
+        original = self.file('original.bin', firmware.sec_image(body))
+        code, out, _ = self.run_it(original, '--seconds', '1')
+        self.assertEqual(code, 3)
+        self.assertIn('it waits for PCI register F0h of 1:1Dh.1, at ', out)
+        for text in ('1:1D.1:F0=80', '1h:1Dh.1h:F0h=80h', '0x1:0x1d.1:0xf0=0x80'):
+            self.assertEqual(self.run_it(original, '--pci', text)[0], 0, text)
+        self.assertEqual(command.pci_setting('2:1.3:104=7'), (0x1020B04, 7))
+
+    def test_what_can_not_be_used(self):
+        original = self.file('original.bin', self.image)
+        for arguments, reason in (
+                ((original, '--changed', self.file('short.bin', self.image[1:])), 'another size than the original'),
+                ((self.file('none.bin', firmware.image(32, [])),), 'none.bin: the image has no SEC core'),
+                ((original, '--flip', '%X' % len(self.image)), 'has no byte at'),
+                ((original, '--control'), '--control needs a changed image'),
+                ((original, '--pci', '1:1D.1=80'), 'not of the form BUS:DEVICE.FUNCTION:REGISTER=VALUE'),
+                ((original, '--pci', '1:20.1:0=80'), 'not a PCI register'),
+                ((original, '--pci', '100:0.0:0=80'), 'not a PCI register'),
+                ((original, '--pci', '0:0.8:0=80'), 'not a PCI register'),
+                ((original, '--pci', '0:0.0:1000=80'), 'not a PCI register')):
+            with self.subTest(reason=reason):
+                code, out, errors = self.run_it(*arguments)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn(reason, errors)
+
+    def test_the_time_for_all(self):
+        original = self.file('original.bin', self.image)
+        code, out, _ = self.run_it(original, '--flip', '%X' % self.at, '--total-seconds', '0.0001')
+        self.assertEqual(code, 3)
+        self.assertIn('Original: nothing is known', out)
+        self.assertIn('Byte %Xh flipped: NO ANSWER' % self.at, out)
 
 
 if __name__ == '__main__':

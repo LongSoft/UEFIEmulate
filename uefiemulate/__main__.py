@@ -16,8 +16,8 @@ import uuid
 import unicorn
 
 import uefiemulate
-from uefiemulate import (changed, compare, core, core_report, dxe, events, loader, pei, phase, report, smm, tree,
-                         utef_lines, volumes)
+from uefiemulate import (changed, compare, core, core_report, dxe, events, loader, pei, phase, report, sec, sec_report,
+                         smm, tree, utef_lines, volumes)
 from uefiemulate.machine import AllOver
 from uefiemulate.report import WRONG
 
@@ -25,6 +25,9 @@ GUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')
 PROGRAM, PROGRAM_VARIABLE = ('UEFIExtract', 'uefiextract'), 'UEFIEXTRACT'
 HOB = re.compile(r'(%s)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'))
 VARIABLE = re.compile(r'(%s):(.+)=((?:[0-9A-Fa-f]{2})*)' % GUID.pattern.replace('(', '(?:'), re.DOTALL)
+# A register of a PCI device as its driver has it, and how many of each there are
+PCI_REGISTER = re.compile(r'([^:.=]+):([^:.=]+)\.([^:.=]+):([^:.=]+)=([^:.=]+)')
+PCI_LIMITS = 0x100, 0x20, 8, 0x1000
 KEPT_VARIABLE = 7  # The attributes of one that stays, and that also the system can read
 MOST_PROBLEMS = 5  # That are printed without --log
 MOST_SECONDS = 24 * 60 * 60
@@ -53,6 +56,13 @@ Exit code: 2 if an image is different, 3 if none is and one has no answer, 0 if 
 arguments and files that can't be used. Without a changed image, 0 if the core got its memory, and 3 if not.'''
 
 
+SEC_DESCRIPTION = '''Runs the SEC code of an image from the reset of the processor to the start of the PEI core, on a
+board without a chipset: registers keep what is written, and the rest of them is 0. Changed images run in the same way,
+and the answer for each is one of these: same, different, or no answer.
+Exit code: 2 if an image is different, 3 if none is and one has no answer, 0 if all are the same, and 1 for wrong
+arguments and files that can't be used. Without a changed image, 0 if the PEI core starts, and 3 if not.'''
+
+
 class Unusable(Exception):
     """Something the user gave can't be used, and why. `word` is what UTEF calls the reason"""
     def __init__(self, reason, word=report.WRONG_ARGUMENTS):
@@ -78,6 +88,18 @@ def setting(text):
     if not sign:
         raise argparse.ArgumentTypeError('%r is not of the form NUMBER=VALUE' % text)
     return number(name), number(value)
+
+
+def pci_setting(text):
+    """(number, value) of a PCI register, with the number as port CF8h takes it"""
+    parts = PCI_REGISTER.fullmatch(text)
+    if not parts:
+        raise argparse.ArgumentTypeError('%r is not of the form BUS:DEVICE.FUNCTION:REGISTER=VALUE' % text)
+    *place, value = (number(part) for part in parts.groups())
+    if any(one >= limit for one, limit in zip(place, PCI_LIMITS)):
+        raise argparse.ArgumentTypeError('%r is not a PCI register' % text)
+    bus, device, function, register = place
+    return (register & 0xF00) << 16 | bus << 16 | device << 11 | function << 8 | register & 0xFF, value
 
 
 def processor_setting(text):
@@ -186,13 +208,32 @@ The handlers that it registers are listed. None of them is called unless --smi a
     one = kinds.add_parser('pei-core', help='run the PEI core of an image, and compare changed images',
                            description=CORE_DESCRIPTION, epilog=EPILOG)
     add_core_options(one)
+    one = kinds.add_parser('sec', help='run the SEC code of an image, and compare changed images',
+                           description=SEC_DESCRIPTION, epilog=EPILOG)
+    add_sec_options(one)
     return top
 
 
-def add_core_options(one):
+def add_sec_options(one):
+    add_images(one)
+    add_registers(one)
+    one.add_argument('--pci', type=pci_setting, action='append', default=[],
+                     metavar='BUS:DEVICE.FUNCTION:REGISTER=VALUE',
+                     help='the value of a PCI register behind the ports CF8h and CFCh')
+    one.add_argument('--seconds', type=seconds, default=60, help='for each run, 60 if not given')
+    add_total(one, 'all runs together')
+    one.add_argument('--log', action='store_true', help='print on stderr what happens on the way')
+    one.set_defaults(utef=False)
+
+
+def add_images(one):
     one.add_argument('original', help='a firmware image, whose end is at 4 GB for the processor')
     one.add_argument('--changed', action='append', default=[], metavar='IMAGE', help='a changed copy of the image')
     add_flip(one)
+
+
+def add_core_options(one):
+    add_images(one)
     one.add_argument('--leave-out', type=guid, action='append', default=[], metavar='GUID',
                      help='a module that only returns 0. Others are still looked for')
     one.add_argument('--memory-at', type=guid, metavar='GUID',
@@ -444,18 +485,42 @@ def runner_of(a, found, log):
     return runner(found.image, dxe.Options(**options), log, found.files)
 
 
-def compare_images(a):
-    """Runs the PEI core of the original and of each changed image, and prints what is different"""
-    if a.memory_at in a.leave_out:
-        raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
+def images_of(a, options, runs, **more):
+    """The original, its changed copies, and what runs them: `options` and `runs` are the classes for that"""
     if a.control and not (a.changed or a.flip):
         raise Unusable(NOTHING_CHANGED)
     original = read(a.original)
     copies = copies_of(a, original, a.original)
-    options = phase.Options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
-                            seconds=a.seconds, until=end_of(a))
-    runs = changed.CoreRuns(original, options, lambda line: print(line, file=sys.stderr) if a.log else None,
-                            limit_of(a))
+    chosen = options(ports=dict(a.port), msrs=dict(a.msr), memory=dict(a.memory), cpuid=dict(a.cpuid),
+                     seconds=a.seconds, until=end_of(a), **more)
+    return original, copies, runs(original, chosen, lambda line: print(line, file=sys.stderr) if a.log else None,
+                                  limit_of(a))
+
+
+def compare_sec(a):
+    """Runs the SEC code of the original and of each changed image, and prints what is different"""
+    _, copies, runs = images_of(a, sec.Options, changed.SecRuns, pci=dict(a.pci))
+    try:
+        with ended_by_interrupt():
+            first, _ = runs.start()
+            print(sec_report.as_text(first), flush=True)
+            found = show_answers(a, changed.answers(runs, copies, a.control))
+            return found if found is not None else report.RETURNED if first.core else report.NO_ANSWER
+    except AllOver:
+        print(changed.NOTHING_KNOWN, flush=True)
+        show_answers(a, ((name, content, changed.TOO_LATE, None) for name, content in copies))
+        return report.NO_ANSWER
+    except (sec.NoSec, volumes.DamagedImage) as error:
+        raise Unusable('%s: %s' % (a.original, error), report.WRONG_FILE) from None
+    except ValueError as error:
+        raise Unusable(error) from None
+
+
+def compare_images(a):
+    """Runs the PEI core of the original and of each changed image, and prints what is different"""
+    if a.memory_at in a.leave_out:
+        raise Unusable('%s can not be both left out and replaced by the memory training' % a.memory_at)
+    original, copies, runs = images_of(a, phase.Options, changed.CoreRuns)
 
     def stream(content, answer, ran, said):
         return core_report.as_stream(content, code_of([answer.word]), ran and (*ran, runs.setup), said)
@@ -532,7 +597,7 @@ def code_of(words):
     return report.NO_ANSWER if compare.NO_ANSWER in words else report.RETURNED
 
 
-def show_answers(a, answers, stream):
+def show_answers(a, answers, stream=None):
     """Prints each answer as soon as it is there, as text or as the stream that `stream` makes. Returns the exit code
     for all of them, or None without any"""
     words = []
@@ -554,6 +619,8 @@ def run(arguments):
     a = parser().parse_args(arguments)
     if a.kind == 'pei-core':
         return compare_images(a)
+    if a.kind == 'sec':
+        return compare_sec(a)
     a.until = a.content = None
     wanted = '--changed' if getattr(a, 'changed', []) else '--flip' if getattr(a, 'flip', []) else ''
     if wanted and (a.tree or not a.image):

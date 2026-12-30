@@ -7,8 +7,8 @@ PEI modules, DXE drivers and SMM drivers work, 32-bit and 64-bit ones. The SMI h
 listed, and called only when the command asks for one with `--smi`.
 
 It can also run the PEI core of an image, which starts the modules of the image by itself, and compare what it does with
-a changed copy of the image, see [Comparing images](#comparing-images). It doesn't start a whole firmware or an
-operating system. QEMU does that.
+a changed copy of the image, see [Comparing images](#comparing-images). The same works for the SEC code, which is what
+the processor runs before that. It doesn't start a whole firmware or an operating system. QEMU does that.
 
 ## Installing
 
@@ -182,10 +182,11 @@ image, the output says "Depends on: unknown" instead.
 
 ## Comparing images
 
-The firmware itself can say whether it takes a changed image, before that is on a board. Its own PEI core can run with
-both images, or a single module that checks something:
+The firmware itself can say whether it takes a changed image, before that is on a board. Its own SEC code or PEI core
+can run with both images, or a single module that checks something:
 
 ```
+.venv/bin/python -m uefiemulate sec original.bin --changed new.bin
 .venv/bin/python -m uefiemulate pei-core original.bin --changed new.bin
 .venv/bin/python -m uefiemulate pei GUID --image original.bin --changed new.bin
 ```
@@ -203,7 +204,8 @@ Below the answer are the changed bytes, by their places in the image, and what r
 is different, 3 if none is and one has no answer, 0 if all are the same, and 1 for wrong arguments and files that can't
 be used.
 
-The two commands don't look at the same things, so SAME says more with `pei-core`:
+The commands don't look at the same things, so SAME says more with `pei-core` than with a single module. For `sec` see
+[The SEC code](#the-sec-code):
 
 | | `pei-core` | `pei` and `dxe` |
 |---|---|---|
@@ -211,10 +213,10 @@ The two commands don't look at the same things, so SAME says more with `pei-core
 | what else has to be the same | the code that ran, what the modules returned, and what went to ports, MSRs and registers and into the HOBs | all other lines of the result, but for how often it looked at a register. Other code can have run |
 | who has to read the changed bytes | modules of the image. The core doesn't count, as it can copy a whole volume without a check | the module, or one before it |
 
-SAME doesn't say that the image starts on a board, only that this part of the firmware took the same way here. The
-checks that come before PEI, by the processor or a security processor, are not part of it, and with `pei-core` those of
-the DXE phase aren't either. A module can also only note in memory what it found, for a later phase, and that isn't
-seen.
+SAME doesn't say that the image starts on a board, only that this part of the firmware took the same way here. What the
+processor or a security processor checks before any code of the image runs is never part of it. The checks of the SEC
+code are only part of `sec`, and with `pei-core` those of the DXE phase are missing too. A module can also only note in
+memory what it found, for a later phase, and that isn't seen.
 
 So SAME can also mean that nobody checks the changed bytes. `--control` finds that out: it damages the changed image at
 each changed place, one byte at a time, and runs it again. SAME stays only if each damaged byte is noticed, which is any
@@ -272,6 +274,48 @@ Some firmwares check their hashes only if a register says that Boot Guard is on,
 
 The core has to be in a volume that isn't packed. The registers with values that fit a board are those of DXE drivers,
 see below. Without `--changed` the exit code is 0 if the core got its memory, and 3 if not.
+
+### The SEC code
+
+The SEC code is what a processor runs from its reset to the start of the PEI core. It can check volumes before the PEI
+core has them. `sec` runs all of it, in the image's own order, on a board without a chipset:
+
+- **Registers** in memory, of PCI devices and MSRs keep what is written to them, and are 0 before that. Ports are
+  always 0. This is also so where nothing is at an address, as no board tells the code about that. Only timers, the
+  clock, serial ports and the few MSRs that a reset sets have other values.
+- **The cache** is memory as soon as the code has set it up for that and switched it on. The only other memory is that
+  for old programs, from C0000h to 1 MB, unless the SEC core is made for an address in memory. The security processor of
+  some boards with a processor of AMD copies the flash there first, and `sec` starts in such a copy then. What is read
+  of the copy counts as read of the image.
+- **The processor** is the first one of the board. An image with the table for the security processor of AMD gets one of
+  AMD, others get that of the engine. `--cpuid` gives another one.
+
+The answer is DIFFERENT if the PEI core doesn't start any more, if it is another one, or if port 80h shows other codes.
+The lines below it say where the run ended, and what was written last before that, which can be an error code. There is
+NO ANSWER if only other code runs, something else is written to registers or the flash, or the PEI core finds something
+else in memory or in the registers of the processor. That can be a verdict, but can also come from the other data. What
+calls that are over left below the stack doesn't count. A line names it.
+
+The original decides how the board starts, such as with which processor, also for its changed copies. No board asks the
+image for this.
+
+If the original doesn't come to its PEI core, no changed image has an answer. Mostly the code waits for hardware then,
+and the output says for what. A line such as "it waits for PCI register F0h of 1:1Dh.1" is a reason to try
+`--pci 1:1D.1:F0=80`, with each bit that the code can wait for.
+
+An error can come behind a delay of minutes. So the run of a changed image ends when it looked at the hardware ten times
+as often as the original, and at least a million times. This is the same on every computer. The answer is DIFFERENT if
+the code showed other codes or wrote to other registers up to there, and else there is none, as it could still go on.
+
+| Option | What it does |
+|---|---|
+| `--changed`, `--flip`, `--control`, `--msr`, `--port`, `--memory`, `--cpuid`, `--log` | as for the PEI core |
+| `--pci BUS:DEVICE.FUNCTION:REGISTER=VALUE` | the value of a PCI register behind the ports CF8h and CFCh, such as `--pci 0:1F.0:A0=80`. All of these are hexadecimal. Registers of PCI devices that are in memory need `--memory` |
+| `--seconds N` | how long each run may take, 60 if not given |
+| `--total-seconds N` | how long all runs may take together, as for the PEI core |
+
+The SEC core has to be a 32-bit one, and the PEI core has to run where it is in the flash, or in the copy of that.
+Without `--changed` the exit code is 0 if the PEI core starts, and 3 if not. There is no `--utef` for it yet.
 
 ### Streams for programs
 
