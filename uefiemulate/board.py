@@ -34,10 +34,12 @@ TYPE, MORE_BITS = 0xFF, 0x18
 # {name: register} of those that code uses to keep something as long as there is no memory
 WIDE_REGISTERS = {name + str(i): register + i for name, register, count in (
     ('MM', FLOATS[0], 8), ('XMM', VECTORS[0], 8), ('DR', x86.UC_X86_REG_DR0, 4)) for i in range(count)}
+KINDS = 'memory', 'ports', 'msrs', 'pci'  # Of registers
 GIVEN_UP = 'given up'  # The kind of an ending: it is no end of the code, but a limit that is the same on each computer
 # The bytes that code can use before that: pages with registers that it writes to, and a memory that worked before it
 MOST_REGISTERS, MOST_MEMORY = 1 << 26, 1 << 27
 MSRS_IN_PAGE = 32  # That take as much memory of the computer as a page of other registers
+MOST_ASKED = 60  # Registers without a value that are told apart
 LATE_SIZE, EMPTY = 0x100000, bytes(PAGE)  # Of the parts in which a large memory comes, and a page without content
 
 
@@ -69,6 +71,7 @@ class Board(Machine):
         super().__init__(bits, log)
         # {number as port CF8h takes it, without the highest bit: value}, as `ports`. A value has 4 bytes
         self.pci = {}
+        self.asked = {}  # The (kind, number) of the first registers whose values were made up, as the options name them
         self.looks, self.most_looks = 0, float('inf')  # How often a register is read, and how often it can be
         self._pci_address = 0  # What port CF8h has
         self._kept_memory, self._kept_pci = Places(), Places()  # What was written to these registers
@@ -222,6 +225,8 @@ class Board(Machine):
         found = [kept and kept.get(number + i) for i in range(size)]
         if None in found:
             super()._unknown(values, number, name, size)
+            if len(self.asked) < MOST_ASKED:
+                self.asked[next(kind for kind in KINDS if values is getattr(self, kind)), number] = None
         if values is self.msrs:
             return RESET_MSRS.get(number, 0)
         return int.from_bytes(bytes(one or 0 for one in found), 'little')

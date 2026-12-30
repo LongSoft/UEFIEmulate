@@ -129,6 +129,12 @@ class Registers(BoardTest):
     return R32(0xE0000360);''')
         self.assertEqual(list(self.board.made_up), ['memory at E0000360h'])
 
+    def test_the_first_registers_without_a_value_are_known(self):
+        self.ask('R32(0xE0000008); in16(0x1234); in16(0x1234); out32(0xCF8, 0x8001E9F0); in32(0xCFC); return 0;')
+        self.assertEqual(list(self.board.asked), [('memory', REGISTERS + 8), ('ports', 0x1234), ('pci', 0x1E9F0)])
+        self.ask('u32 sum = 0; for (u32 i = 0; i < 100; i++) sum += R32(0xE0000000 + 4 * i); return sum;')
+        self.assertEqual(len(self.board.asked), 60)
+
     def test_a_register_that_nobody_wrote_is_0_and_made_up(self):
         self.assertGives(0x1200, 'R8(0xE0000001) = 0x12; return R32(0xE0000000);')
         self.assertEqual(list(self.board.made_up), ['memory at E0000000h'])

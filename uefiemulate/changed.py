@@ -3,7 +3,7 @@
 import dataclasses
 import time
 
-from uefiemulate import compare, core, report, sec, volumes
+from uefiemulate import compare, core, missing, report, sec, volumes
 from uefiemulate.machine import AllOver
 
 TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, and --total-seconds gives them more'],
@@ -11,6 +11,8 @@ TOO_LATE = compare.Answer(compare.NO_ANSWER, ['the time for all runs was over, a
 NOTHING_KNOWN = 'Original: nothing is known, as ' + TOO_LATE.reasons[0]
 # The SEC code of a changed image can look at the hardware so many times as often as that of the original, or this often
 MOST_TIMES, LEAST_LOOKS = 10, 1000000
+SEARCH_SHARE = 0.5  # Of the time for all runs, which the search for missing values can take
+MOST_LOOPS = 50  # Places where runs of SEC code were in an endless loop, and the next ones look for it
 IDENTICAL = compare.Answer(compare.SAME, ['it is the same as the original'], [])
 
 
@@ -89,12 +91,26 @@ class CoreRuns(ImageRuns):
 class SecRuns(ImageRuns):
     """Those of an image's SEC code"""
     _setup = None  # The sec.Setup of the original, which the first run finds
+    missing = None  # A Missing if the original doesn't hand over by itself. All runs have its values then
 
     def start(self):
         """The (Run, Flash) of the original. Raises AllOver, and NoSec if it can't run"""
-        ran = self._run(self.original)
-        self._first = ran[0]
-        return ran
+        self._first, flash = self._run(self.original)
+        if not self._first.core and self._first.ending.kind != 'limit':
+            now = time.monotonic()
+            until = now + (self._options.until - now) * SEARCH_SHARE
+            self.missing, self._first = missing.find(
+                lambda values, **limits: self._run(self.original, until=until, **limits, **self._with(values))[0],
+                self._first, self._options.seconds)
+            self._options = dataclasses.replace(self._options, **self._with(self.missing.values))
+        return self._first, flash
+
+    def _with(self, values):
+        """The options that give registers these values"""
+        found = {}
+        for kind, number, value in values:
+            found.setdefault(kind, dict(getattr(self._options, kind)))[number] = value
+        return found
 
     def ask(self, content, where):
         """As that of CoreRuns. A delay on the way to an error can take longer than anybody waits. The number of looks
@@ -113,7 +129,10 @@ class SecRuns(ImageRuns):
         runner = sec.Sec(content, dataclasses.replace(self._options, **more), self._log, self._setup)
         try:
             self._setup = runner.setup
-            return runner.run(), runner.flash
+            run, loops = runner.run(), runner.setup.loops
+            if run.ending.kind in ('loop', 'waits') and run.ending.address not in loops and len(loops) < MOST_LOOPS:
+                self._setup = runner.setup._replace(loops=(*loops, run.ending.address))
+            return run, runner.flash
         finally:
             runner.close()
 

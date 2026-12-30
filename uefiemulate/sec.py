@@ -32,13 +32,15 @@ HANDED_OVER = 'handed over'  # The kind of an ending: the PEI core starts, at th
 # image, or is None if nobody asked for it, and looks is how often a register was read. left and before say what the
 # code left in memory, as Board.left() gives it, stack is the address of what is on top of the stack then, and lowest
 # that of the deepest call that anybody knows of. registers has the wide ones of the processor, and code the (address,
-# size) of all that ran
+# size) of all that ran, and asked the (kind, number) of the first registers whose values were made up
 Run = collections.namedtuple('Run', 'ending core names codes codes_left writes last written reads made_up seconds '
-                                    'looks left before stack lowest registers code all_codes way')
+                                    'looks left before stack lowest registers code all_codes way asked',
+                             defaults=((),))
 # How a board starts with an image, and with each changed copy of it, as no board asks the image for this. flash_end is
 # where the flash ends in the image, and distance how far from the flash its copy is where the processor starts, or 0.
-# entries has {address: GUID} of the PEI cores, and names is that of a Run
-Setup = collections.namedtuple('Setup', 'flash_end distance is_for_amd entries names')
+# entries has {address: GUID} of the PEI cores, and names is that of a Run. loops has the addresses where runs were
+# in an endless loop, which only makes the next ones quicker
+Setup = collections.namedtuple('Setup', 'flash_end distance is_for_amd entries names loops', defaults=((),))
 
 
 class NoSec(ValueError):
@@ -129,6 +131,8 @@ class Sec(hardware.Hardware, phase.Phase):
         self.flash.map(machine)
         self._describe_hardware()
         machine.device('PCI registers', CONFIGURATION, CONFIGURATION_END)
+        for address in self.setup.loops:
+            machine.suspect(address)
         for entry, guid in self._entries.items():
             machine.on_entry(entry, functools.partial(self._hand_over, entry, guid))
         if self._distance or self.setup.is_for_amd:
@@ -149,7 +153,7 @@ class Sec(hardware.Hardware, phase.Phase):
         return Run(ending, self._core, dict(self.names), list(self.codes), self.codes_left, self._writes,
                    tuple(self._last), self._written, self._reads(), dict(machine.made_up), seconds, machine.looks,
                    *machine.left(), stack, lowest, machine.wide_registers(), frozenset(self._code), self._all_codes,
-                   self._way)
+                   self._way, tuple(machine.asked))
 
     def _newcomer(self, address, size):
         """Notes code that runs for the first time, and how deep in calls that is"""

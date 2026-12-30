@@ -325,10 +325,21 @@ calls that are over left below the stack doesn't count. A line names it.
 The original decides how the board starts, such as with which processor, also for its changed copies. No board asks the
 image for this.
 
-If the original doesn't come to its PEI core, no changed image has an answer. Mostly the code waits for hardware then,
-and the output says for what. A line such as "it waits for PCI register F0h of 1:1Dh.1" is a reason to try
-`--pci 1:1D.1:F0=80`, with each bit that the code can wait for. Some code checks something only if a register says
-so, as with [the PEI core](#the-pei-core), and needs the value of this register too.
+If the original doesn't come to its PEI core, it mostly waits for hardware that isn't there. Then `sec` runs it again
+and again, and gives 80h or FFFFFFFFh to one register after another that has no value. That is the bit by which much
+hardware says that it is ready, or all bits. If the PEI core starts in one of these runs, all changed images run with
+this value too, and the output has it as an option:
+
+```
+Original: hands over to PeiCore 00000000-0000-4000-8000-0000000000C0, at FFFC2E5Ch, but only with a guess
+Guess: --pci 1:1D.1:F0=80, found in 3 runs
+Without it: does not hand over to the PEI core: it waits for PCI register F0h of 1:1Dh.1, at FFFC1204h
+```
+
+Up to three registers get a value like that. Nobody knows what a board has there, so the code can go another way with a
+guess than on the board. A value that you know is better, and with it there is no search. The search takes half of the
+time for all runs at most. If no guess helps, no changed image has an answer. Some code checks something only if a
+register says so, as with [the PEI core](#the-pei-core), and needs the value of this register too.
 
 An error can come behind a delay of minutes. So the run of a changed image ends when it looked at the hardware ten times
 as often as the original, and at least a million times. This is the same on every computer. The answer is DIFFERENT if

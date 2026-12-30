@@ -57,8 +57,9 @@ arguments and files that can't be used. Without a changed image, 0 if the core g
 
 
 SEC_DESCRIPTION = '''Runs the SEC code of an image from the reset of the processor to the start of the PEI core, on a
-board without a chipset: registers keep what is written, and the rest of them is 0. Changed images run in the same way,
-and the answer for each is one of these: same, different, or no answer.
+board without a chipset: registers keep what is written, and the rest of them is 0. If the code can't go on without the
+value of a register, a search looks for one. Changed images run in the same way, and the answer for each is one of
+these: same, different, or no answer.
 Exit code: 2 if an image is different, 3 if none is and one has no answer, 0 if all are the same, and 1 for wrong
 arguments and files that can't be used. Without a changed image, 0 if the PEI core starts, and 3 if not.'''
 
@@ -503,7 +504,7 @@ def compare_sec(a):
     try:
         with ended_by_interrupt():
             first, _ = runs.start()
-            print(sec_report.as_text(first), flush=True)
+            print(sec_report.as_text(first, runs.missing), flush=True)
             found = show_answers(a, changed.answers(runs, copies, a.control))
             return found if found is not None else report.RETURNED if first.core else report.NO_ANSWER
     except AllOver:

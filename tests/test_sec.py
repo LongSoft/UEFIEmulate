@@ -10,7 +10,7 @@ import firmware
 import images
 import modules
 from uefiemulate import __main__ as command
-from uefiemulate import board, changed, compare, loader, phase, report, sec
+from uefiemulate import board, changed, compare, loader, machine, missing, phase, report, sec, sec_report
 from uefiemulate.flash import FOUR_GB, Flash
 
 DATA = 'DDDD0000-0000-4000-8000-000000000000'
@@ -368,6 +368,126 @@ class Changed(Sec):
         self.assertIn('it does not hand over to the PEI core: ', answer.reasons[0])
 
 
+# What code does that waits for a bit of a chipset, and code that ends without one
+PCI_READY = 'out(0xCF8, 0x8001E9F0); while (!(in(0xCFC) & 0x80)) {} '
+MSR_READY = 'u32 low; __asm__ volatile("rdmsr" : "=a"(low) : "c"(0xCE) : "edx"); if (!(low & 4)) __asm__("int3");'
+
+
+class Missing(Sec):
+    """The code needs a value from a register that a board without a chipset doesn't have"""
+    def runs(self, image, **options):
+        runs = changed.SecRuns(image, sec.Options(**options), lambda line: None)
+        self.first, _ = runs.start()
+        return runs
+
+    def test_a_bit_that_the_code_waits_for(self):
+        runs = self.runs(firmware.sec_image('in(0x71); %s post(5);' % PCI_READY))
+        self.assertEqual((self.first.core, [value for _, value in self.first.codes]), (firmware.CORE, [5]))
+        self.assertEqual(runs.missing.values, (('pci', 0x1E9F0, 0x80),))
+        self.assertEqual(runs.missing.without.ending.reason, 'it waits for PCI register F0h of 1:1Dh.1')
+
+    def test_two_registers(self):
+        """The second one is only known once the first has its value, and the code ends another way without it"""
+        runs = self.runs(firmware.sec_image(PCI_READY + MSR_READY))
+        self.assertEqual(self.first.core, firmware.CORE)
+        self.assertEqual(runs.missing.values, (('pci', 0x1E9F0, 0x80), ('msrs', 0xCE, 0xFFFFFFFF)))
+
+    def test_registers_in_memory_and_ports(self):
+        for body, value in (('while (!(*(volatile u32*)(size)0xFED30360 & 0x100)) {}',
+                             ('memory', 0xFED30360, 0xFFFFFFFF)),
+                            ('while (!(in(0x1234) & 0x80)) {}', ('ports', 0x1234, 0x80))):
+            with self.subTest(value=value):
+                self.assertEqual(self.runs(firmware.sec_image(body)).missing.values, (value,))
+                self.assertEqual(self.first.core, firmware.CORE)
+
+    def test_no_value_helps(self):
+        """What the code read further on with one of them is no reason to keep it"""
+        runs = self.runs(firmware.sec_image('if (in(0x1234) & 0x80) post(7); ' + FAILS))
+        self.assertEqual((self.first.ending.kind, self.first.codes, runs.missing.values), ('loop', [], ()))
+        self.assertGreater(runs.missing.tries, 1)
+
+    def test_code_that_hands_over_or_has_no_time_is_not_tried(self):
+        for body, options in ('post(in(0x1234));', {}), ('for (u32 i = 1; i; i++) (void)i;' * 90, {'seconds': 0.1}):
+            with self.subTest(body=body[:20]):
+                self.assertIsNone(self.runs(firmware.sec_image('in(0x71); ' + body), **options).missing)
+
+    def test_values_of_the_user_stay(self):
+        runs = self.runs(firmware.sec_image(PCI_READY + 'post(in(0x1234)); if (in(0x1234) != 5) for (;;) {}'),
+                         ports={0x1234: 5})
+        self.assertEqual((self.first.core, runs.missing.values), (firmware.CORE, (('pci', 0x1E9F0, 0x80),)))
+
+    def test_a_changed_copy_gets_it_too(self):
+        image = firmware.sec_image(PCI_READY + CHECK, [firmware.data(DATA, CONTENT)])
+        answer, = self.answers_for(image, image.index(CONTENT))
+        self.assertEqual(answer.word, compare.DIFFERENT)
+        self.assertIn('it does not hand over to the PEI core: it is in an endless loop', answer.reasons[0])
+
+    def test_a_try_is_not_longer_than_its_limits(self):
+        """The one that gets furthest then runs without them"""
+        body = PCI_READY + 'for (u32 i = 0; i < 400000; i++) in(0x1234); post(6);'
+        runs = self.runs(firmware.sec_image(body))
+        self.assertEqual((self.first.core, runs.missing.values), (firmware.CORE, (('pci', 0x1E9F0, 0x80),)))
+
+
+class Search(unittest.TestCase):
+    """How missing.find() goes on after each run"""
+    def setUp(self):
+        self.tried = []
+
+    def run_of(self, blocks, *asked, core=None, kind='loop'):
+        empty = dict.fromkeys(sec.Run._fields)
+        return sec.Run(**{**empty, 'ending': machine.Ending(kind, 0, 0, ''), 'core': core, 'code': range(blocks),
+                          'asked': asked})
+
+    def test_the_limits_of_a_try(self):
+        """No run gets more time than the user allows, and the search leaves half of the time for all to the rest"""
+        given = []
+
+        def run(_runs, _content, **more):
+            given.append(more)
+            return self.run_of(5, ('ports', 1)), None
+        for seconds, wanted in ((3, 3), (60, missing.TRY_SECONDS)):
+            with self.subTest(seconds=seconds), mock.patch.object(changed.SecRuns, '_run', run), \
+                    mock.patch.object(changed.time, 'monotonic', lambda: 1000):
+                given.clear()
+                changed.SecRuns(b'', sec.Options(seconds=seconds, until=1100), lambda line: None).start()
+                self.assertEqual([(more['seconds'], more['until']) for more in given[1:]], [(wanted, 1050)] * 2)
+
+    def find(self, first, answers, default):
+        def run(values, **limits):
+            self.tried.append((values, bool(limits)))
+            answer = answers.get(values, default)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        return missing.find(run, first, 60)
+
+    def test_the_time_for_all_ends_in_the_middle(self):
+        """What the first run found stays"""
+        first = self.run_of(5, ('ports', 1), ('ports', 2))
+        over = machine.AllOver(machine.Ending('limit', 0, 0, ''))
+        found, run = self.find(first, {(('ports', 2, 0x80),): over}, self.run_of(9))
+        self.assertEqual((found, run), (missing.Missing((), 1, first), first))
+
+    def test_the_value_that_gets_furthest_stays(self):
+        first = self.run_of(5, ('ports', 1), ('ports', 2))
+        near, far = (('ports', 1, 0x80),), (('ports', 2, 0x80),)
+        last = (*far, ('msrs', 7, missing.VALUES[1]))
+        found, run = self.find(first, {near: self.run_of(6), far: self.run_of(8, ('msrs', 7)),
+                                       last: self.run_of(9, core=firmware.CORE)}, self.run_of(5))
+        self.assertEqual((found.values, run.core, found.tries), (last, firmware.CORE, 6))
+
+    def test_only_a_run_that_was_cut_short_is_repeated(self):
+        first = self.run_of(5, ('ports', 1))
+        self.find(first, {(('ports', 1, 0x80),): self.run_of(6, kind=board.GIVEN_UP)}, self.run_of(5))
+        self.assertEqual([values for values, has_limits in self.tried if not has_limits], [(('ports', 1, 0x80),)])
+
+    def test_it_ends(self):
+        """Each value can bring the code to another register"""
+        found, _ = self.find(self.run_of(1, ('ports', 1)), {}, self.run_of(2, ('ports', 2)))
+        self.assertEqual((found.values, found.tries), ((), 4))
+
+
 class Refused(Sec):
     def refused(self, image):
         with self.assertRaises(sec.NoSec) as raised:
@@ -475,14 +595,33 @@ class Command(unittest.TestCase):
         self.assertIn('Port 80h: 55\n', self.run_it(original, '--memory', '20000=55')[1])
 
     def test_values_of_registers(self):
-        body = 'out(0xCF8, 0x8001E9F0); while (!(in(0xCFC) & 0x80));'
-        original = self.file('original.bin', firmware.sec_image(body))
-        code, out, _ = self.run_it(original, '--seconds', '1')
-        self.assertEqual(code, 3)
-        self.assertIn('it waits for PCI register F0h of 1:1Dh.1, at ', out)
+        original = self.file('original.bin', firmware.sec_image(PCI_READY))
         for text in ('1:1D.1:F0=80', '1h:1Dh.1h:F0h=80h', '0x1:0x1d.1:0xf0=0x80'):
-            self.assertEqual(self.run_it(original, '--pci', text)[0], 0, text)
+            code, out, _ = self.run_it(original, '--pci', text)
+            self.assertEqual((code, 'Tried' in out), (0, False), text)
         self.assertEqual(command.pci_setting('2:1.3:104=7'), (0x1020B04, 7))
+        self.assertEqual(sec_report.option_of(('pci', 0x1020B04, 7)), '--pci 2:1.3:104=7')
+
+    def test_a_value_that_is_missing(self):
+        """The options that the output names give the same without a search"""
+        original = self.file('original.bin', firmware.sec_image(PCI_READY + MSR_READY + 'post(5);'))
+        code, out, errors = self.run_it(original)
+        self.assertEqual((code, errors), (0, ''))
+        self.assertRegex(out, r'^Original: hands over to PeiCore %s, at \w{8}h, but only with a guess\n' %
+                         firmware.CORE)
+        self.assertIn('\nGuess: --pci 1:1D.1:F0=80 --msr CE=FFFFFFFF, found in ', out)
+        self.assertRegex(out, r'\nWithout it: does not hand over to the PEI core: it waits for PCI register F0h of '
+                              r'1:1Dh.1, at \w{8}h\n')
+        code, again, _ = self.run_it(original, '--pci', '1:1D.1:F0=80', '--msr', 'CE=FFFFFFFF')
+        self.assertEqual((code, 'uess' in again), (0, False))
+        self.assertIn('\nPort 80h: 5\n', again)
+
+    def test_no_value_was_found(self):
+        original = self.file('original.bin', firmware.sec_image('in(0x1234); ' + FAILS))
+        code, out, _ = self.run_it(original)
+        self.assertEqual(code, 3)
+        self.assertRegex(out, r'\nGuess: none, as [0-9]+ runs with other values of registers did not hand over '
+                              r'either\n')
 
     def test_what_can_not_be_used(self):
         original = self.file('original.bin', self.image)
